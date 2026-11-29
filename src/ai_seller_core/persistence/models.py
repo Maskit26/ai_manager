@@ -818,6 +818,36 @@ class DomainEvent(Base):
     )
 
 
+class RealtimeTicket(Base):
+    __tablename__ = "realtime_tickets"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["account_id"],
+            ["accounts.id"],
+            name="fk_realtime_tickets_account",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["user_id"],
+            ["users.id"],
+            name="fk_realtime_tickets_user",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("token_hash", name="uq_realtime_tickets_token_hash"),
+        Index("ix_realtime_tickets_expires_at", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    account_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
     __table_args__ = (

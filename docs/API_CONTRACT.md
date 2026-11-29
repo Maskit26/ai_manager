@@ -247,15 +247,24 @@ POST /api/v1/webhooks/{provider}/{channel_id}
 | `GET` | `/api/v1/projects/{project_id}/dialogs` | Список доступных диалогов; фильтры по статусу/назначению | Синхронно |
 | `GET` | `/api/v1/dialogs/{dialog_id}` | Метаданные доступного диалога | Синхронно |
 | `GET` | `/api/v1/dialogs/{dialog_id}/messages` | История сообщений с cursor pagination | Синхронно |
+| `PUT` | `/api/v1/dialogs/{dialog_id}/read-cursor` | Подтвердить последнюю прочитанную позицию оператора | Синхронно |
 | `POST` | `/api/v1/projects/{project_id}/dialogs` | Принять сообщение через authenticated API; InboxEvent и job создаются в одной транзакции | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/messages` | Поставить операторское сообщение в worker/Outbox | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/notes` | Поставить внутреннюю системную заметку в worker | `202` |
 
 `POST /projects/{project_id}/dialogs` требует `dialogs:write` и project-manager права. Тело содержит `channel_id`, `customer_id`, `external_chat_id`, `text` и необязательный `external_message_id`. `Idempotency-Key` обязателен и используется как `provider_event_id`; HTTP idempotency и уникальность Inbox предотвращают повторное создание задания. Ответ `202` содержит `status`, `event_id` и признак `duplicate`. HTTP handler не создаёт `DialogSession`; его создаёт worker при обработке InboxEvent.
 
-Операторское сообщение и системная заметка требуют `dialogs:write` и доступа к конкретному диалогу. Owner/admin видят диалоги своего account; operator — только назначенные ему активные диалоги. Автор сообщения определяется из principal; поле `role` в запросе не принимается. Оба запроса требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`.
+Операторское сообщение и системная заметка требуют `dialogs:write` и доступа к конкретному диалогу. Owner/admin видят диалоги своего account; operator получает полный доступ только к назначенным ему активным диалогам. До назначения оператор видит в общей очереди только ограниченную карточку; полная история доступна после назначения. Автор сообщения определяется из principal; поле `role` в запросе не принимается. Оба запроса требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`.
 
 Роли `user`, `assistant`, `operator`, `system` и статус `not_required` добавлены миграцией `20261207_dialog_message_roles`. Outbox ссылается на соответствующее исходящее сообщение через `chat_message_id`, что позволяет обновлять его delivery status после доставки.
+
+### Назначение и нагрузка оператора
+
+Одновременно оператор может иметь назначенными не более двух активных диалогов по умолчанию; Owner/Admin могут менять лимит на уровне account. В лимит входят только назначенные оператору диалоги, взятые в работу, а диалоги общей очереди слот не занимают. При достижении лимита backend отклоняет новое принятие/назначение с `409 operator_capacity_reached`.
+
+Оператор может отклонить эскалацию при высокой нагрузке. Отклонённый диалог остаётся открытым, возвращается в общую очередь и не теряет историю; фиксируются оператор, время и указанная причина отказа. Отклонение не считается закрытием диалога.
+
+Для назначенного диалога `unread_count` считается отдельно для оператора после явно сохранённой read position. UI подтверждает последний отображённый message ID/cursor; одно подключение к WebSocket само по себе не помечает сообщения прочитанными. В общей очереди отображается общий `pending_inbound_count`, без персонального read cursor. Точное правило подсчёта pending сообщений уточняется при проектировании DTO.
 
 ### Пагинация
 
@@ -284,7 +293,8 @@ GET /api/v1/ws
 
 - `message.created`;
 - `message.delivery_updated`;
-- `operation.updated`.
+- `operation.updated`;
+- `dialog.pool_updated` — изменение строки диалога в пуле оператора.
 
 Пример server event:
 
@@ -300,7 +310,11 @@ GET /api/v1/ws
 }
 ```
 
-Для браузерного WebSocket предлагается короткоживущий одноразовый connection ticket, получаемый по обычному JWT через `POST /api/v1/realtime/tickets`. Это позволяет не передавать долгоживущий JWT в query string. Срок жизни, формат подписки, heartbeat, reconnect/cursor semantics и лимит соединений — TBD.
+Событие `dialog.pool_updated` содержит `dialog_id`, `last_message_preview`, `last_message_at`, `last_activity_at`, а также `unread_count` для назначенного диалога либо `pending_inbound_count` для общей очереди. Оно отправляется только подключённым операторам, имеющим право видеть соответствующий диалог; неназначенным операторам передаётся только ограниченная карточка из общей очереди. Клиент обновляет строку пула и сортирует её по `(last_activity_at, dialog_id)` по убыванию, как в REST-списке диалогов.
+
+Оператор подтверждает read position сообщением `dialog.read_cursor` с `dialog_id` и последним отображённым `message_id`; эквивалентный REST fallback — `PUT /api/v1/dialogs/{dialog_id}/read-cursor`.
+
+Для браузерного WebSocket используется одноразовый connection ticket, получаемый по обычному JWT через `POST /api/v1/realtime/tickets`; долгоживущий JWT не передаётся в query string. Ticket действует 60 секунд и расходуется при успешном подключении. Heartbeat — каждые 30 секунд. При reconnect клиент запрашивает новый ticket и передаёт cursor истории для восстановления событий. Live-fanout использует poller по `DomainEvent` и delivery status в общей БД с интервалом 1 секунда на процесс.
 
 ## 8. API управления
 
@@ -401,15 +415,15 @@ GET /api/v1/ws
 
 ## 9. Ограничения запросов
 
-Часть 4 требует ограничить размер тела, длину текста, количество вложений и частоту запросов. Числа пока не согласованы:
+Часть 4 требует ограничить размер тела, длину текста, количество вложений и частоту запросов. Не согласованные численные значения отмечены TBD:
 
 | Ограничение | Значение |
 |---|---|
-| Максимальный JSON body | TBD |
-| Максимальная длина сообщения | TBD |
+| Максимальный JSON body | 2 MiB (2 097 152 байта) |
+| Максимальная длина сообщения | 20 000 символов |
 | Максимум вложений на сообщение | TBD |
 | Максимальный размер файла, расширения и MIME types | TBD; upload endpoints до согласования лимитов не реализовывать |
-| Максимальный `limit` для cursor pagination | TBD |
+| Максимальный `limit` для cursor pagination | 100 |
 | Rate limits по account/IP и отдельным endpoint groups | TBD |
 
 Значения должны быть отражены в OpenAPI, проверяться до записи в БД и возвращать единый error response.
@@ -440,16 +454,17 @@ GET /api/v1/ws
 
 1. Окончательные route paths и DTO для agent, channel, catalog, knowledge, leads и analytics.
 2. Матрица scopes × роли × endpoint.
-3. Формат error codes и cross-tenant response (`403` или маскирующий `404`).
+3. Cross-tenant ресурсы возвращают маскирующий `404`, как указано в общей таблице ошибок; `403` используется при недостатке scope или роли для доступного ресурса.
 4. Формат `sub` от Bitrix: текущий verifier требует UUID, контракт identity описывает внешний immutable ID.
 5. Idempotency-Key: формат, длина (текущая колонка — максимум 200 символов) и retention period.
-6. Численные body/text/upload/rate limits.
+6. Лимиты количества вложений, файлов и частоты запросов; лимиты JSON body, текста и пагинации зафиксированы в разделе 9.
 7. Server-to-server credential: формат, выдача, хранение, rotation/revocation.
 8. Provider-specific MAX handshake/signature; Telegram fallback setup; максимальная длина event ID (текущая колонка — 200 символов).
-9. WebSocket ticket TTL, heartbeat, replay/reconnect/cursor semantics.
+9. Семантика повторной доставки WebSocket событий и лимит соединений; ticket TTL 60 секунд, одноразовое подключение, heartbeat 30 секунд, восстановление по cursor и DB poller с интервалом 1 секунда определены.
 10. Публичные статусы операций и безопасное представление worker failures.
 11. Модель/миграция для `operator` и `system` message roles.
 12. Readiness contract: текущий `/ready` зависит от PostgreSQL и Qdrant; нужно определить, как показывать готовность core API при использовании fake Qdrant.
+13. Route paths/DTO для account capacity setting (Owner/Admin) и принятия/отклонения эскалации; поля preview общей очереди и точное правило подсчёта `pending_inbound_count`.
 13. Коммерческие billing значения и платёжные периоды остаются TBD; API не задаёт цены и grants.
 
 ## 12. Источники и связанные ограничения

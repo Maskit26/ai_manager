@@ -608,3 +608,48 @@ def test_agent_create_route_calls_service_and_returns_draft(
         "principal": writer,
         "project_id": project.id,
     }
+
+
+def test_json_request_body_limit(api_client):
+    app, _private_key, _principal, _project, _foreign_project = api_client
+    max_body_bytes = 2 * 1024 * 1024
+
+    async def chunked_body():
+        yield b'{"data":"'
+        yield b"x" * max_body_bytes
+        yield b'"}'
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            oversized = await client.post(
+                "/api/v1/account",
+                headers={"Content-Type": "application/json"},
+                content=b"x" * (max_body_bytes + 1),
+            )
+            chunked = await client.post(
+                "/api/v1/account",
+                headers={"Content-Type": "application/vnd.api+json"},
+                content=chunked_body(),
+            )
+            accepted = await client.post(
+                "/api/v1/account",
+                headers={"Content-Type": "application/json"},
+                json={"small": True},
+            )
+            multipart = await client.post(
+                "/api/v1/account",
+                headers={"Content-Type": "multipart/form-data; boundary=test"},
+                content=b"x" * (max_body_bytes + 1),
+            )
+            return oversized, chunked, accepted, multipart
+
+    oversized, chunked, accepted, multipart = _run(request())
+    for response in (oversized, chunked):
+        assert response.status_code == 413
+        assert response.json()["error"]["code"] == "payload_too_large"
+    assert accepted.status_code != 413
+    assert multipart.status_code != 413
+    assert "2 MiB" in app.openapi()["info"]["description"]
