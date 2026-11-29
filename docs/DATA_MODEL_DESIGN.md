@@ -198,7 +198,7 @@
 
 Для API зарегистрирован общий error envelope. Доменные ошибки auth/authorization/not-found/conflict/agent-config validation отображаются как `401`/`403`/`404`/`409`/`422`; entitlement errors сохраняют доменные `402`/`403`/`404` и код ошибки. Отсутствующая конфигурация onboarding отвечает `503`.
 
-Окончательный project purge работает fail-closed: если Qdrant не настроен, retention-запрос остаётся `pending` (чтобы не оставить vector points без владельца); завершить его можно после подключения vector store. Проверки API выполняются с fake DB dependency; отдельные PostgreSQL-тесты проверяют миграции, agent entitlement/slot reservation, 30-дневную идемпотентность и retention purge. Реальные внешние сервисы не требуются для API-тестов. API для channels, catalog, knowledge base, leads, analytics, webhook и real-time пока не добавлен: для соответствующих доменов ещё не подготовлены необходимые application services/контракты. Billing API реализован отдельно, согласно следующему разделу. Требования и оставшиеся решения см. в `API_CONTRACT.md`.
+Окончательный project purge работает fail-closed: если Qdrant не настроен, retention-запрос остаётся `pending` (чтобы не оставить vector points без владельца); завершить его можно после подключения vector store. Проверки API выполняются с fake DB dependency; отдельные PostgreSQL-тесты проверяют миграции, agent entitlement/slot reservation, 30-дневную идемпотентность и retention purge. Реальные внешние сервисы не требуются для API-тестов. API для channels, catalog, knowledge base, leads, analytics и webhook пока не добавлен: для соответствующих доменов ещё не подготовлены необходимые application services/контракты. Для realtime реализованы выдача одноразового ticket и WebSocket для операторов; ограничения очереди и остальные незакрытые функции перечислены ниже. Billing API реализован отдельно, согласно следующему разделу. Требования и оставшиеся решения см. в `API_CONTRACT.md`.
 
 ### Billing API — Часть 2.5/4 (реализовано)
 
@@ -207,6 +207,24 @@
 Тарифные цены читаются из `TariffPlan.billing_options.periods`: `code`, положительное число `months`, `amount`, `currency` и необязательный `dancoin_grant_amount` (по умолчанию ноль). API не вносит коммерческие цены. Checkout с fake provider создаёт только pending payment; платёжный успех в тестах передаётся через fake event в существующий payment service. Fake provider разрешён только в `local`, `development` и `test`; production adapter и credentials в этом объёме отсутствуют.
 
 Смена тарифа сначала сохраняется как pending и действует без proration лишь после успешной оплаты периода. До начала оплаченного периода текущие entitlements не меняются; при наступлении периода subscription активируется вместе с отложенным Dancoin grant. Refund endpoint создаёт только pending request и audit row: он не выполняет денежный возврат и не принимает администраторских решений. Причина заявки очищается от распознаваемых ПДн до сохранения.
+
+### Realtime tickets и WebSocket (реализовано)
+
+Таблица `realtime_tickets` хранит краткоживущие credentials для подключения оператора к WebSocket:
+
+| Поле | Назначение и ограничения |
+|---|---|
+| `id` | Первичный ключ, строка длиной до 36 символов |
+| `account_id` | Аккаунт; FK на `accounts.id`, `ON DELETE CASCADE` |
+| `user_id` | Пользователь; FK на `users.id`, `ON DELETE CASCADE` |
+| `token_hash` | SHA-256-хэш выданного ticket; уникален, исходный ticket в БД не сохраняется |
+| `expires_at` | Обязательное время истечения; индекс для поиска и очистки |
+| `used_at` | Время использования; `NULL`, пока ticket не был потреблён |
+| `created_at` | Время создания, по умолчанию время БД |
+
+`POST /api/v1/realtime/tickets` доступен операторам и выдаёт ticket со сроком действия 60 секунд. Подключение к `WS /api/v1/ws?ticket=...` атомарно помечает ticket использованным и требует активного членства оператора и активного назначения на диалог; повторное, просроченное или неназначенное подключение отклоняется. Использованные и просроченные tickets удаляются при следующей выдаче ticket.
+
+Внутрипроцессный `RealtimeHub` отправляет события подключённым операторам. Фоновый poller читает `domain_events` и изменения `outbox_messages`, ограничивает рассылку активными назначениями и публикует `message.created`, `dialog.pool_updated` и `message.delivery_updated`. WebSocket также использует heartbeat с интервалом 30 секунд. История событий при подключении не воспроизводится; для получения истории используется HTTP API.
 
 ## 7. Решения, которые ТЗ оставляет открытыми
 
