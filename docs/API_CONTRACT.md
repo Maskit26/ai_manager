@@ -363,12 +363,32 @@ GET /api/v1/ws
 | `GET` | `/api/v1/projects/{project_id}/agent` | Текущий агент и draft |
 | `POST` | `/api/v1/projects/{project_id}/agent` | Создание одного агента проекта |
 | `PATCH` | `/api/v1/projects/{project_id}/agent/draft` | Сохранение draft config |
+| `POST` | `/api/v1/projects/{project_id}/agent/draft/validate` | Валидация draft и scenario graph без публикации |
 | `POST` | `/api/v1/projects/{project_id}/agent/publish` | Публикация неизменяемого release snapshot |
 | `POST` | `/api/v1/projects/{project_id}/agent/rollback` | Переключение active release |
+| `PATCH` | `/api/v1/projects/{project_id}/agent/status` | Управление состоянием агента |
 
-Чтение требует `agents:read`, изменения — `agents:write`; доступ к проекту и tenant проверяются сервисами. Создание агента транзакционно проверяет `agent_create` entitlement и резервирует слот. Сохранение draft, публикация и rollback проверяют `configuration` entitlement: активная подписка или configuration grace period. Отсутствие разрешающей подписки возвращает `402`, превышение project/agent limit или неактивный проект — `403`. Draft/release config допускает только `prompt`, `tone`, `model_settings`, `sales_rules`, `functions`, `response_settings`; secret-like поля и credentials запрещены.
+Чтение требует `agents:read`, изменения — `agents:write`; доступ к проекту и tenant проверяются сервисами. Создание агента транзакционно проверяет `agent_create` entitlement и резервирует слот. Сохранение draft, валидация, публикация и rollback проверяют `configuration` entitlement: активная подписка или configuration grace period. Отсутствие разрешающей подписки возвращает `402`, превышение project/agent limit или неактивный проект — `403`. Draft/release config допускает только `agent_mode`, `prompt`, `tone`, `model_settings`, `sales_rules`, `functions`, `response_settings` и `scenario_graph`; secret-like поля и credentials запрещены. LLM-настройки принадлежат агенту/release; отдельные per-dialog model settings не поддерживаются.
 
-`Channels`, `catalog`, `knowledge`, `leads` и `analytics` остаются в route inventory, но endpoints не создаются до готовности соответствующих application services. Не добавлять заглушки или переносить доменную логику в роутеры. Для длительного импорта или обработки документа после появления сервисов возвращается `202` и operation ID. Секреты channel credentials никогда не возвращаются в read DTO.
+Формат `scenario_graph`, типы узлов, связи и допустимые переходы должны быть определены отдельной схемой до реализации. API принимает только валидируемую конфигурацию; произвольный код из графа не исполняется.
+
+Планируемые API endpoints для фронтенда:
+
+| Method | Path | Назначение |
+|---|---|---|
+| `GET`, `POST` | `/api/v1/projects/{project_id}/channels` | Список каналов проекта и создание подключения |
+| `GET`, `PATCH` | `/api/v1/channels/{channel_id}` | Чтение и изменение безопасных настроек/состояния канала |
+| `POST` | `/api/v1/channels/{channel_id}/test` | Проверка настройки/доступности канала |
+| `GET`, `PUT` | `/api/v1/projects/{project_id}/catalog/source` | Просмотр и настройка авторитетного источника/mapping |
+| `POST` | `/api/v1/projects/{project_id}/catalog/imports` | Загрузка и запуск асинхронного импорта |
+| `GET` | `/api/v1/projects/{project_id}/catalog/imports/{import_id}` | Статус, статистика и ошибки импорта |
+| `GET` | `/api/v1/projects/{project_id}/catalog/products` | Список/поиск товаров с фильтрами и пагинацией |
+| `GET` | `/api/v1/projects/{project_id}/catalog/products/{product_id}` | Карточка товара и актуальность коммерческих данных |
+| `GET`, `POST` | `/api/v1/projects/{project_id}/knowledge/documents` | Список документов и асинхронная загрузка документа |
+| `GET`, `DELETE` | `/api/v1/projects/{project_id}/knowledge/documents/{document_id}` | Просмотр состояния и удаление документа |
+| `GET`, `PATCH` | `/api/v1/projects/{project_id}/knowledge/settings` | Настройки поиска/RAG проекта |
+
+Endpoints для leads и analytics фиксируются в соответствующих частях ТЗ. Все endpoints реализуются только вместе с соответствующими application services; не добавлять заглушки или переносить доменную логику в роутеры. Для длительного импорта или обработки документа возвращается `202` и operation ID. Секреты channel credentials никогда не возвращаются в read DTO.
 
 ### Billing
 
@@ -452,7 +472,7 @@ GET /api/v1/ws
 
 ## 11. TBD перед утверждением
 
-1. Окончательные route paths и DTO для agent, channel, catalog, knowledge, leads и analytics.
+1. Request/response DTO и точные схемы для agent, channel, catalog и knowledge endpoints; routes для leads и analytics.
 2. Матрица scopes × роли × endpoint.
 3. Cross-tenant ресурсы возвращают маскирующий `404`, как указано в общей таблице ошибок; `403` используется при недостатке scope или роли для доступного ресурса.
 4. Формат `sub` от Bitrix: текущий verifier требует UUID, контракт identity описывает внешний immutable ID.

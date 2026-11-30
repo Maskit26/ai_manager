@@ -83,8 +83,9 @@ def _deletion_response(request: ProjectDeletionRequest) -> dict[str, Any]:
     response_model=ProjectListResponse,
     summary="List current account projects",
     description=(
-        "Возвращает проекты текущего аккаунта с фильтрацией по статусу. "
-        "Поддерживает постраничную навигацию через параметры запроса."
+        "Возвращает проекты текущего аккаунта. Вход: необязательный query-параметр `status`; "
+        "аккаунт определяется по Bearer JWT, тело запроса не требуется. "
+        "Ответ: `items` с `id`, `locale`, `timezone` и `status` проектов."
     ),
 )
 async def list_projects(
@@ -106,8 +107,8 @@ async def list_projects(
     response_model=ProjectRead,
     summary="Get project",
     description=(
-        "Возвращает данные проекта по его идентификатору. "
-        "Доступ предоставляется только к проектам текущего аккаунта."
+        "Возвращает проект текущего аккаунта. Вход: `project_id` (UUID) в пути и Bearer JWT; "
+        "тело и query-параметры не нужны. Ответ: `id`, `locale`, `timezone` и `status` проекта."
     ),
 )
 async def get_project(
@@ -130,8 +131,9 @@ async def get_project(
     status_code=status.HTTP_201_CREATED,
     summary="Create a project",
     description=(
-        "Создаёт проект в текущем аккаунте с заданными настройками локали и часового пояса. "
-        "Используется при добавлении нового рабочего пространства."
+        "Создаёт проект в текущем аккаунте. Вход: JSON `locale` и `timezone`, "
+        "заголовок `Idempotency-Key` и Bearer JWT; `account_id` берётся из токена. "
+        "Ответ 201: `id`, `locale`, `timezone` и `status` созданного проекта."
     ),
 )
 async def create_project(
@@ -165,8 +167,10 @@ async def create_project(
     response_model=ProjectRead,
     summary="Update a project",
     description=(
-        "Обновляет настройки проекта по его идентификатору. "
-        "В запросе можно передать новые значения локали и часового пояса."
+        "Обновляет настройки проекта. Вход: `project_id` (UUID) в пути, "
+        "JSON с одним или обоими полями "
+        "`locale` и `timezone`, заголовок `Idempotency-Key` и Bearer JWT. "
+        "Ответ: `id`, актуальные `locale`, `timezone` и `status` проекта."
     ),
 )
 async def update_project(
@@ -233,8 +237,11 @@ async def _archive_project_request(
     status_code=status.HTTP_202_ACCEPTED,
     summary="Archive a project",
     description=(
-        "Переводит проект в архивное состояние и создаёт запрос на удаление. "
-        "Данные не удаляются немедленно, а обрабатываются по предусмотренному процессу хранения."
+        "Архивирует проект и создаёт запрос на отложенное удаление; "
+        "данные не удаляются немедленно. "
+        "Вход: `project_id` (UUID) в пути и заголовок `Idempotency-Key`; тело не требуется. "
+        "Ответ 202: `project_id`, `project_status`, `deletion_status`, "
+        "`previous_status` и `requested_at`."
     ),
 )
 async def archive_project(
@@ -258,8 +265,11 @@ async def archive_project(
     status_code=status.HTTP_202_ACCEPTED,
     summary="Request project deletion",
     description=(
-        "Создаёт запрос на удаление проекта текущего аккаунта. "
-        "Проект переводится в состояние ожидания удаления, а данные не удаляются немедленно."
+        "Создаёт запрос на отложенное удаление проекта; "
+        "данные не удаляются этим запросом немедленно. "
+        "Вход: `project_id` (UUID) в пути и заголовок `Idempotency-Key`; тело не требуется. "
+        "Ответ 202: `project_id`, `project_status`, `deletion_status`, "
+        "`previous_status` и `requested_at`."
     ),
 )
 async def delete_project(
@@ -282,8 +292,9 @@ async def delete_project(
     response_model=ProjectRead,
     summary="Restore an archived project",
     description=(
-        "Восстанавливает архивированный проект и возвращает его в активное состояние. "
-        "Используется для возобновления работы с проектом до завершения удаления."
+        "Восстанавливает архивированный проект, если удаление ещё не завершено. "
+        "Вход: `project_id` (UUID) в пути и заголовок `Idempotency-Key`; тело не требуется. "
+        "Ответ: `id`, `locale`, `timezone` и актуальный `status` проекта."
     ),
 )
 async def restore_project(

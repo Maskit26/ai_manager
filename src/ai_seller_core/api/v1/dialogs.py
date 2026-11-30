@@ -139,8 +139,13 @@ def _operator_dialog_ids(project_id: str, principal: DialogReader):
     response_model=DialogListResponse,
     responses=COMMON_ERROR_RESPONSES,
     description=(
-        "Возвращает список диалогов проекта с фильтрацией по состоянию. "
-        "Поддерживает курсорную пагинацию и учитывает права доступа пользователя."
+        "Возвращает диалоги проекта с курсорной пагинацией. "
+        "Вход: `project_id` в пути, query-параметры `state` (`active`/`closed`), "
+        "`limit` (1–100, по умолчанию 50) "
+        "и необязательный `cursor`, а также Bearer JWT. "
+        "Ответ: `items` с идентификаторами диалога, проекта, канала, клиента и релиза, "
+        "состоянием и датами; "
+        "`next_cursor` для следующей страницы."
     ),
 )
 async def list_project_dialogs(
@@ -200,8 +205,11 @@ async def list_project_dialogs(
     response_model=DialogRead,
     responses=COMMON_ERROR_RESPONSES,
     description=(
-        "Возвращает данные диалога по его идентификатору. "
-        "Перед ответом проверяется доступ пользователя к диалогу в рамках его аккаунта и проекта."
+        "Возвращает один диалог, доступный текущему пользователю. "
+        "Вход: `dialog_id` в пути и Bearer JWT; тело и query-параметры не нужны. "
+        "Ответ: идентификаторы диалога, проекта, канала, клиента и релиза, `state`, "
+        "`last_activity_at`, "
+        "`created_at` и `updated_at`."
     ),
 )
 async def get_dialog(
@@ -223,8 +231,12 @@ async def get_dialog(
     response_model=DialogMessagePageResponse,
     responses=COMMON_ERROR_RESPONSES,
     description=(
-        "Возвращает страницу сообщений выбранного диалога с курсорной пагинацией. "
-        "Позволяет загружать историю частями, не запрашивая всю переписку сразу."
+        "Возвращает страницу истории сообщений диалога. "
+        "Вход: `dialog_id` в пути, query-параметры `limit` (1–100, по умолчанию 50) "
+        "и необязательный `cursor`, "
+        "а также Bearer JWT. Ответ: `items` с `id`, `session_id`, `role`, "
+        "`content`, `delivery_status` "
+        "и `created_at`; `next_cursor` для следующей страницы."
     ),
 )
 async def list_dialog_messages(
@@ -277,9 +289,12 @@ async def list_dialog_messages(
     status_code=status.HTTP_202_ACCEPTED,
     responses=COMMON_ERROR_RESPONSES,
     description=(
-        "Принимает входящее сообщение для проекта и сохраняет событие в Inbox. "
-        "Обработка передаётся фоновому worker-у, а повтор запроса с тем же ключом "
-        "идемпотентности не создаёт дубликат."
+        "Принимает входящее сообщение для проекта, фиксирует его в Inbox "
+        "и ставит обработку в очередь worker-а. "
+        "Вход: `project_id` в пути, JSON `channel_id`, `customer_id`, `external_chat_id`, "
+        "необязательный `external_message_id` и `text` (1–20 000 символов), "
+        "Bearer JWT и `Idempotency-Key`. "
+        "Ответ 202: `status: accepted`, `event_id` и признак `duplicate`."
     ),
 )
 async def accept_dialog_message(
@@ -412,8 +427,11 @@ async def _submit_dialog_write(
     status_code=status.HTTP_202_ACCEPTED,
     responses=COMMON_ERROR_RESPONSES,
     description=(
-        "Принимает сообщение оператора для активного диалога. "
-        "Запись передаётся фоновой обработке для сохранения и доставки."
+        "Принимает текстовое сообщение оператора для активного диалога "
+        "и передаёт его фоновой обработке. "
+        "Вход: `dialog_id` в пути, JSON `text` (1–20 000 символов), "
+        "Bearer JWT и `Idempotency-Key`. "
+        "Ответ 202: `status: accepted` и `job_id` созданной фоновой задачи."
     ),
 )
 async def submit_operator_message(
@@ -440,8 +458,10 @@ async def submit_operator_message(
     status_code=status.HTTP_202_ACCEPTED,
     responses=COMMON_ERROR_RESPONSES,
     description=(
-        "Добавляет внутреннюю системную заметку в активный диалог. "
-        "Заметка сохраняется в истории и не отправляется клиенту как сообщение."
+        "Добавляет внутреннюю заметку в историю активного диалога; она не отправляется клиенту. "
+        "Вход: `dialog_id` в пути, JSON `text` (1–20 000 символов), "
+        "Bearer JWT и `Idempotency-Key`. "
+        "Ответ 202: `status: accepted` и `job_id` созданной фоновой задачи."
     ),
 )
 async def submit_system_note(

@@ -76,8 +76,10 @@ _CURRENT_SUBSCRIPTION_STATUSES = ("trial", "active", "grace_period", "parking")
     "/billing/plans",
     response_model=BillingPlansResponse,
     description=(
-        "Возвращает активные тарифные планы и пакеты Dancoin из каталога. "
-        "Используется интерфейсом для отображения условий подписки и вариантов пополнения баланса."
+        "Возвращает активные тарифы и пакеты Dancoin. Вход: Bearer JWT с правом `billing:read`; "
+        "тело и query-параметры не нужны. Ответ: `plans` с кодом, названием, лимитами "
+        "и периодами оплаты "
+        "и `dancoin_packages` с количеством Dancoin, ценой и валютой."
     ),
 )
 async def list_billing_plans(
@@ -133,8 +135,10 @@ async def list_billing_plans(
     "/billing/subscription",
     response_model=BillingSubscriptionResponse,
     description=(
-        "Возвращает данные о подписке аккаунта и доступных ему возможностях. "
-        "Если активной подписки нет, возвращается последняя отменённая подписка."
+        "Возвращает подписку аккаунта и рассчитанные для него entitlements. "
+        "Вход: Bearer JWT с правом `billing:read`; тело и query-параметры не нужны. "
+        "Ответ: `subscription` (состояние, период, grace period и ожидаемое изменение тарифа) "
+        "и `entitlements` (функции, лимиты, баланс и доступные слоты)."
     ),
 )
 async def read_subscription(
@@ -213,8 +217,9 @@ async def read_subscription(
     "/billing/dancoin",
     response_model=DancoinResponse,
     description=(
-        "Возвращает баланс Dancoin и историю транзакций аккаунта. "
-        "Поддерживает курсорную пагинацию для загрузки истории частями."
+        "Возвращает баланс Dancoin и страницу истории транзакций аккаунта. "
+        "Вход: query-параметры `limit` (1–100, по умолчанию 50) и необязательный `cursor`, "
+        "Bearer JWT с правом `billing:read`. Ответ: `balance`, `transactions` и `next_cursor`."
     ),
 )
 async def read_dancoin(
@@ -283,8 +288,11 @@ async def read_dancoin(
     response_model=SubscriptionChangeResponse,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
-        "Планирует смену тарифного плана подписки на выбранный период. "
-        "Новые условия вступают в силу с начала указанного оплаченного периода."
+        "Планирует смену тарифа; новые условия действуют с начала оплаченного периода. "
+        "Вход: JSON `tariff_plan_id` (UUID) и `billing_period_code`, Bearer JWT "
+        "с правом изменения billing и ролью owner/admin, заголовок `Idempotency-Key`. "
+        "Ответ 202: `status`, `tariff_plan_id`, "
+        "`billing_period_code` и `effective_at`."
     ),
 )
 async def change_subscription(
@@ -316,8 +324,11 @@ async def change_subscription(
     response_model=CheckoutResponse,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
-        "Создаёт счёт и инициирует оплату подписки на выбранный тариф. "
-        "Изменение подписки выполняется после подтверждения платежа."
+        "Создаёт счёт и инициирует оплату подписки; подписка меняется после подтверждения платежа. "
+        "Вход: JSON `tariff_plan_id` (UUID) и `billing_period_code`, Bearer JWT "
+        "с правом изменения billing и ролью owner/admin, заголовок `Idempotency-Key`. "
+        "Ответ 202: идентификаторы и номер счёта, "
+        "идентификатор и статус платежа, сумма и валюта."
     ),
 )
 async def checkout_subscription(
@@ -365,8 +376,12 @@ async def checkout_subscription(
     response_model=CheckoutResponse,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
-        "Создаёт счёт и инициирует оплату выбранного активного пакета Dancoin. "
-        "Баланс пополняется после подтверждения платежа."
+        "Создаёт счёт для оплаты активного пакета Dancoin; "
+        "баланс пополняется после подтверждения платежа. "
+        "Вход: JSON `package_id` (UUID), Bearer JWT с правом изменения billing "
+        "и ролью owner/admin, заголовок `Idempotency-Key`. "
+        "Ответ 202: идентификаторы и номер счёта, идентификатор и статус платежа, "
+        "сумма и валюта."
     ),
 )
 async def purchase_dancoin(
@@ -428,9 +443,11 @@ async def purchase_dancoin(
     response_model=RefundRequestRead,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
-        "Регистрирует запрос на возврат средств по указанному платежу и "
-        "сохраняет причину обращения. "
-        "Сам возврат этим запросом не проводится, решение обрабатывается отдельно."
+        "Регистрирует заявку на возврат; сам денежный возврат этим запросом не выполняется. "
+        "Вход: JSON `payment_id` (UUID) и `reason` (1–1000 символов), Bearer JWT "
+        "с правом изменения billing и ролью owner/admin, заголовок `Idempotency-Key`. "
+        "Ответ 202: `id`, `payment_id`, `status: pending` "
+        "и `created_at`."
     ),
 )
 async def request_refund(
@@ -470,8 +487,11 @@ async def request_refund(
     "/billing/invoices",
     response_model=InvoicePageResponse,
     description=(
-        "Возвращает счета текущего аккаунта с суммой, валютой, периодом и статусом. "
-        "Поддерживает курсорную пагинацию для просмотра истории счетов."
+        "Возвращает страницу счетов текущего аккаунта. "
+        "Вход: query-параметры `limit` (1–100, по умолчанию 50) и необязательный `cursor`, "
+        "Bearer JWT с правом `billing:read`. Ответ: `items` со счётом, типом покупки, статусом, "
+        "суммой, валютой "
+        "и периодом, а также `next_cursor`."
     ),
 )
 async def list_invoices(
@@ -517,8 +537,13 @@ async def list_invoices(
     "/billing/usage",
     response_model=UsagePageResponse,
     description=(
-        "Возвращает записи потребления ресурсов аккаунта за заданный временной период. "
-        "Поддерживает фильтрацию по датам и постраничную загрузку результатов."
+        "Возвращает страницу записей потребления ресурсов аккаунта за период. "
+        "Вход: query-параметры `since` и `until` (с часовым поясом), "
+        "`limit` (1–100, по умолчанию 50) "
+        "и необязательный `cursor`, Bearer JWT с правом `billing:read`. "
+        "Ответ: `items` с метрикой, количеством, единицей, данными токенов/стоимости "
+        "и временем учёта, "
+        "а также `next_cursor`."
     ),
 )
 async def list_usage(
@@ -586,7 +611,9 @@ async def list_usage(
     response_model=BillingModelsResponse,
     description=(
         "Возвращает активные языковые модели и сведения об их стоимости. "
-        "Ответ включает цены за входные и выходные токены и доступные ограничения контекста."
+        "Вход: Bearer JWT с правом `billing:read`; тело и query-параметры не нужны. "
+        "Ответ: `items` с `model_id`, названием, ценами входных/выходных токенов, "
+        "порогами длинного контекста и `capabilities`."
     ),
 )
 async def list_billing_models(

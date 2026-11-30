@@ -53,8 +53,9 @@ def _token_hash(token: str) -> str:
     response_model=RealtimeTicketResponse,
     status_code=201,
     description=(
-        "Выдаёт одноразовый ticket для WebSocket-подключения оператора. "
-        "Ticket действует 60 секунд и не раскрывает долгоживущий JWT."
+        "Выдаёт оператору одноразовый ticket для WebSocket-подключения на 60 секунд. "
+        "Вход: Bearer JWT с правом чтения диалогов; тело и query-параметры не требуются. "
+        "Ответ 201: `ticket` и время его истечения `expires_at`; в БД хранится только хэш ticket."
     ),
 )
 async def create_realtime_ticket(
@@ -529,6 +530,13 @@ async def _heartbeat_loop(
 
 @router.websocket("/ws")
 async def realtime_websocket(websocket: WebSocket) -> None:
+    """Realtime-события для диалогов, назначенных оператору.
+
+    Вход: query-параметр `ticket`, выданный через `/realtime/tickets`.
+    Выход: JSON-события `message.created`, `dialog.pool_updated`,
+    `message.delivery_updated` и `heartbeat`; на heartbeat клиент отвечает
+    `heartbeat_ack` с тем же `event_id`.
+    """
     token = websocket.query_params.get("ticket", "")
     try:
         identity = await _consume_ticket(token)

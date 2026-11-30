@@ -81,8 +81,9 @@ async def _execute_agent_write(
     response_model=AgentStateRead,
     summary="Get project agent and current draft",
     description=(
-        "Возвращает состояние агента проекта и его текущий черновик конфигурации. "
-        "Используется для просмотра настроек перед их изменением или публикацией."
+        "Возвращает агента проекта и черновик его конфигурации. "
+        "Вход: `project_id` (UUID) в пути и Bearer JWT; тело не требуется. "
+        "Ответ: `id`, `project_id`, `status`, `active_release_id` и `draft_config`."
     ),
 )
 async def get_project_agent(
@@ -105,8 +106,9 @@ async def get_project_agent(
     status_code=status.HTTP_201_CREATED,
     summary="Create the project agent",
     description=(
-        "Создаёт агента для указанного проекта. "
-        "В ответе возвращается состояние агента и его начальный черновик конфигурации."
+        "Создаёт агента для проекта. Вход: `project_id` (UUID) в пути, Bearer JWT "
+        "и заголовок `Idempotency-Key`; тело не требуется. "
+        "Ответ 201: `id`, `project_id`, `status`, `active_release_id` и начальный `draft_config`."
     ),
 )
 async def create_project_agent(
@@ -144,8 +146,10 @@ async def create_project_agent(
     response_model=AgentStateRead,
     summary="Save the agent draft",
     description=(
-        "Сохраняет новую черновую конфигурацию агента проекта. "
-        "Позволяет изменить настройки до публикации следующего релиза."
+        "Сохраняет черновик конфигурации агента без публикации релиза. "
+        "Вход: `project_id` (UUID) в пути, JSON `config` (объект), Bearer JWT "
+        "и заголовок `Idempotency-Key`. Ответ: `id`, `project_id`, `status`, "
+        "`active_release_id` и сохранённый `draft_config`."
     ),
 )
 async def update_agent_draft(
@@ -189,8 +193,10 @@ async def update_agent_draft(
     status_code=status.HTTP_201_CREATED,
     summary="Publish the current agent draft",
     description=(
-        "Публикует текущий черновик как новый релиз агента. "
-        "Опубликованный релиз становится активной конфигурацией для последующих диалогов."
+        "Публикует текущий черновик как новый активный релиз агента. "
+        "Вход: `project_id` (UUID) в пути, Bearer JWT и заголовок "
+        "`Idempotency-Key`; тело не требуется. "
+        "Ответ 201: `id` релиза, `project_id`, `agent_id`, `version`, `snapshot` и `created_at`."
     ),
 )
 async def publish_project_agent(
@@ -223,8 +229,10 @@ async def publish_project_agent(
     response_model=AgentStateRead,
     summary="Roll back to an agent release",
     description=(
-        "Переключает агента на ранее опубликованный релиз, указанный в запросе. "
-        "Позволяет вернуться к сохранённой версии конфигурации."
+        "Переключает агента на ранее опубликованный релиз. "
+        "Вход: `project_id` (UUID) в пути, JSON `release_id` (UUID), Bearer JWT "
+        "и заголовок `Idempotency-Key`. Ответ: `id`, `project_id`, `status`, "
+        "новый `active_release_id` и `draft_config`."
     ),
 )
 async def rollback_project_agent(

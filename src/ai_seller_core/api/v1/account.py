@@ -17,7 +17,8 @@ router = APIRouter(
     summary="Get current account",
     description=(
         "Возвращает сведения об аккаунте, определённом по учётным данным пользователя. "
-        "Используется клиентом для отображения текущего аккаунта."
+        "Вход: Bearer JWT; `account_id` берётся из токена, тело и параметры не нужны. "
+        "Ответ: `id` аккаунта и его `status`."
     ),
 )
 async def get_current_account(

@@ -25,8 +25,12 @@ router = APIRouter(
     response_model=OnboardingAccountRead,
     summary="Provision an account and its initial owner",
     description=(
-        "Создаёт аккаунт и назначает его первоначального владельца. "
-        "Эндпоинт предназначен для внутреннего онбординга и требует серверных учётных данных."
+        "Создаёт аккаунт и связывает внешнего владельца с аккаунтом. "
+        "Вход: Bearer-токен серверных учётных данных, заголовок `Idempotency-Key` и JSON "
+        "`identity_provider` (по умолчанию `bitrix`), `external_account_id` и `external_owner_id` "
+        "(непустые внешние идентификаторы Bitrix, не внутренние UUID). Сервис сохраняет связь "
+        "этих идентификаторов с созданными UUID аккаунта и пользователя-владельца. "
+        "Ответ: `account_id`, `owner_user_id` и признак `owner_membership_created`."
     ),
 )
 async def provision_account(

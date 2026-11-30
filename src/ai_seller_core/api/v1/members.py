@@ -49,7 +49,8 @@ def _member_response(membership: AccountMembership) -> dict[str, Any]:
     summary="List account members",
     description=(
         "Возвращает участников текущего аккаунта с их ролями и статусами. "
-        "Позволяет просматривать состав команды и назначенные права доступа."
+        "Вход: Bearer JWT с правом `members:read`; параметры и тело не нужны. "
+        "Ответ: `items` с `user_id`, `role` и `status` каждого участника."
     ),
 )
 async def list_members(
@@ -73,8 +74,10 @@ async def list_members(
     status_code=status.HTTP_201_CREATED,
     summary="Add an account member",
     description=(
-        "Добавляет пользователя в текущий аккаунт с указанной ролью. "
-        "Используется для предоставления участнику доступа к ресурсам аккаунта."
+        "Добавляет пользователя в текущий аккаунт. "
+        "Вход: JSON `user_id` (UUID) и `role` (`admin` или `operator`), "
+        "а также заголовок `Idempotency-Key`. Ответ 201: `user_id`, "
+        "назначенная `role` и `status` участника."
     ),
 )
 async def create_member(
@@ -110,8 +113,9 @@ async def create_member(
     response_model=AccountMemberRead,
     summary="Change an account member role or status",
     description=(
-        "Изменяет роль или статус участника аккаунта по идентификатору пользователя. "
-        "Позволяет обновить его доступ без повторного добавления в аккаунт."
+        "Изменяет роль или статус участника аккаунта. Вход: `user_id` (UUID) в пути, "
+        "ровно одно поле в JSON — `role` (`admin`/`operator`) либо `status` (`active`/`disabled`), "
+        "и заголовок `Idempotency-Key`. Ответ: `user_id`, текущие `role` и `status`."
     ),
 )
 async def update_member(
@@ -162,8 +166,9 @@ async def update_member(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Remove an account member",
     description=(
-        "Удаляет участника из текущего аккаунта по идентификатору пользователя. "
-        "Используется для отзыва его доступа к ресурсам аккаунта."
+        "Удаляет участника текущего аккаунта. "
+        "Вход: `user_id` (UUID) в пути и заголовок `Idempotency-Key`; "
+        "тело запроса не требуется. Ответ 204: `No Content`, тело отсутствует."
     ),
 )
 async def delete_member(

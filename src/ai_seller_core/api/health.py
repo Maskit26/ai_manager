@@ -18,7 +18,8 @@ READINESS_TIMEOUT_SECONDS = 2.0
     "/health",
     summary="Проверка liveness",
     description=(
-        "Проверяет, что API-процесс запущен и отвечает. Не проверяет доступность зависимостей."
+        "Проверяет, что API-процесс запущен и отвечает; доступность зависимостей не проверяется. "
+        'Входные данные не требуются. Ответ: `{"status":"ok"}`.'
     ),
 )
 async def health() -> dict[str, str]:
@@ -58,7 +59,8 @@ async def _check_qdrant(request: Request, settings: Settings) -> CheckStatus:
     summary="Проверка readiness",
     description=(
         "Проверяет PostgreSQL запросом `SELECT 1` и Qdrant через `/collections`. "
-        "При недоступной или ненастроенной зависимости возвращает HTTP 503."
+        "Вход: параметры и тело запроса не требуются. Ответ содержит `status` и объект `checks` "
+        "с результатами PostgreSQL и Qdrant; при сбое проверки возвращается HTTP 503."
     ),
 )
 async def readiness(request: Request, response: Response) -> dict[str, object]:
