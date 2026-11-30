@@ -21,10 +21,20 @@ def test_jwt_settings_match_the_mvp_contract() -> None:
     settings = make_settings()
 
     assert settings.jwt_access_token_ttl_minutes == 15
-    assert settings.jwt_issuer == "ai-manager-web"
+    assert settings.jwt_issuer == "ai-manager-api"
     assert settings.jwt_audience == "ai-manager-api"
     assert settings.jwt_public_keys == {}
     assert settings.jwt_standalone_enabled is False
+
+
+def test_auth_exchange_credential_must_be_at_least_32_characters() -> None:
+    with pytest.raises(ValidationError, match="AUTH_EXCHANGE_SERVER_CREDENTIAL"):
+        make_settings(auth_exchange_server_credential="too-short")
+
+
+def test_jwt_signing_key_and_kid_must_be_configured_together() -> None:
+    with pytest.raises(ValidationError, match="JWT_PRIVATE_KEY and JWT_ACTIVE_KID"):
+        make_settings(jwt_private_key="private-key")
 
 
 @pytest.mark.parametrize("ttl_minutes", [0, 16])
@@ -125,6 +135,9 @@ def test_production_profile_accepts_required_configuration() -> None:
         app_env="production",
         qdrant_url="https://qdrant.example.com",
         secret_encryption_key="secret-key",
+        jwt_private_key="private-key",
+        jwt_active_kid="issuer-2026",
+        auth_exchange_server_credential="s" * 32,
         jwt_public_keys={
             "issuer-2026": ("-----BEGIN PUBLIC KEY-----\nkey-data\n-----END PUBLIC KEY-----")
         },

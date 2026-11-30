@@ -258,6 +258,40 @@ class AccountMembership(Base):
     )
 
 
+class RefreshTokenSession(Base):
+    __tablename__ = "refresh_token_sessions"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_refresh_token_sessions_token_hash"),
+        Index("ix_refresh_token_sessions_family_id", "family_id"),
+        Index("ix_refresh_token_sessions_user_account", "user_id", "account_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    family_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    identity_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("user_identities.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    user_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("users.id", name="fk_refresh_token_sessions_user_id_users", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    account_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("accounts.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    replaced_by_hash: Mapped[str | None] = mapped_column(String(64))
+
+
 class ProjectOperator(Base):
     __tablename__ = "project_operators"
     __table_args__ = (

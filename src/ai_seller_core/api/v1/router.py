@@ -9,6 +9,7 @@ from ai_seller_core.api.v1.onboarding import router as onboarding_router
 from ai_seller_core.api.v1.projects import router as projects_router
 from ai_seller_core.api.v1.realtime import router as realtime_router
 from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
+from ai_seller_core.api.v1.token_auth import router as token_auth_router
 
 router = APIRouter(
     prefix="/api/v1",
@@ -22,3 +23,4 @@ router.include_router(agents_router)
 router.include_router(dialogs_router)
 router.include_router(realtime_router)
 router.include_router(billing_router)
+router.include_router(token_auth_router)

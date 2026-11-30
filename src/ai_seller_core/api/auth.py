@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from time import time
 from typing import Annotated, Any
@@ -20,7 +21,11 @@ from fastapi.security import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.config import Settings, get_settings
-from ai_seller_core.persistence.access_policy import Principal, missing_scopes
+from ai_seller_core.persistence.access_policy import (
+    Principal,
+    missing_scopes,
+    scopes_for_role,
+)
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.identity_service import resolve_user_id
 from ai_seller_core.persistence.membership_service import (
@@ -61,6 +66,81 @@ def validate_public_keyring(settings: Settings) -> None:
             raise ValueError(f"JWT public key {key_id!r} must be an RSA key")
         if public_key.key_size < 2048:
             raise ValueError(f"JWT public key {key_id!r} must be at least 2048 bits")
+
+
+def validate_signing_key(settings: Settings) -> None:
+    if settings.jwt_private_key is None and settings.jwt_active_kid is None:
+        return
+    if settings.jwt_private_key is None or settings.jwt_active_kid is None:
+        raise ValueError("JWT_PRIVATE_KEY and JWT_ACTIVE_KID must be configured together")
+
+    try:
+        private_key = serialization.load_pem_private_key(
+            settings.jwt_private_key.get_secret_value().encode("utf-8"),
+            password=None,
+        )
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise ValueError("JWT_PRIVATE_KEY must be a valid unencrypted RSA private key") from exc
+
+    if not isinstance(private_key, rsa.RSAPrivateKey):
+        raise ValueError("JWT_PRIVATE_KEY must be an RSA private key")
+    if private_key.key_size < 2048:
+        raise ValueError("JWT_PRIVATE_KEY must be at least 2048 bits")
+
+    public_key_pem = settings.jwt_public_keys.get(settings.jwt_active_kid)
+    if public_key_pem is None:
+        raise ValueError("JWT_ACTIVE_KID must identify a key in JWT_PUBLIC_KEYS")
+    try:
+        public_key = serialization.load_pem_public_key(public_key_pem.strip().encode("utf-8"))
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise ValueError("The active JWT public key must be a valid PEM public key") from exc
+    if not isinstance(public_key, rsa.RSAPublicKey):
+        raise ValueError("The active JWT public key must be RSA")
+
+    private_public_bytes = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    configured_public_bytes = public_key.public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    if private_public_bytes != configured_public_bytes:
+        raise ValueError("JWT_PRIVATE_KEY does not match the public key for JWT_ACTIVE_KID")
+
+
+class AccessTokenSigningUnavailable(RuntimeError):
+    pass
+
+
+def create_access_token(
+    *,
+    subject: str,
+    account_id: str,
+    scopes: Iterable[str],
+    settings: Settings | None = None,
+) -> str:
+    settings = settings or get_settings()
+    if settings.jwt_private_key is None or settings.jwt_active_kid is None:
+        raise AccessTokenSigningUnavailable("JWT signing is not configured")
+
+    issued_at = int(time())
+    payload = {
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+        "sub": subject,
+        "account_id": account_id,
+        "scopes": sorted(set(scopes)),
+        "iat": issued_at,
+        "nbf": issued_at,
+        "exp": issued_at + settings.jwt_access_token_ttl_minutes * 60,
+    }
+    return jwt.encode(
+        payload,
+        settings.jwt_private_key.get_secret_value(),
+        algorithm="RS256",
+        headers={"kid": settings.jwt_active_kid},
+    )
 
 
 def verify_access_token(token: str, settings: Settings | None = None) -> VerifiedAccessToken:
@@ -109,10 +189,6 @@ def verify_access_token(token: str, settings: Settings | None = None) -> Verifie
     subject = claims.get("sub")
     if not isinstance(subject, str) or not subject.strip():
         raise InvalidAccessToken("Bearer token subject is invalid")
-    try:
-        UUID(subject)
-    except ValueError as exc:
-        raise InvalidAccessToken("Bearer token subject must be a Bitrix UUID") from exc
 
     raw_account_id = claims.get("account_id")
     if not isinstance(raw_account_id, str):
@@ -176,7 +252,7 @@ async def _build_principal_in_transaction(
         user_id=user_id,
         account_id=token.account_id,
         role=role,
-        scopes=token.scopes,
+        scopes=token.scopes.intersection(scopes_for_role(role)),
     )
 
 

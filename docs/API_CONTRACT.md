@@ -82,15 +82,15 @@ FastAPI получает request-scoped `AsyncSession` через `get_session()
 Authorization: Bearer <access-token>
 ```
 
-Используется текущая проверка JWT: RS256, `kid`, `iss`, `aud`, `iat`, `nbf`, `exp`, scopes и ограничение TTL. `sub` — внешний immutable ID пользователя Bitrix; `account_id` — canonical backend UUID. `sub` разрешается через identity mapping; затем backend проверяет действующий membership и роль. Неизвестный или неоднозначный `sub` и отсутствие membership отклоняются. Fallback на email/name запрещён.
+Backend является единственным issuer пользовательских access JWT. Токен подписывается RS256; обязательны `kid`, `iss=ai-manager-api`, `aud=ai-manager-api`, `iat`, `nbf`, `exp`, `sub`, `account_id` и `scopes`. Access TTL — не более 15 минут. `sub` — внешний immutable ID пользователя Bitrix; `account_id` — canonical backend UUID. `sub` разрешается через identity mapping; затем backend проверяет действующий membership и роль. Неизвестный или неоднозначный `sub` и отсутствие membership отклоняются. Fallback на email/name запрещён.
 
-**Совместимость формата `sub` — TBD:** текущий verifier дополнительно требует, чтобы `sub` был UUID. До согласования контракта нужно подтвердить фактический формат Bitrix ID. Если Bitrix выдаёт не UUID, требование identity mapping должно быть приведено в соответствие с verifier до подключения фронта.
+`sub` — непустая строка с immutable внешним ID пользователя Bitrix (например, строковое представление `b_user.ID`). Backend разрешает её через `(identity_provider='bitrix', external_user_id=sub)` в `user_identities`. Формат UUID обязателен для внутренних идентификаторов, включая `account_id`, но не для `sub`.
 
 Tenant-facing доступ проверяет одновременно scope, роль, принадлежность ресурса к account и, для диалога, право пользователя на конкретный диалог. Для operator сохраняется проверка назначения на диалог, если она требуется текущей access policy.
 
 ### Первичный onboarding
 
-Предлагаемый endpoint:
+Endpoint:
 
 ```http
 POST /api/v1/internal/onboarding/accounts
@@ -102,33 +102,83 @@ Idempotency-Key: <key>
 
 Тело содержит `identity_provider` (по умолчанию `bitrix`), `external_account_id` и `external_owner_id`. Успешный ответ (`200`) содержит canonical `account_id`, `owner_user_id` и `owner_membership_created`. Повтор с тем же ключом и телом возвращает сохранённый результат.
 
+### Получение и обновление access-токена
+
+Bitrix BFF проверяет авторизованную Bitrix-сессию и вызывает backend только с серверным credential. Браузеру S2S credential не выдаётся. Обмен не создаёт account или membership: новый tenant и его первоначальный owner создаются через onboarding; exchange работает только с уже существующей записью `user_identities` и активными членствами.
+Credential передаётся в `Authorization: Bearer`, хранится в deployment setting `AUTH_EXCHANGE_SERVER_CREDENTIAL` и должен содержать не менее 32 символов. При отсутствии настройки exchange отвечает `503`, при неверном credential — `401`.
+
+```http
+POST /api/v1/internal/auth/exchange
+Authorization: Bearer <AUTH_EXCHANGE_SERVER_CREDENTIAL>
+Content-Type: application/json
+```
+
+```json
+{
+  "identity_provider": "bitrix",
+  "external_user_id": "145",
+  "account_id": null
+}
+```
+
+`identity_provider` ограничен значением `bitrix`; `external_user_id` — непустая строка. Backend находит пользователя только по `(identity_provider, external_user_id)`. Если mapping отсутствует или неоднозначен, возвращается `404`; если нет активного membership — `403`. При одном активном аккаунте он выбирается автоматически. Если аккаунтов несколько и `account_id` не передан, возвращается `200` со статусом `account_selection_required` и массивом доступных `{account_id, role}`. При повторном запросе переданный UUID должен иметь активное membership пользователя, иначе возвращается `403`.
+
+Ответ при выборе аккаунта:
+
+```json
+{
+  "status": "account_selection_required",
+  "accounts": [
+    {"account_id": "d782c4bd-7ee6-438a-9c38-0d7b708ae246", "role": "owner"}
+  ]
+}
+```
+
+Успешный обмен возвращает в JSON только access-токен (`access_token`, `token_type`, `expires_in`, `account_id`), например:
+
+```json
+{
+  "status": "authenticated",
+  "access_token": "<RS256-access-token>",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "account_id": "d782c4bd-7ee6-438a-9c38-0d7b708ae246"
+}
+```
+
+Refresh-токен передаётся только cookie `refresh_token` с атрибутами `HttpOnly; Secure; SameSite=Lax`, `Path=/api/v1/auth` и сроком 30 дней. Backend использует `JWT_PRIVATE_KEY` и `JWT_ACTIVE_KID` для подписи; соответствующий публичный ключ должен присутствовать в `JWT_PUBLIC_KEYS`. Неверный S2S credential возвращает `401`, отсутствующая server-конфигурация — `503`.
+
+```http
+POST /api/v1/auth/refresh
+Cookie: refresh_token=<opaque-token>
+```
+
+Refresh endpoint принимает токен только из cookie, выполняет ротацию, повторно читает identity и активную роль из БД и выдаёт JSON-ответ того же формата, что и успешный exchange, с актуальными scopes; новая refresh cookie устанавливается в `Set-Cookie`. Сам refresh-токен в JSON не возвращается. В БД хранится только SHA-256 hash refresh-токена, его family ID, identity/user/account IDs и состояние срока/отзыва. Повторное предъявление отозванного токена отзывает всю family; отсутствующий, истёкший или повторно использованный токен отклоняется с `401`. При отсутствии активного membership refresh-семейство отзывается и возвращается `403`.
+
+Для переключения аккаунта клиент отправляет `POST /api/v1/auth/switch-account` с телом `{ "account_id": "<uuid>" }` и текущей refresh cookie. Backend проверяет активное членство в целевом аккаунте, отзывает прежнюю refresh-family и выдаёт новую пару токенов. Если membership отсутствует, возвращается `403`, а текущая сессия сохраняется.
+
 ### Webhooks
 
 Webhook не использует пользовательский JWT. Он проверяет provider-specific подпись/secret и соответствие `channel_id` проекту. Точный алгоритм проверки для MAX/Telegram фиксируется при подключении реального provider.
 
-### Предлагаемые scopes
+### Scopes и роли
 
-Scopes проверяются вместе с текущей ролью из backend DB. Названия ниже — предложение для согласования:
+Backend сам вычисляет scopes по актуальной роли при выдаче и обновлении токена. При обработке каждого запроса scopes дополнительно ограничиваются scopes текущей роли из БД; role-specific проверки сервисов сохраняют иерархию управления участниками.
 
 | Scope | Доступ |
 |---|---|
 | `account:read` | Текущий account и его настройки |
-| `members:read` | Список участников |
-| `members:write` | Добавление, изменение роли и удаление участников |
-| `projects:read` | Чтение проектов |
-| `projects:write` | Создание и изменение проектов |
-| `dialogs:read` | Чтение доступных диалогов и истории |
-| `dialogs:write` | Операторские сообщения и заметки |
+| `members:read`, `members:write` | Просмотр и управление участниками с дополнительной проверкой допустимой роли |
+| `projects:read`, `projects:write` | Просмотр и управление проектами |
 | `agents:read`, `agents:write` | Чтение агента и изменение draft/release |
-| `channels:read`, `channels:write` | Чтение и управление каналами |
-| `catalog:read`, `catalog:write` | Чтение и изменение каталога |
-| `knowledge:read`, `knowledge:write` | Чтение и управление базой знаний |
-| `leads:read`, `leads:write` | Чтение и изменение заявок |
-| `analytics:read` | Аналитика |
-| `billing:read`, `billing:write` | Billing endpoints |
-| `operations:read` | Проверка статуса фоновых операций |
+| `dialogs:read`, `dialogs:write` | Чтение доступных диалогов, история и операторские сообщения |
+| `billing:read`, `billing:write` | Billing endpoints; запись доступна owner/admin |
 
-Точный scope каждого endpoint и окончательная role × scope matrix — TBD.
+| Роль | Scopes |
+|---|---|
+| `owner` | Все перечисленные scopes |
+| `admin` | Все перечисленные scopes; управление membership ограничено созданием/изменением/удалением `operator` |
+| `operator` | `dialogs:read`, `dialogs:write`; доступ к диалогу дополнительно проверяется по назначению |
 
 ## 4. Ошибки
 
@@ -475,7 +525,7 @@ Endpoints для leads и analytics фиксируются в соответст
 1. Request/response DTO и точные схемы для agent, channel, catalog и knowledge endpoints; routes для leads и analytics.
 2. Матрица scopes × роли × endpoint.
 3. Cross-tenant ресурсы возвращают маскирующий `404`, как указано в общей таблице ошибок; `403` используется при недостатке scope или роли для доступного ресурса.
-4. Формат `sub` от Bitrix: текущий verifier требует UUID, контракт identity описывает внешний immutable ID.
+4. Состав scopes и правила их формирования для ролей: определить при согласовании матрицы endpoint permissions.
 5. Idempotency-Key: формат, длина (текущая колонка — максимум 200 символов) и retention period.
 6. Лимиты количества вложений, файлов и частоты запросов; лимиты JSON body, текста и пагинации зафиксированы в разделе 9.
 7. Server-to-server credential: формат, выдача, хранение, rotation/revocation.

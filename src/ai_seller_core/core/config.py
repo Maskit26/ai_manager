@@ -13,12 +13,15 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_format: Literal["json", "text"] = "json"
     jwt_access_token_ttl_minutes: int = Field(default=15, ge=1, le=15)
-    jwt_issuer: Literal["ai-manager-web"] = "ai-manager-web"
+    jwt_issuer: Literal["ai-manager-api"] = "ai-manager-api"
     jwt_audience: Literal["ai-manager-api"] = "ai-manager-api"
     jwt_public_keys: dict[str, str] = Field(default_factory=dict)
+    jwt_private_key: SecretStr | None = None
+    jwt_active_kid: str | None = None
     jwt_standalone_enabled: bool = False
     jwt_standalone_secret: SecretStr | None = None
     onboarding_server_credential: SecretStr | None = None
+    auth_exchange_server_credential: SecretStr | None = None
     database_url: SecretStr
     qdrant_url: AnyHttpUrl | None = None
     qdrant_api_key: SecretStr | None = None
@@ -103,8 +106,25 @@ class Settings(BaseSettings):
                 raise ValueError("JWT_PUBLIC_KEYS must contain public keys only")
         return value
 
+    @field_validator("jwt_active_kid")
+    @classmethod
+    def validate_jwt_active_kid(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("JWT_ACTIVE_KID must not be empty")
+        return value
+
+    @field_validator("auth_exchange_server_credential")
+    @classmethod
+    def validate_auth_exchange_server_credential(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and len(value.get_secret_value()) < 32:
+            raise ValueError("AUTH_EXCHANGE_SERVER_CREDENTIAL must be at least 32 characters")
+        return value
+
     @model_validator(mode="after")
     def validate_deployment_profile(self) -> "Settings":
+        if (self.jwt_private_key is None) != (self.jwt_active_kid is None):
+            raise ValueError("JWT_PRIVATE_KEY and JWT_ACTIVE_KID must be configured together")
+
         if self.jwt_standalone_enabled:
             if self.app_env not in {"local", "development"}:
                 raise ValueError("JWT standalone mode is only allowed in development/local")
@@ -124,6 +144,15 @@ class Settings(BaseSettings):
                 )
             if not self.jwt_public_keys:
                 raise ValueError(f"JWT_PUBLIC_KEYS is required for the {self.app_env} profile")
+            if self.jwt_private_key is None or self.jwt_active_kid is None:
+                raise ValueError(
+                    "JWT_PRIVATE_KEY and JWT_ACTIVE_KID are required for the "
+                    f"{self.app_env} profile"
+                )
+            if self.auth_exchange_server_credential is None:
+                raise ValueError(
+                    f"AUTH_EXCHANGE_SERVER_CREDENTIAL is required for the {self.app_env} profile"
+                )
         return self
 
 

@@ -374,7 +374,7 @@ def _billing_token(private_key: object, *, account_id: str, scopes: list[str]) -
     now = int(time.time())
     return jwt.encode(
         {
-            "iss": "ai-manager-web",
+            "iss": "ai-manager-api",
             "aud": "ai-manager-api",
             "sub": str(uuid4()),
             "account_id": account_id,

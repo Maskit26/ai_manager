@@ -28,7 +28,7 @@ uv run uvicorn ai_seller_core.main:app --reload
 
 ### Профили конфигурации
 
-`APP_ENV` принимает `development`, `test`, `staging` или `production`. `DATABASE_URL` обязателен для всех профилей и должен использовать драйвер `postgresql+asyncpg`. Для `staging` и `production` также обязательны `QDRANT_URL` и `SECRET_ENCRYPTION_KEY`; формат ключа будет зафиксирован вместе с реализацией шифрования. `QDRANT_API_KEY` задаётся только при включённой аутентификации Qdrant.
+`APP_ENV` принимает `development`, `test`, `staging` или `production`. `DATABASE_URL` обязателен для всех профилей и должен использовать драйвер `postgresql+asyncpg`. Для `staging` и `production` также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. Закрытый JWT-ключ и S2S credential храните только в защищённом deployment secret store. `QDRANT_API_KEY` задаётся только при включённой аутентификации Qdrant.
 
 В development-профиле адрес Qdrant можно оставить локальным или не задавать. Credentials внешних AI/API-интеграций для запуска приложения не требуются. В production настройте значения через окружение процесса или защищённое хранилище секретов, а не через файл в репозитории.
 
@@ -120,7 +120,7 @@ Start-Process http://127.0.0.1:8000/docs
    sudoedit /etc/ai-seller-core/app.env
    ```
 
-   Не помещайте секреты в unit-файлы, командную строку или Git. Укажите как минимум `APP_ENV=production` и `DATABASE_URL`; для production также обязательны `QDRANT_URL` и `SECRET_ENCRYPTION_KEY`. `QDRANT_API_KEY` задавайте только при включённой аутентификации. Требования к формату ключа шифрования должны быть согласованы с реализацией шифрования; не используйте для него пароль БД или фиктивное значение. После редактирования проверьте владельца/права: файл должен принадлежать `root:ai-seller` с режимом `0640`, каталог — иметь режим `0750`.
+   Не помещайте секреты в unit-файлы, командную строку или Git. Укажите как минимум `APP_ENV=production` и `DATABASE_URL`; для production также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. `JWT_PUBLIC_KEYS` должен содержать публичный ключ, соответствующий активному `kid`; приватный ключ и S2S credential должны поступать из защищённого хранилища. `QDRANT_API_KEY` задавайте только при включённой аутентификации. Требования к формату ключа шифрования должны быть согласованы с реализацией шифрования; не используйте для него пароль БД или фиктивное значение. После редактирования проверьте владельца/права: файл должен принадлежать `root:ai-seller` с режимом `0640`, каталог — иметь режим `0750`.
 
 6. До запуска служб примените миграции, загрузив переменные из защищённого файла:
 

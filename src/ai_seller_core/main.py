@@ -10,7 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from ai_seller_core.api.auth import validate_public_keyring
+from ai_seller_core.api.auth import validate_public_keyring, validate_signing_key
 from ai_seller_core.api.error_handlers import (
     handle_http_error,
     register_exception_handlers,
@@ -121,6 +121,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging("api", settings)
     try:
         validate_public_keyring(settings)
+        validate_signing_key(settings)
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(database_lifespan(settings))
             app.state.settings = settings

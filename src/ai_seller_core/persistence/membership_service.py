@@ -133,6 +133,23 @@ async def get_active_membership_role(
     return None if role is None else AccountRole(role)
 
 
+async def list_active_memberships_for_user(
+    session: AsyncSession,
+    *,
+    user_id: str,
+) -> list[tuple[str, AccountRole]]:
+    _require_transaction(session)
+    result = await session.execute(
+        select(AccountMembership.account_id, AccountMembership.role)
+        .where(
+            AccountMembership.user_id == user_id,
+            AccountMembership.status == AccessStatus.ACTIVE.value,
+        )
+        .order_by(AccountMembership.account_id)
+    )
+    return [(str(account_id), AccountRole(role)) for account_id, role in result.all()]
+
+
 async def list_account_memberships(
     session: AsyncSession,
     *,

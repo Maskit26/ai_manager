@@ -13,6 +13,32 @@ class AccountRole(StrEnum):
     OPERATOR = "operator"
 
 
+_ALL_ACCOUNT_SCOPES = frozenset(
+    {
+        "account:read",
+        "projects:read",
+        "projects:write",
+        "members:read",
+        "members:write",
+        "agents:read",
+        "agents:write",
+        "dialogs:read",
+        "dialogs:write",
+        "billing:read",
+        "billing:write",
+    }
+)
+_ROLE_SCOPES = {
+    AccountRole.OWNER: _ALL_ACCOUNT_SCOPES,
+    AccountRole.ADMIN: _ALL_ACCOUNT_SCOPES,
+    AccountRole.OPERATOR: frozenset({"dialogs:read", "dialogs:write"}),
+}
+
+
+def scopes_for_role(role: AccountRole) -> frozenset[str]:
+    return _ROLE_SCOPES[AccountRole(role)]
+
+
 class ProjectPermission(StrEnum):
     READ = "read"
     MANAGE = "manage"

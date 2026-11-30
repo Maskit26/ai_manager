@@ -20,8 +20,10 @@ from ai_seller_core.api.auth import (
     UnknownIdentityError,
     VerifiedAccessToken,
     build_principal,
+    create_access_token,
     get_current_principal,
     validate_public_keyring,
+    validate_signing_key,
     verify_access_token,
 )
 from ai_seller_core.core.config import Settings
@@ -63,7 +65,7 @@ def make_token(
 ) -> str:
     now = int(time.time())
     payload: dict[str, Any] = {
-        "iss": "ai-manager-web",
+        "iss": "ai-manager-api",
         "aud": "ai-manager-api",
         "sub": SUBJECT,
         "account_id": ACCOUNT_ID,
@@ -99,6 +101,72 @@ def test_verify_access_token_uses_kid_and_returns_claims(
     assert verified.subject == SUBJECT
     assert verified.account_id == ACCOUNT_ID
     assert verified.scopes == frozenset({"dialogs:read"})
+
+
+def test_issued_access_token_matches_the_active_signing_key(
+    key_pair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    private_key, public_key = key_pair
+    private_key_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    settings = make_settings(
+        public_key,
+        jwt_private_key=private_key_pem,
+        jwt_active_kid="test-key",
+    )
+
+    validate_signing_key(settings)
+    token = create_access_token(
+        subject="145",
+        account_id=ACCOUNT_ID,
+        scopes={"dialogs:read"},
+        settings=settings,
+    )
+    verified = verify_access_token(token, settings)
+
+    assert verified.subject == "145"
+    assert verified.account_id == ACCOUNT_ID
+    assert verified.scopes == frozenset({"dialogs:read"})
+
+
+def test_signing_key_must_match_public_key_for_active_kid(
+    key_pair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    private_key, _ = key_pair
+    other_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other_public_key = other_private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    private_key_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    settings = make_settings(
+        other_public_key.decode("utf-8"),
+        jwt_private_key=private_key_pem,
+        jwt_active_kid="test-key",
+    )
+
+    with pytest.raises(ValueError, match="does not match"):
+        validate_signing_key(settings)
+
+
+def test_verify_access_token_accepts_non_uuid_external_subject(
+    key_pair: tuple[rsa.RSAPrivateKey, str],
+) -> None:
+    private_key, public_key = key_pair
+    settings = make_settings(public_key)
+    token = make_token(private_key, claims={"sub": "145"})
+
+    validate_public_keyring(settings)
+    verified = verify_access_token(token, settings)
+
+    assert verified.subject == "145"
 
 
 def test_verify_access_token_accepts_old_and_new_keys_during_rotation(
@@ -139,6 +207,9 @@ def test_verify_access_token_accepts_old_and_new_keys_during_rotation(
         ({"claims": {"aud": "other-api"}}, {}),
         ({"claims": {"iss": "other-issuer"}}, {}),
         ({"time_offsets": {"exp": 16 * 60}}, {}),
+        ({"claims": {"sub": ""}}, {}),
+        ({"claims": {"sub": "   "}}, {}),
+        ({"claims": {"sub": 145}}, {}),
         (
             {"time_offsets": {"iat": 60, "nbf": 0, "exp": 120}},
             {},
@@ -172,7 +243,7 @@ def test_verify_access_token_rejects_wrong_algorithm_unknown_kid_and_signature(
     settings = make_settings(public_key)
     wrong_algorithm = jwt.encode(
         {
-            "iss": "ai-manager-web",
+            "iss": "ai-manager-api",
             "aud": "ai-manager-api",
             "sub": SUBJECT,
             "account_id": ACCOUNT_ID,
@@ -246,6 +317,29 @@ async def test_build_principal_resolves_bitrix_mapping_and_current_role(
         "account_id": ACCOUNT_ID,
         "user_id": "backend-user-id",
     }
+
+
+@pytest.mark.anyio
+async def test_build_principal_limits_old_scopes_to_current_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = VerifiedAccessToken(
+        subject=SUBJECT,
+        account_id=ACCOUNT_ID,
+        scopes=frozenset({"account:read", "dialogs:read", "members:write"}),
+    )
+    monkeypatch.setattr(
+        "ai_seller_core.api.auth.resolve_user_id",
+        AsyncMock(return_value="backend-user-id"),
+    )
+    monkeypatch.setattr(
+        "ai_seller_core.api.auth.get_active_membership_role",
+        AsyncMock(return_value=AccountRole.OPERATOR),
+    )
+
+    principal = await build_principal(_Session(), token)
+
+    assert principal.scopes == frozenset({"dialogs:read"})
 
 
 @pytest.mark.anyio

@@ -152,7 +152,7 @@ def _token(private_key: Any, *, scopes: list[str] | None = None) -> str:
     now = int(time.time())
     return jwt.encode(
         {
-            "iss": "ai-manager-web",
+            "iss": "ai-manager-api",
             "aud": "ai-manager-api",
             "sub": str(uuid4()),
             "account_id": str(uuid4()),
