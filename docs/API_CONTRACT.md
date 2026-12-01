@@ -178,7 +178,7 @@ Backend сам вычисляет scopes по актуальной роли пр
 |---|---|
 | `owner` | Все перечисленные scopes |
 | `admin` | Все перечисленные scopes; управление membership ограничено созданием/изменением/удалением `operator` |
-| `operator` | `dialogs:read`, `dialogs:write`; доступ к диалогу дополнительно проверяется по назначению |
+| `operator` | `dialogs:read`, `dialogs:write`; в доступных диалогах доступны все действия по ведению диалога, кроме настройки диалога и LLM; доступ проверяется по назначению |
 
 ## 4. Ошибки
 
@@ -301,10 +301,13 @@ POST /api/v1/webhooks/{provider}/{channel_id}
 | `POST` | `/api/v1/projects/{project_id}/dialogs` | Принять сообщение через authenticated API; InboxEvent и job создаются в одной транзакции | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/messages` | Поставить операторское сообщение в worker/Outbox | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/notes` | Поставить внутреннюю системную заметку в worker | `202` |
+| `POST` | `/api/v1/dialogs/{dialog_id}/escalation/accept` | Принять доступную неназначенную эскалацию | `202` |
+| `POST` | `/api/v1/dialogs/{dialog_id}/escalation/resolve` | Завершить эскалацию | `202` |
+| `POST` | `/api/v1/dialogs/{dialog_id}/bot/resume` | Возобновить автоматические ответы бота согласно настройке проекта/диалога | `202` |
 
 `POST /projects/{project_id}/dialogs` требует `dialogs:write` и project-manager права. Тело содержит `channel_id`, `customer_id`, `external_chat_id`, `text` и необязательный `external_message_id`. `Idempotency-Key` обязателен и используется как `provider_event_id`; HTTP idempotency и уникальность Inbox предотвращают повторное создание задания. Ответ `202` содержит `status`, `event_id` и признак `duplicate`. HTTP handler не создаёт `DialogSession`; его создаёт worker при обработке InboxEvent.
 
-Операторское сообщение и системная заметка требуют `dialogs:write` и доступа к конкретному диалогу. Owner/admin видят диалоги своего account; operator получает полный доступ только к назначенным ему активным диалогам. До назначения оператор видит в общей очереди только ограниченную карточку; полная история доступна после назначения. Автор сообщения определяется из principal; поле `role` в запросе не принимается. Оба запроса требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`.
+Операторское сообщение, системная заметка и команды эскалации требуют `dialogs:write` и доступа к конкретному диалогу. Owner/admin видят диалоги своего account; operator получает полный доступ к назначенным ему активным диалогам и может принять доступную неназначенную эскалацию. До назначения оператор видит в общей очереди только ограниченную карточку; полная история доступна после назначения. В доступном диалоге оператор может выполнять все действия по ведению диалога, включая завершение эскалации и возобновление бота; настройка диалога и LLM ему недоступны. Автор сообщения определяется из principal; поле `role` в запросе не принимается. Все команды требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`. После завершения эскалации автоматические ответы возобновляются согласно настроенной политике проекта/диалога.
 
 Роли `user`, `assistant`, `operator`, `system` и статус `not_required` добавлены миграцией `20261207_dialog_message_roles`. Outbox ссылается на соответствующее исходящее сообщение через `chat_message_id`, что позволяет обновлять его delivery status после доставки.
 
@@ -388,11 +391,30 @@ GET /api/v1/ws
 
 Правила ролей реализуются существующими membership services. Владелец и администратор не взаимозаменяемы; запрет на удаление/понижение последнего owner сохраняется.
 
+### Project invitations и участники проекта (запланированный контракт, не реализовано)
+
+Пользователь проходит обычную регистрацию и onboarding, получает собственный аккаунт с ролью `owner`, а затем может принять приглашение в чужой проект. Приглашение создаёт отдельное project membership напрямую между `project_id` и canonical `user_id`; оно не создаёт и не изменяет `account_memberships` владельца проекта. `account_id` в JWT остаётся личным аккаунтом пользователя; доступ к проекту проверяется по project membership.
+
+| Method | Path | Назначение |
+|---|---|---|
+| `POST` | `/api/v1/projects/{project_id}/invitations` | Создать приглашение с ролью `admin` или `operator`; вернуть invitation token для формирования ссылки |
+| `POST` | `/api/v1/project-invitations/accept` | Принять приглашение после обычной аутентификации и onboarding |
+| `DELETE` | `/api/v1/projects/{project_id}/invitations/{invitation_id}` | Отозвать не принятое приглашение |
+| `GET` | `/api/v1/projects/{project_id}/members` | Получить участников проекта |
+| `PATCH` | `/api/v1/projects/{project_id}/members/{membership_id}` | Изменить project role или статус |
+| `DELETE` | `/api/v1/projects/{project_id}/members/{membership_id}` | Удалить участника из проекта |
+
+Создание приглашения принимает `{ "role": "admin" | "operator" }`. Принятие принимает `{ "token": "<opaque invitation token>" }` и использует user identity текущего principal; API не создаёт вторую backend identity при повторной регистрации того же Bitrix user. Сырой token возвращается только при создании приглашения; хранится его hash. Приглашение принимается один раз. Точный срок действия приглашения определяется при реализации и должен возвращаться в ответе создания.
+
+Владелец проекта — owner аккаунта, к которому принадлежит проект; он может приглашать, менять и удалять `admin`/`operator`. Project `admin` может приглашать, менять и удалять только `operator`; project `operator` не управляет участниками. Project role даёт доступ только к указанному проекту и не предоставляет account-wide прав. Текущие роли `admin`/`operator` в `account_memberships` не используются как замена проектному членству.
+
+Все изменяющие операции используют `Idempotency-Key`. Доступ к проектному маршруту проверяется по связи проекта с аккаунтом и активному project membership либо владению аккаунтом проекта; `account_id` в токене приглашённого может отличаться от `project.account_id`. Права по отдельным разделам и отдельным агентам отложены на будущее и не входят в этот контракт.
+
 ### Projects
 
 | Method | Path | Назначение |
 |---|---|---|
-| `GET` | `/api/v1/projects` | Список проектов текущего account |
+| `GET` | `/api/v1/projects` | Список собственных проектов и проектов, где пользователь — активный участник |
 | `POST` | `/api/v1/projects` | Создание проекта |
 | `GET` | `/api/v1/projects/{project_id}` | Получение проекта |
 | `PATCH` | `/api/v1/projects/{project_id}` | Обновление проекта |
@@ -400,7 +422,7 @@ GET /api/v1/ws
 | `DELETE` | `/api/v1/projects/{project_id}` | Запрос удаления/retention flow |
 | `POST` | `/api/v1/projects/{project_id}/restore` | Восстановление в установленный период |
 
-Создание принимает только `locale` и `timezone`; сервер создаёт проект со `settings={}` и `status="active"`. Создание проверяет активную подписку, `project_create` entitlement и квоту `max_projects`; отсутствие разрешающей подписки возвращает `402`, превышение квоты — `403`. PATCH меняет только `locale`/`timezone` и проверяет `configuration` entitlement: активная подписка или configuration grace period. Чтение требует `projects:read`, изменения — `projects:write`; сервис проверяет роль и `project.account_id == principal.account_id`.
+Создание принимает только `locale` и `timezone`; сервер создаёт проект со `settings={}` и `status="active"`. Создание проверяет активную подписку, `project_create` entitlement и квоту `max_projects`; отсутствие разрешающей подписки возвращает `402`, превышение квоты — `403`. PATCH меняет только `locale`/`timezone` и проверяет `configuration` entitlement: активная подписка или configuration grace period. Чтение требует `projects:read`, изменения — `projects:write`; сервис проверяет владение аккаунтом проекта либо активное project membership с подходящей ролью. `account_id` в JWT остаётся личным контекстом и не подменяется аккаунтом приглашённого проекта.
 
 `POST .../archive` и `DELETE /api/v1/projects/{project_id}` создают retention-запрос и отвечают `202` со статусом проекта `archived` и статусом удаления `pending`. Восстановление отвечает проектом при допустимом состоянии retention-запроса; конфликт состояния отображается как `409`.
 
@@ -417,10 +439,35 @@ GET /api/v1/ws
 | `POST` | `/api/v1/projects/{project_id}/agent/publish` | Публикация неизменяемого release snapshot |
 | `POST` | `/api/v1/projects/{project_id}/agent/rollback` | Переключение active release |
 | `PATCH` | `/api/v1/projects/{project_id}/agent/status` | Управление состоянием агента |
+| `GET` | `/api/v1/scenario-templates` | Список опубликованных общих шаблонов, доступных всем tenant-ам |
+| `GET` | `/api/v1/scenario-templates/{template_id}` | Метаданные и опубликованные версии общего шаблона |
+| `POST` | `/api/v1/projects/{project_id}/agent/draft/scenario-template-installations` | Установка выбранной версии шаблона в draft агента как локальной копии |
+| `GET`, `POST` | `/api/v1/projects/{project_id}/scenario-templates` | Список и создание приватных шаблонов проекта |
+| `GET`, `PATCH` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}` | Чтение и изменение draft приватного шаблона проекта |
+| `POST` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}/versions` | Создание новой неизменяемой версии приватного шаблона |
+| `POST` | `/api/v1/platform/scenario-templates` | Создание общего шаблона администратором платформы |
+| `POST` | `/api/v1/platform/scenario-templates/{template_id}/versions` | Создание версии общего шаблона администратором платформы |
+| `POST` | `/api/v1/platform/scenario-templates/{template_id}/publish` | Публикация версии в каталоге для всех tenant-ов |
+| `POST` | `/api/v1/projects/{project_id}/agent/test-sessions` | Создать изолированный preview текущего draft |
+| `GET` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}` | Состояние тестового прогона и версия draft |
+| `GET` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/messages` | История тестового чата |
+| `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/messages` | Отправить синтетическое сообщение и запустить preview |
+| `PATCH` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/messages/{message_id}` | Отредактировать тестовое сообщение и повторить обработку |
+| `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/restart` | Создать новый тестовый прогон без закрытия панели |
+| `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/pause` | Приостановить тестовый прогон |
+| `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/resume` | Возобновить тестовый прогон |
 
-Чтение требует `agents:read`, изменения — `agents:write`; доступ к проекту и tenant проверяются сервисами. Создание агента транзакционно проверяет `agent_create` entitlement и резервирует слот. Сохранение draft, валидация, публикация и rollback проверяют `configuration` entitlement: активная подписка или configuration grace period. Отсутствие разрешающей подписки возвращает `402`, превышение project/agent limit или неактивный проект — `403`. Draft/release config допускает только `agent_mode`, `prompt`, `tone`, `model_settings`, `sales_rules`, `functions`, `response_settings` и `scenario_graph`; secret-like поля и credentials запрещены. LLM-настройки принадлежат агенту/release; отдельные per-dialog model settings не поддерживаются.
+Для endpoints чтения требуется `agents:read`, для создания/изменения/управления прогоном — `agents:write` и доступ к проекту. `POST test-sessions` создаёт сессию на snapshot текущего draft и возвращает `201 Created` с `test_session_id`, `draft_revision`, `current_run_id` и `status`; `GET test-sessions/{id}` возвращает эти поля и `created_at`/`updated_at`. `GET .../messages` возвращает `{items, next_cursor}`; элемент `items` содержит `message_id`, `run_id`, `role` (`user`, `assistant` или `operator`), `content`, `created_at`, `revision`, `branch_id` и `status`. Создание сообщения и редактирование требуют `{content}` и возвращают `202 Accepted` с `operation_id`; restart/pause/resume также возвращают `202` с `operation_id`. Результат restart включает новый `run_id`. Все изменяющие запросы требуют `Idempotency-Key`.
 
-Формат `scenario_graph`, типы узлов, связи и допустимые переходы должны быть определены отдельной схемой до реализации. API принимает только валидируемую конфигурацию; произвольный код из графа не исполняется.
+Изменения тестового прогона публикуются через tenant- и project-scoped WebSocket-события `test.session.updated` (`test_session_id`, `run_id`, `status`), `test.message.created` (`test_session_id`, `run_id`, `message_id`) и `test.operation.updated` (`test_session_id`, `operation_id`, `status`). Подписка проверяет доступ к проекту и соответствующий `agents:read` scope; тестовые события не публикуются как production-события диалогов. DTO, статусы и payload этих событий являются частью контракта и должны быть определены до реализации endpoint.
+
+Test sessions/messages изолированы от production `chat_sessions`, покупателей, лидов и каналов; они не создают production MAX Outbox. Создание тестовой сессии и чтение истории синхронны; отправка/редактирование сообщения, restart, pause и resume фиксируются как durable jobs. История теста включает время сообщения и сохраняет предыдущие редакции/результаты replay. Часть 5 поддерживает в тестовом чате текстовые сообщения; API-поддержка media/voice и соответствующие DTO добавляются в Части 9. Метаданные токенов/стоимости добавляются в Части 6, retrieval-метаданные — в Части 8; до этого API не возвращает фиктивные значения.
+
+Чтение требует `agents:read`, изменения — `agents:write`; доступ к проекту и tenant проверяются сервисами. Создание агента транзакционно проверяет `agent_create` entitlement и резервирует слот. Сохранение draft, валидация, публикация и rollback проверяют `configuration` entitlement: активная подписка или configuration grace period. Отсутствие разрешающей подписки возвращает `402`, превышение project/agent limit или неактивный проект — `403`. Полный draft/release config допускает только `prompt`, `tone`, `model_settings`, `sales_rules`, `functions`, `response_settings` и `scenario_graph`; `agent_mode`, secret-like поля и credentials запрещены. Валидация конфигурации проверяет допустимые типы узлов для текущей части реализации; `model_settings` обязательны только если граф содержит LLM-узел. В Части 5 allowlist действий ограничен текстовым обменом и эскалацией; вызов зарегистрированной функции как действие сценария требует отдельного типа узла и входит в последующую часть ТЗ. LLM-настройки принадлежат агенту/release; отдельные per-dialog model settings не поддерживаются.
+
+Схема `scenario_graph` v1, типы узлов, связи и допустимые переходы определены в Части 5 [BACKEND_MVP_TZ.md](./BACKEND_MVP_TZ.md). Условия поддерживают `match_mode` `all` (AND) или `any` (OR); для текстовых совпадений доступны `match_type` `exact` и `partial` в Части 5, а `semantic` — с Части 6. Семантический режим сравнивает входящее сообщение с настроенными фразами сценария, не выполняя поиск по базе знаний/каталогу и не генерируя ответ. Группы сценариев служат только организацией и не влияют на выбор. В Части 5 поддерживаются только текстовые шаблоны с 1–5 вариантами; один вариант выбирается случайно с равной вероятностью. Если несколько независимых сценариев подходят событию, backend запускает один: с наивысшим `priority`, а при равенстве — с лексикографически меньшим `id`. Это правило диспетчеризации сценариев, а не встроенная возможность LangGraph; условные переходы внутри выбранного сценария задаются его графом. Если совпадений нет, `response_settings.unmatched_action` определяет действие по умолчанию. Неисправимая ошибка, не позволяющая безопасно завершить сценарий, приводит к автоматической эскалации оператору. Медиа, кнопки/клавиатуры и LLM-узлы не входят в реализацию Части 5; их добавление выполняется в соответствующих частях ТЗ. API принимает только валидируемую конфигурацию; произвольный код из графа не исполняется.
+
+Общий каталог возвращает только опубликованные платформой шаблоны; чтение требует tenant scope `agents:read`. Публикация доступна только платформенному администратору через отдельную платформенную авторизацию и `platform:scenario_templates:write`; tenant-роли `owner`/`admin` не дают этих прав. Проектные шаблоны и установки шаблонов требуют `agents:read`/`agents:write` соответственно и доступа к указанному проекту. Запрос установки содержит `template_id` и опубликованную `version`; установка фиксирует выбранную версию и атомарно копирует определение (включая весь bundle) в draft агента, сохраняя там `source_template_id`, `source_version` и `installation_id`, и возвращая `installation_id`, исходную версию и ID добавленных сценариев. Дальнейшие изменения копии не меняют исходный шаблон, а обновление не происходит автоматически. Все изменяющие операции требуют `Idempotency-Key`; доступ к чужому проектному шаблону возвращает маскирующий `404`.
 
 Планируемые API endpoints для фронтенда:
 
@@ -522,7 +569,7 @@ Endpoints для leads и analytics фиксируются в соответст
 
 ## 11. TBD перед утверждением
 
-1. Request/response DTO и точные схемы для agent, channel, catalog и knowledge endpoints; routes для leads и analytics.
+1. Request/response DTO и точные схемы для agent, channel, catalog, knowledge и test-chat endpoints; routes для leads и analytics.
 2. Матрица scopes × роли × endpoint.
 3. Cross-tenant ресурсы возвращают маскирующий `404`, как указано в общей таблице ошибок; `403` используется при недостатке scope или роли для доступного ресурса.
 4. Состав scopes и правила их формирования для ролей: определить при согласовании матрицы endpoint permissions.
