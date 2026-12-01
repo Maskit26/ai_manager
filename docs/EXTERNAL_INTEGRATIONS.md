@@ -225,27 +225,21 @@
 ### 1.6. Модель канала в БД (таблица `channels`)
 
 ```sql
--- Соответствует core-architecture.md сущность channels
 CREATE TABLE channels (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES projects(id),
-    type VARCHAR(32) NOT NULL,  -- 'max'
-    name VARCHAR(255),          -- название для админки
-    credentials JSONB NOT NULL, -- зашифрованные: {"bot_token": "...", "webhook_secret": "..."}
-    inbound_mode VARCHAR(16) NOT NULL DEFAULT 'webhook', -- 'webhook' | 'long_polling'
-    health_state VARCHAR(24) NOT NULL DEFAULT 'requires_setup', -- healthy|degraded|failed|requires_setup|disabled
-    failure_domain VARCHAR(32),                          -- credentials|permissions|subscription|provider_outage|rate_limit|configuration|unknown
-    last_error TEXT,
-    capabilities JSONB NOT NULL DEFAULT '{}',            -- см. ChannelCapabilities
-    webhook_url VARCHAR(500),                            -- зарегистрированный URL
-    created_at TIMESTAMPTZ DEFAULT now(),
-    updated_at TIMESTAMPTZ DEFAULT now()
+    project_id VARCHAR(100) NOT NULL REFERENCES projects(id),
+    channel_id VARCHAR(100) NOT NULL,
+    max_bot_id VARCHAR(100),
+    max_bot_access_token_encrypted TEXT,
+    max_webhook_secret_encrypted TEXT,
+    webhook_secret_hash VARCHAR(255),
+    max_webhook_registered_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, channel_id),
+    CONSTRAINT uq_channels_max_bot_id UNIQUE (max_bot_id)
 );
-
--- Индексы
-CREATE INDEX idx_channels_project ON channels(project_id);
-CREATE INDEX idx_channels_type_health ON channels(type, health_state);
 ```
+
+MAX bot token and webhook secret are encrypted using `SECRET_ENCRYPTION_KEY`; only the webhook-secret hash is used to validate incoming requests. A MAX bot ID is globally unique across channels.
 
 **Пример `capabilities` для MAX:**
 ```json

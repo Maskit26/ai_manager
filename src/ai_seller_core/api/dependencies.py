@@ -1,5 +1,6 @@
 from typing import Annotated
 
+import httpx
 from fastapi import Depends, Header, HTTPException, Request, Security, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +14,16 @@ from ai_seller_core.persistence.payment_service import (
     PaymentProviderNotConfiguredError,
 )
 
+
+def get_max_api_client(request: Request) -> httpx.AsyncClient:
+    client = getattr(request.app.state, "max_api_client", None)
+    if client is None:
+        raise RuntimeError("MAX API client is not initialized")
+    return client
+
+
 DatabaseSession = Annotated[AsyncSession, Depends(get_session)]
+MaxApiClient = Annotated[httpx.AsyncClient, Depends(get_max_api_client)]
 AccountReader = Annotated[
     Principal,
     Security(get_current_principal, scopes=["account:read"]),

@@ -466,11 +466,26 @@ class Channel(Base):
             name="fk_channels_project_id_projects",
             ondelete="RESTRICT",
         ),
+        UniqueConstraint("max_bot_id", name="uq_channels_max_bot_id"),
         PrimaryKeyConstraint("project_id", "channel_id", name="pk_channels"),
     )
 
     project_id: Mapped[str] = mapped_column(String(100), nullable=False)
     channel_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    max_bot_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    max_bot_access_token_encrypted: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    max_webhook_secret_encrypted: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    webhook_secret_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    max_webhook_registered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -576,7 +591,11 @@ class AgentRelease(Base):
 class BackgroundJob(Base):
     __tablename__ = "background_jobs"
     __table_args__ = (
-        UniqueConstraint("idempotency_key", name="uq_background_jobs_idempotency"),
+        UniqueConstraint(
+            "project_id",
+            "idempotency_key",
+            name="uq_background_jobs_project_idempotency",
+        ),
         Index("ix_background_jobs_claim", "queue", "status", "available_at"),
         Index(
             "ix_background_jobs_status_available_priority",
@@ -657,7 +676,11 @@ class InboxEvent(Base):
 class OutboxMessage(Base):
     __tablename__ = "outbox"
     __table_args__ = (
-        UniqueConstraint("idempotency_key", name="uq_outbox_idempotency"),
+        UniqueConstraint(
+            "project_id",
+            "idempotency_key",
+            name="uq_outbox_project_idempotency",
+        ),
         Index("ix_outbox_delivery", "status", "available_at"),
         Index("ix_outbox_project", "project_id"),
         ForeignKeyConstraint(

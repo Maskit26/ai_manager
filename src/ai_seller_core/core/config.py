@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     secret_encryption_key: SecretStr | None = None
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
+    public_api_base_url: AnyHttpUrl | None = None
     job_poll_interval_seconds: float = 1.0
     job_lease_seconds: int = 60
     project_deletion_retention_days: int | None = Field(default=None, ge=1)
@@ -111,6 +112,23 @@ class Settings(BaseSettings):
     def validate_jwt_active_kid(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError("JWT_ACTIVE_KID must not be empty")
+        return value
+
+    @field_validator("public_api_base_url")
+    @classmethod
+    def validate_public_api_base_url(
+        cls, value: AnyHttpUrl | None
+    ) -> AnyHttpUrl | None:
+        if value is None:
+            return None
+        if value.scheme != "https":
+            raise ValueError("PUBLIC_API_BASE_URL must use HTTPS")
+        if value.port not in (None, 443):
+            raise ValueError("PUBLIC_API_BASE_URL must use port 443")
+        if value.username is not None or value.password is not None:
+            raise ValueError("PUBLIC_API_BASE_URL must not contain credentials")
+        if value.query is not None or value.fragment is not None:
+            raise ValueError("PUBLIC_API_BASE_URL must not contain query or fragment")
         return value
 
     @field_validator("auth_exchange_server_credential")

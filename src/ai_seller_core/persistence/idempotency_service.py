@@ -99,6 +99,37 @@ async def execute_idempotently(
     raise RuntimeError("Unable to claim idempotency key after concurrent retries")
 
 
+async def get_idempotent_response(
+    session: AsyncSession,
+    *,
+    scope: str,
+    operation: str,
+    key: str,
+    request_data: dict[str, Any],
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    if not session.in_transaction():
+        raise RuntimeError("Idempotency operations require an active transaction")
+
+    current_time = now or datetime.now(UTC)
+    record = await session.scalar(
+        select(ApiIdempotencyRecord)
+        .where(
+            ApiIdempotencyRecord.scope == scope,
+            ApiIdempotencyRecord.operation == operation,
+            ApiIdempotencyRecord.key_hash == _digest(key),
+        )
+        .with_for_update()
+    )
+    if record is None:
+        return None
+    if record.expires_at <= current_time:
+        await session.delete(record)
+        await session.flush()
+        return None
+    return _replay_response(record, _request_hash(request_data))
+
+
 async def purge_expired_idempotency_records(
     session: AsyncSession,
     *,

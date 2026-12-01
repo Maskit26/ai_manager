@@ -2,9 +2,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
 from ai_seller_core.persistence.models import BackgroundJob
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 
 async def claim_job(
@@ -58,15 +61,49 @@ async def enqueue_job(
 ) -> BackgroundJob:
     if "project_id" in payload and payload["project_id"] != project_id:
         raise ValueError("Job payload project_id must match the job project_id")
-    job = BackgroundJob(
-        project_id=project_id,
-        queue=queue,
-        kind=kind,
-        payload={**payload, "project_id": project_id},
-        idempotency_key=idempotency_key,
-        correlation_id=correlation_id,
-        priority=priority,
+    job_payload = {**payload, "project_id": project_id}
+    statement = (
+        insert(BackgroundJob)
+        .values(
+            project_id=project_id,
+            queue=queue,
+            kind=kind,
+            payload=job_payload,
+            idempotency_key=idempotency_key,
+            correlation_id=correlation_id,
+            priority=priority,
+        )
+        .on_conflict_do_nothing(
+            constraint="uq_background_jobs_project_idempotency"
+        )
+        .returning(BackgroundJob.id)
     )
-    session.add(job)
-    await session.flush()
-    return job
+    job_id = (await session.execute(statement)).scalar_one_or_none()
+    if job_id is not None:
+        job = await session.scalar(
+            select(BackgroundJob).where(BackgroundJob.id == job_id)
+        )
+        if job is None:
+            raise RuntimeError("Inserted background job could not be loaded")
+        return job
+
+    existing_job = await session.scalar(
+        select(BackgroundJob)
+        .where(
+            BackgroundJob.project_id == project_id,
+            BackgroundJob.idempotency_key == idempotency_key,
+        )
+        .with_for_update()
+    )
+    if existing_job is None:
+        raise RuntimeError("Idempotency conflict without an existing background job")
+    if (
+        existing_job.queue != queue
+        or existing_job.kind != kind
+        or existing_job.priority != priority
+        or existing_job.payload != redact_sensitive_data(job_payload)
+    ):
+        raise IdempotencyConflictError(
+            "Idempotency key was reused with different background job data"
+        )
+    return existing_job

@@ -159,7 +159,21 @@ Refresh endpoint принимает токен только из cookie, вып�
 
 ### Webhooks
 
-Webhook не использует пользовательский JWT. Он проверяет provider-specific подпись/secret и соответствие `channel_id` проекту. Точный алгоритм проверки для MAX/Telegram фиксируется при подключении реального provider.
+MAX webhook не использует пользовательский JWT. MAX подключается через `POST /api/v1/projects/{project_id}/channels/max/connect` от имени менеджера проекта с правом `projects:write`:
+
+```json
+{
+  "bot_access_token": "<MAX bot access token>"
+}
+```
+
+Backend проверяет токен через MAX `GET /me`, создаёт канал `max:{bot_id}`, шифрует bot token и генерирует отдельный webhook secret. Затем он регистрирует подписку MAX на `message_created` и `message_callback`, передавая callback URL и secret в `POST /subscriptions`. Ответ содержит `channel_id`, сведения о боте, `webhook_url` и `connected`.
+
+Для запроса обязателен заголовок `Idempotency-Key`. Повтор с тем же ключом и тем же bot token возвращает сохранённый результат; тот же ключ с другим проектом или токеном возвращает `409`.
+
+Для подключения необходимо настроить `PUBLIC_API_BASE_URL` — публичный HTTPS origin на порту 443, доступный MAX, и `SECRET_ENCRYPTION_KEY` для шифрования учётных данных. При ошибке регистрации канал сохраняется без отметки об успешной подписке; повторный вызов connect повторно регистрирует подписку с тем же webhook secret.
+
+Endpoint `POST /api/v1/webhooks/max/{project_id}/{channel_id}` проверяет заголовок `X-Max-Bot-Api-Secret` и находит канал в рамках проекта. Webhook secret хранится зашифрованным для повторной регистрации MAX и отдельно в виде PBKDF2-хэша для проверки входящих запросов.
 
 ### Scopes и роли
 
@@ -258,37 +272,49 @@ GET /api/v1/operations/{operation_id}
 
 ### Webhook провайдера
 
-Предлагаемый маршрут:
+Подключение MAX:
 
 ```http
-POST /api/v1/webhooks/{provider}/{channel_id}
+POST /api/v1/projects/{project_id}/channels/max/connect
+Content-Type: application/json
+
+{"bot_access_token": "<MAX bot access token>"}
 ```
 
-`provider` для начального подключения: `max`; при невозможности подключения — `telegram`. Provider-specific payload преобразуется адаптером в нормализованное входящее событие.
+Backend проверяет токен через MAX `GET /me`, создаёт tenant-scoped канал `max:{bot_id}`, сохраняет токен и сгенерированный webhook secret зашифрованными и вызывает MAX `POST /subscriptions`. Callback URL строится из `PUBLIC_API_BASE_URL`; настройка обязательна и должна быть публично доступна по HTTPS/443. MAX подписывается на `message_created` и `message_callback`.
+
+При сетевой ошибке или отказе MAX канал остаётся созданным, а отметка успешной регистрации не устанавливается. Повторный вызов connect использует сохранённый webhook secret. MAX `POST /subscriptions` настраивает или обновляет подписку бота; повтор с тем же URL и secret безопасно восстанавливает регистрацию после потерянного ответа.
+
+Входящий маршрут:
+
+```http
+POST /api/v1/webhooks/max/{project_id}/{channel_id}
+```
+
+Пара `project_id`/`channel_id` однозначно задаёт tenant-scoped канал. Backend проверяет `X-Max-Bot-Api-Secret`, нормализует MAX Update и сохраняет сообщение/callback в Inbox и очередь до подтверждения webhook-запроса. Повтор события дедуплицируется; неподдерживаемые типы сохраняются в Inbox без job.
 
 Последовательность:
 
-1. Проверить provider signature/secret и принадлежность канала проекту.
-2. Проверить обязательные поля и ограничения размера.
+1. Проверить `X-Max-Bot-Api-Secret` и принадлежность канала проекту.
+2. Проверить обязательные поля MAX Update и ограничения размера.
 3. В одной транзакции зафиксировать Inbox event и durable processing job.
-4. Только после commit вернуть `202 Accepted` (или обязательный provider handshake response).
+4. Только после commit вернуть HTTP `200 OK`, как требует MAX.
 5. Не запускать LLM и не ждать worker внутри HTTP-запроса.
 
-Идемпотентность provider events: уникальность `(project_id, channel_id, provider_event_id)`.
+Идемпотентность provider events: `provider_event_id` строится как SHA-256 от канонического JSON payload; уникальность в БД — `(project_id, channel_id, provider_event_id)`.
 
-Предлагаемый ответ:
+Ответ:
 
 ```json
 {
+  "ok": true,
   "event_id": "uuid",
-  "operation_id": "uuid",
-  "message_id": null,
-  "dialog_id": null,
-  "status": "accepted"
+  "duplicate": false,
+  "ignored": false
 }
 ```
 
-`message_id`/`dialog_id` могут быть `null`, пока worker не создал сообщение/сессию. После обработки доступен `operation_id` и событие по WebSocket/история диалога.
+Для повторной доставки того же Update ответ содержит `duplicate: true` и ID уже сохранённого Inbox-события.
 
 ### Dialog endpoints
 

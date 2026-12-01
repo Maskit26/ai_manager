@@ -1,10 +1,14 @@
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.jobs.repository import enqueue_job
+from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
 from ai_seller_core.persistence.models import OutboxMessage
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.persistence.session_lease import SessionLease, assert_current_fence
 
 
@@ -24,20 +28,55 @@ async def enqueue_outbound_message(
 ) -> OutboxMessage:
     """Write delivery intent and its durable job in the caller's transaction."""
     await assert_current_fence(session, lease=lease)
-    message = OutboxMessage(
-        project_id=project_id,
-        channel_id=channel_id,
-        session_id=session_id,
-        chat_message_id=chat_message_id,
-        kind=message_kind,
-        destination=channel_id,
-        aggregate_id=session_id,
-        payload=payload,
-        idempotency_key=idempotency_key,
-        deadline_at=deadline_at,
+    statement = (
+        insert(OutboxMessage)
+        .values(
+            project_id=project_id,
+            channel_id=channel_id,
+            session_id=session_id,
+            chat_message_id=chat_message_id,
+            kind=message_kind,
+            destination=channel_id,
+            aggregate_id=session_id,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            deadline_at=deadline_at,
+        )
+        .on_conflict_do_nothing(constraint="uq_outbox_project_idempotency")
+        .returning(OutboxMessage.id)
     )
-    session.add(message)
-    await session.flush()
+    message_id = (await session.execute(statement)).scalar_one_or_none()
+    if message_id is None:
+        existing_message = await session.scalar(
+            select(OutboxMessage)
+            .where(
+                OutboxMessage.project_id == project_id,
+                OutboxMessage.idempotency_key == idempotency_key,
+            )
+            .with_for_update()
+        )
+        if existing_message is None:
+            raise RuntimeError("Idempotency conflict without an existing outbox message")
+        if (
+            existing_message.channel_id != channel_id
+            or existing_message.session_id != session_id
+            or existing_message.chat_message_id != chat_message_id
+            or existing_message.kind != message_kind
+            or existing_message.destination != channel_id
+            or existing_message.aggregate_id != session_id
+            or existing_message.deadline_at != deadline_at
+            or existing_message.payload != redact_sensitive_data(payload)
+        ):
+            raise IdempotencyConflictError(
+                "Idempotency key was reused with different outbox message data"
+            )
+        return existing_message
+
+    message = await session.scalar(
+        select(OutboxMessage).where(OutboxMessage.id == message_id)
+    )
+    if message is None:
+        raise RuntimeError("Inserted outbox message could not be loaded")
     await enqueue_job(
         session,
         project_id=project_id,

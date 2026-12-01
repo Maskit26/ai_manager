@@ -20,6 +20,7 @@ from ai_seller_core.api.v1.realtime import RealtimeHub, RealtimePoller
 from ai_seller_core.api.v1.router import router as v1_router
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.core.logging import configure_logging
+from ai_seller_core.core.max_api import MAX_API_BASE_URL, MAX_API_TIMEOUT_SECONDS
 from ai_seller_core.persistence.base import database_lifespan, get_session_factory
 
 logger = logging.getLogger(__name__)
@@ -125,6 +126,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(database_lifespan(settings))
             app.state.settings = settings
+            app.state.max_api_client = await stack.enter_async_context(
+                httpx.AsyncClient(
+                    base_url=MAX_API_BASE_URL,
+                    timeout=MAX_API_TIMEOUT_SECONDS,
+                )
+            )
             hub = RealtimeHub()
             app.state.realtime_hub = hub
             poller_task = asyncio.create_task(

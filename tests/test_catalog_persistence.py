@@ -24,6 +24,7 @@ from ai_seller_core.persistence.catalog import (
     CatalogImportFinalizationError,
     finalize_catalog_import,
 )
+from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
 from ai_seller_core.persistence.models import (
     Account,
     Agent,
@@ -181,7 +182,7 @@ def test_catalog_constraints_and_atomic_finalization_postgresql(monkeypatch) -> 
                 )
                 assert first_ingest.event_id is not None
                 assert not first_ingest.duplicate
-                assert duplicate_ingest.event_id is None
+                assert duplicate_ingest.event_id == first_ingest.event_id
                 assert duplicate_ingest.duplicate
                 stored_inbox_event = await session.scalar(
                     select(InboxEvent).where(InboxEvent.id == first_ingest.event_id)
@@ -215,6 +216,42 @@ def test_catalog_constraints_and_atomic_finalization_postgresql(monkeypatch) -> 
                 assert diagnostic_job.payload["client_secret"] == "[REDACTED]"
                 assert diagnostic_job.payload["token_count"] == 3
                 assert diagnostic_job.last_error == "token=[REDACTED]"
+                replayed_job = await enqueue_job(
+                    session,
+                    project_id=project_a_id,
+                    queue="maintenance",
+                    kind="redaction_test",
+                    payload={
+                        "client_secret": "must-not-be-persisted",
+                        "token_count": 3,
+                    },
+                    idempotency_key="job-redaction-test",
+                    correlation_id="job-redaction-test-replay",
+                )
+                assert replayed_job.id == diagnostic_job.id
+                with pytest.raises(IdempotencyConflictError):
+                    await enqueue_job(
+                        session,
+                        project_id=project_a_id,
+                        queue="maintenance",
+                        kind="redaction_test",
+                        payload={
+                            "client_secret": "must-not-be-persisted",
+                            "token_count": 4,
+                        },
+                        idempotency_key="job-redaction-test",
+                        correlation_id="job-redaction-test-conflict",
+                    )
+                project_b_job = await enqueue_job(
+                    session,
+                    project_id=project_b_id,
+                    queue="maintenance",
+                    kind="redaction_test",
+                    payload={"token_count": 3},
+                    idempotency_key="job-redaction-test",
+                    correlation_id="job-redaction-test-project-b",
+                )
+                assert project_b_job.id != diagnostic_job.id
 
                 agent = Agent(
                     id=new_id(),
@@ -262,6 +299,37 @@ def test_catalog_constraints_and_atomic_finalization_postgresql(monkeypatch) -> 
                 assert outbound.payload["api_key"] == "[REDACTED]"
                 assert outbound.destination == channel_id
                 assert outbound.aggregate_id == session_context.session_id
+                replayed_outbound = await enqueue_outbound_message(
+                    session,
+                    project_id=project_a_id,
+                    channel_id=channel_id,
+                    session_id=session_context.session_id,
+                    payload={"api_key": "must-not-be-persisted", "text": "hello"},
+                    idempotency_key="outbox-redaction-test",
+                    correlation_id="outbox-redaction-test-replay",
+                    lease=session_context.lease,
+                )
+                assert replayed_outbound.id == outbound.id
+                with pytest.raises(IdempotencyConflictError):
+                    await enqueue_outbound_message(
+                        session,
+                        project_id=project_a_id,
+                        channel_id=channel_id,
+                        session_id=session_context.session_id,
+                        payload={"text": "different"},
+                        idempotency_key="outbox-redaction-test",
+                        correlation_id="outbox-redaction-test-conflict",
+                        lease=session_context.lease,
+                    )
+                outbox_job_count = await session.scalar(
+                    select(func.count())
+                    .select_from(BackgroundJob)
+                    .where(
+                        BackgroundJob.project_id == project_a_id,
+                        BackgroundJob.idempotency_key == "outbox:outbox-redaction-test",
+                    )
+                )
+                assert outbox_job_count == 1
                 outbound.last_error = "authorization: Bearer must-not-be-persisted"
                 await session.flush()
                 await session.refresh(outbound)
