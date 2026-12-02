@@ -200,7 +200,7 @@ Start-Process http://127.0.0.1:8000/docs
 ### Что требуется для запуска и обработки
 
 - Для старта API и worker обязательна доступная PostgreSQL и корректный `DATABASE_URL`. Qdrant можно не настраивать в локальном профиле, но тогда readiness будет неуспешна; для `staging` и `production` `QDRANT_URL` обязателен.
-- Credentials внешнего AI-шлюза не нужны для запуска API, Swagger UI или worker. Worker обрабатывает inbound-события по опубликованному `scenario_graph` и атомарно сохраняет ответы в Outbox. Production-доставка Outbox-сообщений в MAX пока не подключена; в development-окружении используется тестовый sender.
+- Credentials внешнего AI-шлюза не нужны для запуска API, Swagger UI или worker. Worker обрабатывает inbound-события по опубликованному `scenario_graph` и атомарно сохраняет ответы в Outbox. Оба worker-окружения используют общий MAX sender: он отправляет ответ в `POST /messages` и сохраняет статус и ID сообщения. Ошибки подключения до отправки и HTTP 429 повторяются с ограниченным backoff; неоднозначные timeout/HTTP 408/5xx сохраняются как `delivery_unknown` без повторов, а постоянные ошибки и исчерпание попыток — как `failed`.
 - Redis и объектное хранилище для описанного локального и серверного запуска не требуются.
 
 Проверки:
@@ -231,7 +231,7 @@ API и worker запускаются отдельными процессами �
 uv run ai-seller-worker --queue inbound_dialog
 ```
 
-Worker обрабатывает `SIGINT`/`SIGTERM`, завершает текущую задачу и закрывает пул соединений при остановке. `build_handlers()` в `src/ai_seller_core/jobs/cli.py` регистрирует inbound-сценарный обработчик для production, а development-реестр дополнительно включает тестовый Outbox sender. Задача с неизвестным типом считается ошибкой и после ограниченных попыток попадает в dead-letter.
+Worker обрабатывает `SIGINT`/`SIGTERM`, завершает текущую задачу и закрывает пул соединений при остановке. `build_handlers()` в `src/ai_seller_core/jobs/cli.py` регистрирует общий MAX Outbox sender для production и development worker-окружений; различается только inbound runtime. Задача с неизвестным типом считается ошибкой и после ограниченных попыток попадает в dead-letter.
 
 ## Документация
 

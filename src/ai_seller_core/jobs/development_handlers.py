@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from typing import Any
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,12 +13,17 @@ from ai_seller_core.dialog.session_service import (
     commit_internal_message,
     commit_turn,
 )
+from ai_seller_core.jobs.delivery import (
+    ChannelSender,
+    build_outbox_delivery_handler,
+)
 from ai_seller_core.jobs.inbox_handler import (
     InboundCommand,
     build_inbound_event_handler,
 )
+from ai_seller_core.jobs.max_sender import MaxChannelSender
 from ai_seller_core.jobs.worker import JobHandler
-from ai_seller_core.persistence.models import ChatMessage, DialogSession, InboxEvent, OutboxMessage
+from ai_seller_core.persistence.models import DialogSession, InboxEvent
 from ai_seller_core.persistence.session_lease import acquire_session_lease
 
 
@@ -84,7 +90,17 @@ def build_development_handlers(
     worker_id: str,
     lease_seconds: int,
     session_factory: Callable[[], AsyncSession],
+    max_api_client: httpx.AsyncClient | None = None,
+    outbox_sender: ChannelSender | None = None,
 ) -> dict[str, JobHandler]:
+    if outbox_sender is None:
+        if max_api_client is None:
+            raise ValueError("A MAX API client or Outbox sender is required")
+        outbox_sender = MaxChannelSender(
+            client=max_api_client,
+            session_factory=session_factory,
+        )
+
     inbound_handler = build_inbound_event_handler(
         worker_id=worker_id,
         decoder=ApiEventDecoder(),
@@ -158,46 +174,13 @@ def build_development_handlers(
                     correlation_id=correlation_id,
                 )
 
-    async def deliver_fake_outbox(payload: dict[str, Any]) -> None:
-        project_id = payload.get("project_id")
-        outbox_id = payload.get("outbox_id")
-        if not isinstance(project_id, str) or not isinstance(outbox_id, str):
-            raise ValueError("Malformed outbox delivery job")
-
-        async with session_factory() as session, session.begin():
-            outbox_message = await session.scalar(
-                select(OutboxMessage)
-                .where(
-                    OutboxMessage.project_id == project_id,
-                    OutboxMessage.id == outbox_id,
-                )
-                .with_for_update()
-            )
-            if outbox_message is None:
-                raise LookupError(f"Outbox message {outbox_id!r} does not exist")
-            if outbox_message.status == "sent":
-                return
-
-            outbox_message.status = "sent"
-            outbox_message.attempts += 1
-            outbox_message.remote_message_id = f"development:{outbox_message.id}"
-            outbox_message.last_error = None
-            if outbox_message.chat_message_id is not None:
-                chat_message = await session.scalar(
-                    select(ChatMessage).where(
-                        ChatMessage.project_id == project_id,
-                        ChatMessage.session_id == outbox_message.session_id,
-                        ChatMessage.id == outbox_message.chat_message_id,
-                    )
-                )
-                if chat_message is None:
-                    raise LookupError(
-                        f"Chat message {outbox_message.chat_message_id!r} does not exist"
-                    )
-                chat_message.delivery_status = "sent"
+    outbox_delivery_handler = build_outbox_delivery_handler(
+        sender=outbox_sender,
+        session_factory=session_factory,
+    )
 
     return {
         "process_inbound_event": inbound_handler,
         "process_dialog_write": process_dialog_write,
-        "deliver_outbox_message": deliver_fake_outbox,
+        "deliver_outbox_message": outbox_delivery_handler,
     }

@@ -1,22 +1,27 @@
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_seller_core.persistence.base import SessionFactory
-from ai_seller_core.persistence.models import DialogSession, OutboxMessage
+from ai_seller_core.persistence.models import (
+    ChatMessage,
+    DialogSession,
+    OutboxMessage,
+)
 
 
 class ChannelSender(Protocol):
     async def send(
         self,
         *,
+        project_id: str,
         channel_id: str,
+        destination: str,
         payload: dict[str, Any],
         idempotency_key: str,
-    ) -> str | None: ...
+    ) -> str: ...
 
 
 class DeliveryPolicy(Protocol):
@@ -29,24 +34,72 @@ class DeliveryPolicy(Protocol):
     ) -> bool: ...
 
 
-@dataclass(frozen=True)
 class DeliveryUnknownError(Exception):
     """The remote side may have accepted the request; unsafe retries are forbidden."""
 
 
+class DeliveryRetryableError(Exception):
+    """The remote side is known not to have accepted the request."""
+
+
+class DeliveryPermanentError(Exception):
+    """The request cannot be delivered without changing its data or configuration."""
+
+
+class ActiveDialogDeliveryPolicy:
+    async def may_send(
+        self,
+        *,
+        session: AsyncSession,
+        message: OutboxMessage,
+        dialog: DialogSession,
+    ) -> bool:
+        return (
+            message.project_id == dialog.project_id
+            and message.channel_id == dialog.channel_id
+        )
+
+
 class OutboxDelivery:
-    def __init__(self, *, sender: ChannelSender, policy: DeliveryPolicy) -> None:
+    def __init__(
+        self,
+        *,
+        sender: ChannelSender,
+        policy: DeliveryPolicy,
+        session_factory: Callable[[], AsyncSession],
+    ) -> None:
         self.sender = sender
         self.policy = policy
+        self.session_factory = session_factory
 
     async def deliver(self, payload: dict[str, Any]) -> None:
-        outbox_id = str(payload["outbox_id"])
-        async with SessionFactory() as session, session.begin():
+        project_id = payload.get("project_id")
+        outbox_id = payload.get("outbox_id")
+        if not isinstance(project_id, str) or not isinstance(outbox_id, str):
+            raise ValueError("Malformed outbox delivery job")
+
+        async with self.session_factory() as session, session.begin():
             message = await session.scalar(
-                select(OutboxMessage).where(OutboxMessage.id == outbox_id).with_for_update()
+                select(OutboxMessage)
+                .where(
+                    OutboxMessage.project_id == project_id,
+                    OutboxMessage.id == outbox_id,
+                )
+                .with_for_update()
             )
-            if message is None or message.status in {
+            if message is None:
+                raise LookupError(f"Outbox message {outbox_id!r} does not exist")
+            if message.status == "sending":
+                await self._record_status(
+                    session,
+                    message,
+                    "delivery_unknown",
+                    "A previous delivery attempt ended while sending; MAX may have accepted it",
+                )
+                return
+            if message.status in {
                 "delivered",
+                "sent",
                 "delivery_unknown",
                 "failed",
                 "expired",
@@ -54,58 +107,177 @@ class OutboxDelivery:
             }:
                 return
             if message.deadline_at is not None and message.deadline_at <= datetime.now(UTC):
-                message.status = "expired"
+                await self._record_status(
+                    session,
+                    message,
+                    "expired",
+                    "Delivery deadline has passed",
+                )
                 return
             dialog = await session.scalar(
                 select(DialogSession)
-                .where(DialogSession.id == message.session_id)
+                .where(
+                    DialogSession.project_id == project_id,
+                    DialogSession.channel_id == message.channel_id,
+                    DialogSession.id == message.session_id,
+                )
                 .with_for_update()
             )
             if dialog is None or dialog.state != "active":
-                message.status = "held"
-                message.last_error = "Dialog session is missing or not active"
+                await self._record_status(
+                    session,
+                    message,
+                    "held",
+                    "Dialog session is missing or not active",
+                )
                 return
             if not await self.policy.may_send(
                 session=session,
                 message=message,
                 dialog=dialog,
             ):
-                message.status = "held"
-                message.last_error = "Delivery policy blocked the message"
+                await self._record_status(
+                    session,
+                    message,
+                    "held",
+                    "Delivery policy blocked the message",
+                )
                 return
-            message.status = "sending"
-            message.attempts += 1
+
             channel_id = message.channel_id
+            destination = dialog.external_chat_id
             body = message.payload
             key = message.idempotency_key
+            session_id = message.session_id
+            message.attempts += 1
+            await self._record_status(session, message, "sending")
 
         try:
             remote_id = await self.sender.send(
+                project_id=project_id,
                 channel_id=channel_id,
+                destination=destination,
                 payload=body,
                 idempotency_key=key,
             )
         except DeliveryUnknownError as error:
-            await self._set_status(outbox_id, "delivery_unknown", str(error))
+            await self._set_status(
+                project_id,
+                outbox_id,
+                session_id,
+                "delivery_unknown",
+                str(error),
+            )
+            return
+        except DeliveryPermanentError as error:
+            await self._set_status(
+                project_id,
+                outbox_id,
+                session_id,
+                "failed",
+                str(error),
+            )
             return
         except Exception as error:
-            await self._set_status(outbox_id, "retrying", str(error))
+            await self._set_status(
+                project_id,
+                outbox_id,
+                session_id,
+                "retrying",
+                str(error),
+            )
             raise
-        await self._set_status(outbox_id, "delivered", remote_id=remote_id)
+        await self._set_status(
+            project_id,
+            outbox_id,
+            session_id,
+            "delivered",
+            remote_id=remote_id,
+        )
 
-    @staticmethod
     async def _set_status(
+        self,
+        project_id: str,
         outbox_id: str,
+        session_id: str,
         status: str,
         error: str | None = None,
         remote_id: str | None = None,
     ) -> None:
-        async with SessionFactory() as session, session.begin():
+        async with self.session_factory() as session, session.begin():
             message = await session.scalar(
-                select(OutboxMessage).where(OutboxMessage.id == outbox_id).with_for_update()
+                select(OutboxMessage)
+                .where(
+                    OutboxMessage.project_id == project_id,
+                    OutboxMessage.id == outbox_id,
+                )
+                .with_for_update()
             )
             if message is None:
                 raise LookupError(f"Outbox message {outbox_id!r} does not exist")
-            message.status = status
-            message.last_error = error[:2000] if error else None
+            await self._record_status(
+                session,
+                message,
+                status,
+                error,
+                remote_id,
+                session_id=session_id,
+            )
+
+    @staticmethod
+    async def _record_status(
+        session: AsyncSession,
+        message: OutboxMessage,
+        status: str,
+        error: str | None = None,
+        remote_id: str | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        message.status = status
+        message.last_error = error[:2000] if error else None
+        if remote_id is not None:
             message.remote_message_id = remote_id
+
+        chat_status = {
+            "sending": "sending",
+            "retrying": "retrying",
+            "delivered": "sent",
+            "sent": "sent",
+            "delivery_unknown": "delivery_unknown",
+            "failed": "failed",
+            "expired": "failed",
+            "held": "failed",
+        }.get(status)
+        if chat_status is None or message.chat_message_id is None:
+            return
+
+        chat_message = await session.scalar(
+            select(ChatMessage).where(
+                ChatMessage.project_id == message.project_id,
+                ChatMessage.session_id == (session_id or message.session_id),
+                ChatMessage.id == message.chat_message_id,
+            )
+        )
+        if chat_message is None:
+            raise LookupError(
+                f"Chat message {message.chat_message_id!r} does not exist"
+            )
+        chat_message.delivery_status = chat_status
+
+
+def build_outbox_delivery_handler(
+    *,
+    sender: ChannelSender,
+    session_factory: Callable[[], AsyncSession],
+) -> Callable[[dict[str, Any]], Awaitable[None]]:
+    delivery = OutboxDelivery(
+        sender=sender,
+        policy=ActiveDialogDeliveryPolicy(),
+        session_factory=session_factory,
+    )
+
+    async def handle(payload: dict[str, Any]) -> None:
+        await delivery.deliver(payload)
+
+    return handle

@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -17,6 +18,7 @@ from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router as v1_router
 from ai_seller_core.core.config import Settings
 from ai_seller_core.jobs import inbox_handler
+from ai_seller_core.jobs.delivery import DeliveryRetryableError
 from ai_seller_core.jobs.development_handlers import build_development_handlers
 from ai_seller_core.jobs.worker import Worker
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
@@ -42,6 +44,25 @@ def _upgrade_head(sync_connection) -> None:
     config.set_main_option("script_location", str(ROOT / "migrations"))
     config.attributes["connection"] = sync_connection
     command.upgrade(config, "head")
+
+
+class _TestChannelSender:
+    def __init__(self) -> None:
+        self.failed_once = False
+
+    async def send(
+        self,
+        *,
+        project_id: str,
+        channel_id: str,
+        destination: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+    ) -> str:
+        if not self.failed_once:
+            self.failed_once = True
+            raise DeliveryRetryableError("Temporary MAX connection failure")
+        return f"test:{idempotency_key}"
 
 
 def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
@@ -161,10 +182,12 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
             app.dependency_overrides[get_current_principal] = lambda: current_principal[0]
 
             monkeypatch.setattr(inbox_handler, "SessionFactory", session_factory)
+            outbox_sender = _TestChannelSender()
             handlers = build_development_handlers(
                 worker_id="dialog-test-worker",
                 lease_seconds=10,
                 session_factory=session_factory,
+                outbox_sender=outbox_sender,
             )
 
             async def run_worker(queue: str) -> None:
@@ -351,7 +374,85 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                     )
                 ).all()
                 assert len(outbox_messages) == 2
-                assert all(message.status == "sent" for message in outbox_messages)
+                assert all(message.status == "delivered" for message in outbox_messages)
+                assert all(
+                    message.remote_message_id is not None for message in outbox_messages
+                )
+                assert sorted(message.attempts for message in outbox_messages) == [1, 2]
+                assert outbox_sender.failed_once
+
+                failed_outbox = outbox_messages[0]
+                async with session_factory() as update_session, update_session.begin():
+                    delivery_job = await update_session.scalar(
+                        select(BackgroundJob)
+                        .where(
+                            BackgroundJob.project_id == project_id,
+                            BackgroundJob.idempotency_key
+                            == f"outbox:{failed_outbox.idempotency_key}",
+                        )
+                        .with_for_update()
+                    )
+                    assert delivery_job is not None
+                    delivery_job.status = "processing"
+                    delivery_job.lease_owner = "test-outbound_delivery"
+                    delivery_job.attempts = delivery_job.max_attempts
+
+                    failed_outbox_row = await update_session.scalar(
+                        select(OutboxMessage)
+                        .where(
+                            OutboxMessage.project_id == project_id,
+                            OutboxMessage.id == failed_outbox.id,
+                        )
+                        .with_for_update()
+                    )
+                    assert failed_outbox_row is not None
+                    failed_outbox_row.status = "retrying"
+                    failed_chat_message = await update_session.scalar(
+                        select(ChatMessage)
+                        .where(
+                            ChatMessage.project_id == project_id,
+                            ChatMessage.session_id == dialog_id,
+                            ChatMessage.id == failed_outbox_row.chat_message_id,
+                        )
+                        .with_for_update()
+                    )
+                    assert failed_chat_message is not None
+                    failed_chat_message.delivery_status = "retrying"
+                    delivery_job_id = delivery_job.id
+
+                worker = Worker(
+                    queue="outbound_delivery",
+                    handlers=handlers,
+                    worker_id="test-outbound_delivery",
+                    settings=SimpleNamespace(
+                        job_poll_interval_seconds=0.01,
+                        job_lease_seconds=10,
+                    ),
+                    session_factory=session_factory,
+                )
+                await worker._fail(delivery_job_id, "MAX retry limit reached")
+                async with session_factory() as verify_session:
+                    assert (
+                        await verify_session.scalar(
+                            select(BackgroundJob.status).where(
+                                BackgroundJob.id == delivery_job_id
+                            )
+                        )
+                    ) == "dead_letter"
+                    assert (
+                        await verify_session.scalar(
+                            select(OutboxMessage.status).where(
+                                OutboxMessage.id == failed_outbox.id
+                            )
+                        )
+                    ) == "failed"
+                    assert (
+                        await verify_session.scalar(
+                            select(ChatMessage.delivery_status).where(
+                                ChatMessage.id == failed_outbox.chat_message_id
+                            )
+                        )
+                    ) == "failed"
         finally:
             await engine.dispose()
             async with admin_engine.begin() as connection:

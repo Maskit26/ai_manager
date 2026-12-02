@@ -12,7 +12,11 @@ from ai_seller_core.core.config import Settings, get_settings
 from ai_seller_core.jobs.repository import claim_job
 from ai_seller_core.jobs.retry import retry_delay_seconds
 from ai_seller_core.persistence.base import SessionFactory
-from ai_seller_core.persistence.models import BackgroundJob
+from ai_seller_core.persistence.models import (
+    BackgroundJob,
+    ChatMessage,
+    OutboxMessage,
+)
 
 logger = logging.getLogger(__name__)
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
@@ -166,6 +170,41 @@ class Worker:
             job.lease_until = None
             if job.attempts >= job.max_attempts:
                 job.status = "dead_letter"
+                if job.kind == "deliver_outbox_message":
+                    outbox_id = job.payload.get("outbox_id")
+                    if isinstance(outbox_id, str):
+                        outbox_message = await session.scalar(
+                            select(OutboxMessage)
+                            .where(
+                                OutboxMessage.project_id == job.project_id,
+                                OutboxMessage.id == outbox_id,
+                            )
+                            .with_for_update()
+                        )
+                        if outbox_message is not None and outbox_message.status not in {
+                            "delivered",
+                            "sent",
+                            "delivery_unknown",
+                            "failed",
+                            "expired",
+                            "held",
+                        }:
+                            outbox_message.status = "failed"
+                            outbox_message.last_error = error_message[:2000]
+                            if outbox_message.chat_message_id is not None:
+                                chat_message = await session.scalar(
+                                    select(ChatMessage)
+                                    .where(
+                                        ChatMessage.project_id == job.project_id,
+                                        ChatMessage.session_id
+                                        == outbox_message.session_id,
+                                        ChatMessage.id
+                                        == outbox_message.chat_message_id,
+                                    )
+                                    .with_for_update()
+                                )
+                                if chat_message is not None:
+                                    chat_message.delivery_status = "failed"
             else:
                 job.status = "retrying"
                 job.available_at = now + timedelta(seconds=retry_delay_seconds(job.attempts))

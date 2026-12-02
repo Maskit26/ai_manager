@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+from ai_seller_core.jobs.delivery import build_outbox_delivery_handler
 from ai_seller_core.jobs.development_handlers import (
     ApiEventDecoder,
     IdentityMessageSanitizer,
 )
 from ai_seller_core.jobs.inbox_handler import build_inbound_event_handler
+from ai_seller_core.jobs.max_sender import MaxChannelSender
 from ai_seller_core.jobs.worker import JobHandler
 
 
@@ -13,6 +20,8 @@ def build_production_handlers(
     *,
     worker_id: str,
     lease_seconds: int,
+    max_api_client: httpx.AsyncClient,
+    session_factory: Callable[[], AsyncSession],
 ) -> dict[str, JobHandler]:
     return {
         "process_inbound_event": build_inbound_event_handler(
@@ -21,7 +30,14 @@ def build_production_handlers(
             sanitizer=IdentityMessageSanitizer(),
             runtime_for_project=_scenario_runtime,
             lease_seconds=lease_seconds,
-        )
+        ),
+        "deliver_outbox_message": build_outbox_delivery_handler(
+            sender=MaxChannelSender(
+                client=max_api_client,
+                session_factory=session_factory,
+            ),
+            session_factory=session_factory,
+        ),
     }
 
 
