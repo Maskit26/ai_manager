@@ -498,6 +498,98 @@ Test sessions/messages изолированы от production `chat_sessions`, �
 
 Схема `scenario_graph` v1, типы узлов, связи и допустимые переходы определены в Части 5 [BACKEND_MVP_TZ.md](./BACKEND_MVP_TZ.md). Условия поддерживают `match_mode` `all` (AND) или `any` (OR); для текстовых совпадений доступны `match_type` `exact` и `partial` в Части 5, а `semantic` — с Части 6. Семантический режим сравнивает входящее сообщение с настроенными фразами сценария, не выполняя поиск по базе знаний/каталогу и не генерируя ответ. Группы сценариев служат только организацией и не влияют на выбор. В Части 5 поддерживаются только текстовые шаблоны с 1–5 вариантами; один вариант выбирается случайно с равной вероятностью. Если несколько независимых сценариев подходят событию, backend запускает один: с наивысшим `priority`, а при равенстве — с лексикографически меньшим `id`. Это правило диспетчеризации сценариев, а не встроенная возможность LangGraph; условные переходы внутри выбранного сценария задаются его графом. Если совпадений нет, `response_settings.unmatched_action` определяет действие по умолчанию. Неисправимая ошибка, не позволяющая безопасно завершить сценарий, приводит к автоматической эскалации оператору. Медиа, кнопки/клавиатуры и LLM-узлы не входят в реализацию Части 5; их добавление выполняется в соответствующих частях ТЗ. API принимает только валидируемую конфигурацию; произвольный код из графа не исполняется.
 
+#### Agent draft/release API для frontend
+
+Все пути ниже имеют префикс `/api/v1/projects/{project_id}/agent` и требуют Bearer JWT. Для чтения нужен `agents:read`; для сохранения, валидации и публикации — `agents:write`, доступ `MANAGE` к проекту и entitlement `configuration`.
+
+| Запрос | Тело и заголовки | Успех |
+|---|---|---|
+| `GET /agent` | Без тела | `200 AgentStateRead`: `id`, `project_id`, `status`, `active_release_id`, `draft_config`, `draft_layout` |
+| `PATCH /agent/draft` | `{ "config": AgentConfig, "layout"?: object \| null }`; обязателен `Idempotency-Key` | `200 AgentStateRead`, включая сохранённые `draft_config` и `draft_layout` |
+| `POST /agent/draft/validate` | `{ "config": AgentConfig }`; `Idempotency-Key` не нужен | `200 {"valid": true}`; ничего не сохраняет и не публикует |
+| `POST /agent/publish` | Без тела; обязателен `Idempotency-Key` | `201 AgentReleaseRead`: `id`, `project_id`, `agent_id`, `version`, `snapshot`, `created_at` |
+
+`PATCH /agent/draft` заменяет весь объект `config`, а не сливает отдельные поля. Допустимые ключи верхнего уровня: `prompt`, `tone`, `model_settings`, `sales_rules`, `functions`, `response_settings`, `scenario_graph`. Layout передаётся отдельно: пропуск или `null` сохраняет прежний layout; `{}` очищает его; объект заменяет целиком. `GET /agent` возвращает активный `active_release_id`, но не snapshot активного релиза. Успешный `POST /agent/publish` возвращает snapshot нового immutable release и назначает его активным. Уже открытые диалоги продолжают использовать закреплённый за ними релиз; новые используют текущий активный.
+
+Пример полного `AgentConfig` для `PATCH /agent/draft` (для `POST /agent/draft/validate` тот же config передаётся в поле `config`):
+
+```json
+{
+  "prompt": {"text": "Answer customer questions"},
+  "tone": {"style": "helpful"},
+  "model_settings": {"temperature": 0.2},
+  "sales_rules": {},
+  "functions": {},
+  "response_settings": {"unmatched_action": "handoff_to_operator"},
+  "scenario_graph": {
+    "schema_version": 1,
+    "groups": [{"id": "greetings", "name": "Greetings"}],
+    "scenarios": [
+      {
+        "id": "greeting",
+        "group_id": "greetings",
+        "enabled": true,
+        "priority": 100,
+        "entry_node_id": "trigger",
+        "nodes": [
+          {"id": "trigger", "type": "trigger", "event": "message.received"},
+          {
+            "id": "condition",
+            "type": "condition",
+            "match_mode": "any",
+            "conditions": [
+              {
+                "field": "event.text",
+                "operator": "text_match",
+                "match_type": "exact",
+                "value": ["hello"]
+              }
+            ]
+          },
+          {
+            "id": "reply",
+            "type": "action",
+            "action": "send_message",
+            "text_variants": ["Hello!", "Good day!"]
+          },
+          {"id": "end", "type": "end"}
+        ],
+        "edges": [
+          {"source": "trigger", "target": "condition"},
+          {"source": "condition", "target": "reply", "branch": "true"},
+          {"source": "condition", "target": "end", "branch": "false"},
+          {"source": "reply", "target": "end"}
+        ]
+      }
+    ]
+  }
+}
+```
+
+`scenario_graph` v1 содержит только `schema_version: 1`, `groups` и `scenarios`. Группа имеет уникальный непустой `id` и непустой `name`. Сценарий задаёт `id`, `group_id`, `enabled`, `priority`, `entry_node_id`, `nodes` и `edges`; `group_id` должен ссылаться на существующую группу. Узлы v1: `trigger`, `condition`, `action`, `end`; условия используют `field: "event.text"`, `operator: "text_match"`, `match_type: "exact" | "partial"` и массив `value`; действие `send_message` содержит от 1 до 5 непустых `text_variants`. Полные правила связей и сравнения текста приведены в [контракте Части 5](./BACKEND_MVP_TZ.md#часть-5-диалоговый-runtime-графовые-сценарии-и-max).
+
+**Редактирование групп.** Отдельных CRUD-эндпоинтов групп нет: добавление, переименование и удаление передаются заменой `config.scenario_graph` через `PATCH /agent/draft`. При переименовании изменяйте `name`, сохраняя `id`. Если меняется `id`, одновременно обновите `group_id` всех ссылающихся сценариев в том же полном config. Группу можно удалить, только если ни один сценарий на неё не ссылается; иначе валидация вернёт `422`. Группы нужны только для организации списка: они не влияют на сопоставление и выбор сценария. Среди совпавших включённых сценариев выбирается наибольший `priority`, при равенстве — лексикографически меньший `id`.
+
+**Ошибки.** Все ошибки имеют обёртку `{"error": {"code", "message", "request_id", "details"?}}`. Ошибки структуры HTTP-запроса возвращают `422` с кодом `validation_error`; ошибки конфигурации — `422` с `invalid_agent_config`. Каждый элемент `details` содержит `field` (путь к полю/узлу) и `reason`. Например:
+
+```json
+{
+  "error": {
+    "code": "invalid_agent_config",
+    "message": "Invalid scenario_graph",
+    "request_id": "5a57a564-3840-47e2-90ca-258c07e86295",
+    "details": [
+      {
+        "field": "config.scenario_graph.scenarios[0].nodes[2].action.text_variants",
+        "reason": "List must contain at least one item"
+      }
+    ]
+  }
+}
+```
+
+Также возможны `401` (аутентификация), `402` (entitlement), `403` (права/доступ к проекту), `404` (ресурс не найден или недоступен tenant), `409` (конфликт или повтор `Idempotency-Key` с другим телом) и `500` (неожиданная ошибка).
+
 Общий каталог возвращает только опубликованные платформой шаблоны; чтение требует tenant scope `agents:read`. Публикация доступна только платформенному администратору через отдельную платформенную авторизацию и `platform:scenario_templates:write`; tenant-роли `owner`/`admin` не дают этих прав. Проектные шаблоны и установки шаблонов требуют `agents:read`/`agents:write` соответственно и доступа к указанному проекту. Запрос установки содержит `template_id` и опубликованную `version`; установка фиксирует выбранную версию и атомарно копирует определение (включая весь bundle) в draft агента, сохраняя там `source_template_id`, `source_version` и `installation_id`, и возвращая `installation_id`, исходную версию и ID добавленных сценариев. Дальнейшие изменения копии не меняют исходный шаблон, а обновление не происходит автоматически. Все изменяющие операции требуют `Idempotency-Key`; доступ к чужому проектному шаблону возвращает маскирующий `404`.
 
 Планируемые API endpoints для фронтенда:

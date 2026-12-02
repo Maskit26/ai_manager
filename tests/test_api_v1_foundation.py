@@ -372,6 +372,28 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
     assert "/api/v1/projects/{project_id}/agent/draft" in schema["paths"]
     assert "/api/v1/projects/{project_id}/agent/draft/validate" in schema["paths"]
     assert "/api/v1/projects/{project_id}/agent/publish" in schema["paths"]
+    agent_path = "/api/v1/projects/{project_id}/agent"
+    draft_path = f"{agent_path}/draft"
+    validate_path = f"{draft_path}/validate"
+    publish_path = f"{agent_path}/publish"
+    assert schema["paths"][agent_path]["get"]["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]["$ref"].endswith("/AgentStateRead")
+    assert schema["paths"][draft_path]["patch"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["$ref"].endswith("/AgentDraftUpdateRequest")
+    assert schema["paths"][draft_path]["patch"]["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]["$ref"].endswith("/AgentStateRead")
+    assert schema["paths"][validate_path]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["$ref"].endswith("/AgentDraftValidateRequest")
+    assert schema["paths"][validate_path]["post"]["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]["$ref"].endswith("/AgentDraftValidateResponse")
+    assert schema["paths"][publish_path]["post"]["responses"]["201"]["content"][
+        "application/json"
+    ]["schema"]["$ref"].endswith("/AgentReleaseRead")
     dialog_write_paths = (
         "/api/v1/projects/{project_id}/dialogs",
         "/api/v1/dialogs/{dialog_id}/messages",
@@ -388,6 +410,25 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
         )
     error_schema = schema["components"]["schemas"]["ErrorResponse"]
     assert error_schema["examples"][0]["error"]["code"] == "forbidden"
+    assert error_schema["examples"][1]["error"]["code"] == "invalid_agent_config"
+    error_body = schema["components"]["schemas"]["ErrorBody"]
+    assert "details" in error_body["properties"]
+    draft_config_example = schema["components"]["schemas"]["AgentDraftUpdateRequest"][
+        "properties"
+    ]["config"]["examples"][0]
+    assert draft_config_example["scenario_graph"]["schema_version"] == 1
+    assert draft_config_example["scenario_graph"]["groups"] == [
+        {"id": "greetings", "name": "Greetings"}
+    ]
+    assert schema["components"]["schemas"]["AgentDraftValidateRequest"]["properties"][
+        "config"
+    ]["examples"][0]["scenario_graph"]["scenarios"]
+    assert schema["components"]["schemas"]["AgentStateRead"]["properties"][
+        "draft_layout"
+    ]["description"]
+    assert schema["components"]["schemas"]["AgentReleaseRead"]["properties"][
+        "snapshot"
+    ]["examples"][0]["scenario_graph"]["schema_version"] == 1
     project_responses = schema["paths"]["/api/v1/projects"]["get"]["responses"]
     assert {"400", "401", "402", "403", "404", "409", "413", "415", "422", "429", "500"} <= set(
         project_responses

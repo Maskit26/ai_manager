@@ -5,6 +5,69 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+AGENT_CONFIG_JSON_V1_EXAMPLE: dict[str, Any] = {
+    "prompt": {"text": "Answer customer questions"},
+    "tone": {"style": "helpful"},
+    "model_settings": {"temperature": 0.2},
+    "sales_rules": {},
+    "functions": {},
+    "response_settings": {"unmatched_action": "handoff_to_operator"},
+    "scenario_graph": {
+        "schema_version": 1,
+        "groups": [{"id": "greetings", "name": "Greetings"}],
+        "scenarios": [
+            {
+                "id": "greeting",
+                "group_id": "greetings",
+                "enabled": True,
+                "priority": 100,
+                "entry_node_id": "trigger",
+                "nodes": [
+                    {
+                        "id": "trigger",
+                        "type": "trigger",
+                        "event": "message.received",
+                    },
+                    {
+                        "id": "condition",
+                        "type": "condition",
+                        "match_mode": "any",
+                        "conditions": [
+                            {
+                                "field": "event.text",
+                                "operator": "text_match",
+                                "match_type": "exact",
+                                "value": ["hello"],
+                            }
+                        ],
+                    },
+                    {
+                        "id": "reply",
+                        "type": "action",
+                        "action": "send_message",
+                        "text_variants": ["Hello!", "Good day!"],
+                    },
+                    {"id": "end", "type": "end"},
+                ],
+                "edges": [
+                    {"source": "trigger", "target": "condition"},
+                    {
+                        "source": "condition",
+                        "target": "reply",
+                        "branch": "true",
+                    },
+                    {
+                        "source": "condition",
+                        "target": "end",
+                        "branch": "false",
+                    },
+                    {"source": "reply", "target": "end"},
+                ],
+            }
+        ],
+    },
+}
+
 
 class ErrorDetail(BaseModel):
     field: str
@@ -30,7 +93,23 @@ class ErrorResponse(BaseModel):
                         "message": "Insufficient permission",
                         "request_id": "f36a24a4-6ce0-4b9b-a5fb-362f248f1013",
                     }
-                }
+                },
+                {
+                    "error": {
+                        "code": "invalid_agent_config",
+                        "message": "Invalid scenario_graph",
+                        "request_id": "5a57a564-3840-47e2-90ca-258c07e86295",
+                        "details": [
+                            {
+                                "field": (
+                                    "config.scenario_graph.scenarios[0].nodes[2].action."
+                                    "text_variants"
+                                ),
+                                "reason": "List must contain at least one item",
+                            }
+                        ],
+                    }
+                },
             ]
         }
     )
@@ -201,7 +280,14 @@ class OnboardingAccountRead(BaseModel):
 
 
 class AgentDraftUpdateRequest(BaseModel):
-    config: dict[str, Any]
+    config: dict[str, Any] = Field(
+        description=(
+            "Full agent configuration object. PATCH replaces the saved config; "
+            "allowed keys are prompt, tone, model_settings, sales_rules, functions, "
+            "response_settings, and scenario_graph (JSON v1)."
+        ),
+        examples=[AGENT_CONFIG_JSON_V1_EXAMPLE],
+    )
     layout: dict[str, Any] | None = Field(
         default=None,
         description=(
@@ -215,10 +301,7 @@ class AgentDraftUpdateRequest(BaseModel):
         json_schema_extra={
             "examples": [
                 {
-                    "config": {
-                        "prompt": "Answer customer questions",
-                        "tone": "helpful",
-                    },
+                    "config": AGENT_CONFIG_JSON_V1_EXAMPLE,
                     "layout": {
                         "schema_version": 1,
                         "nodes": {},
@@ -231,21 +314,21 @@ class AgentDraftUpdateRequest(BaseModel):
 
 
 class AgentDraftValidateRequest(BaseModel):
-    config: dict[str, Any]
+    config: dict[str, Any] = Field(
+        description=(
+            "Full agent configuration object to validate without saving or publishing. "
+            "Allowed keys are prompt, tone, model_settings, sales_rules, functions, "
+            "response_settings, and scenario_graph (JSON v1)."
+        ),
+        examples=[AGENT_CONFIG_JSON_V1_EXAMPLE],
+    )
 
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
             "examples": [
                 {
-                    "config": {
-                        "prompt": "Answer customer questions",
-                        "scenario_graph": {
-                            "schema_version": 1,
-                            "groups": [],
-                            "scenarios": [],
-                        },
-                    }
+                    "config": AGENT_CONFIG_JSON_V1_EXAMPLE,
                 }
             ]
         },
@@ -255,14 +338,43 @@ class AgentDraftValidateRequest(BaseModel):
 class AgentDraftValidateResponse(BaseModel):
     valid: bool
 
+    model_config = ConfigDict(
+        json_schema_extra={"examples": [{"valid": True}]},
+    )
+
 
 class AgentStateRead(BaseModel):
     id: UUID
     project_id: UUID
     status: str
     active_release_id: UUID | None
-    draft_config: dict[str, Any]
-    draft_layout: dict[str, Any] = Field(default_factory=dict)
+    draft_config: dict[str, Any] = Field(
+        description="Saved agent config, including scenario_graph; excludes draft_layout.",
+        examples=[AGENT_CONFIG_JSON_V1_EXAMPLE],
+    )
+    draft_layout: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Editor-only layout, stored separately from config and releases.",
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "id": "123e4567-e89b-12d3-a456-426614174000",
+                    "project_id": "123e4567-e89b-12d3-a456-426614174001",
+                    "status": "active",
+                    "active_release_id": "123e4567-e89b-12d3-a456-426614174002",
+                    "draft_config": AGENT_CONFIG_JSON_V1_EXAMPLE,
+                    "draft_layout": {
+                        "schema_version": 1,
+                        "nodes": {},
+                        "viewport": {"x": 0, "y": 0, "zoom": 1},
+                    },
+                }
+            ]
+        }
+    )
 
 
 class AgentReleaseRead(BaseModel):
@@ -270,8 +382,26 @@ class AgentReleaseRead(BaseModel):
     project_id: UUID
     agent_id: UUID
     version: int
-    snapshot: dict[str, Any]
+    snapshot: dict[str, Any] = Field(
+        description="Immutable snapshot of the published agent config; excludes layout.",
+        examples=[AGENT_CONFIG_JSON_V1_EXAMPLE],
+    )
     created_at: datetime
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "id": "123e4567-e89b-12d3-a456-426614174002",
+                    "project_id": "123e4567-e89b-12d3-a456-426614174001",
+                    "agent_id": "123e4567-e89b-12d3-a456-426614174003",
+                    "version": 1,
+                    "snapshot": AGENT_CONFIG_JSON_V1_EXAMPLE,
+                    "created_at": "2026-12-02T10:00:00Z",
+                }
+            ]
+        }
+    )
 
 
 class AgentRollbackRequest(BaseModel):

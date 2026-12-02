@@ -87,7 +87,9 @@ async def _execute_agent_write(
     description=(
         "Возвращает агента проекта и черновик его конфигурации. "
         "Вход: `project_id` (UUID) в пути и Bearer JWT; тело не требуется. "
-        "Ответ: `id`, `project_id`, `status`, `active_release_id` и `draft_config`."
+        "Ответ: `id`, `project_id`, `status`, `active_release_id`, `draft_config` "
+        "и отдельный `draft_layout`. В `draft_config.scenario_graph` используется "
+        "JSON v1 с группами и сценариями; layout не входит в конфигурацию релиза."
     ),
 )
 async def get_project_agent(
@@ -151,10 +153,16 @@ async def create_project_agent(
     summary="Save the agent draft",
     description=(
         "Сохраняет черновик конфигурации агента без публикации релиза. "
-        "Вход: `project_id` (UUID) в пути, JSON `config` (объект) и необязательный "
-        "`layout` редактора, Bearer JWT "
+        "Вход: `project_id` (UUID) в пути, полный JSON-объект `config` (заменяет "
+        "конфигурацию целиком, не сливается по полям) и необязательный `layout` редактора, "
+        "Bearer JWT "
         "и заголовок `Idempotency-Key`. Ответ: `id`, `project_id`, `status`, "
-        "`active_release_id`, сохранённые `draft_config` и `draft_layout`."
+        "`active_release_id`, сохранённые `draft_config` и `draft_layout`. "
+        "Группы и сценарии редактируются внутри `config.scenario_graph`; отдельных "
+        "CRUD-эндпоинтов для групп нет. При переименовании группы сохраняйте `id`; "
+        "при смене ID обновите ссылки `scenario.group_id` в том же config. "
+        "Удаление группы ссылающейся на неё сценариями будет отклонено. "
+        "Пример JSON v1 приведён в схеме запроса."
     ),
 )
 async def update_agent_draft(
@@ -198,10 +206,11 @@ async def update_agent_draft(
     response_model=AgentDraftValidateResponse,
     summary="Validate the agent draft configuration",
     description=(
-        "Проверяет переданный конфиг черновика без его сохранения и публикации. "
+        "Проверяет переданный полный JSON-объект `config` без его сохранения и публикации. "
         "Требуются Bearer JWT, право `agents:write`, доступ к проекту и entitlement "
         "`configuration`. При успехе возвращает `{\"valid\": true}`; ошибки "
-        "конфигурации возвращаются с HTTP 422 и привязкой к полям или узлам."
+        "конфигурации возвращаются с HTTP 422, кодом `invalid_agent_config` и "
+        "`error.details` с путями к полям или узлам. Idempotency-Key не требуется."
     ),
 )
 async def validate_agent_draft(
@@ -229,7 +238,9 @@ async def validate_agent_draft(
         "Публикует текущий черновик как новый активный релиз агента. "
         "Вход: `project_id` (UUID) в пути, Bearer JWT и заголовок "
         "`Idempotency-Key`; тело не требуется. "
-        "Ответ 201: `id` релиза, `project_id`, `agent_id`, `version`, `snapshot` и `created_at`."
+        "Ответ 201: `id` релиза, `project_id`, `agent_id`, `version`, неизменяемый "
+        "`snapshot` и `created_at`. Новые диалоги используют активный релиз; уже "
+        "открытые диалоги сохраняют закреплённый при создании release."
     ),
 )
 async def publish_project_agent(
