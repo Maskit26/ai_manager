@@ -58,14 +58,26 @@ def _scenario(
     }
 
 
-def _snapshot(*scenarios: dict[str, object]) -> dict[str, object]:
+def _scenario_graph(
+    *scenarios: dict[str, object],
+    groups: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "groups": groups
+        if groups is not None
+        else [{"id": "default", "name": "Default"}],
+        "scenarios": list(scenarios),
+    }
+
+
+def _snapshot(
+    *scenarios: dict[str, object],
+    groups: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
     return {
         "response_settings": {"unmatched_action": "handoff_to_operator"},
-        "scenario_graph": {
-            "schema_version": 1,
-            "groups": [{"id": "default", "name": "Default"}],
-            "scenarios": list(scenarios),
-        },
+        "scenario_graph": _scenario_graph(*scenarios, groups=groups),
     }
 
 
@@ -94,14 +106,14 @@ async def test_runtime_uses_highest_priority_matching_scenario() -> None:
     runtime = ScenarioRuntime(
         _snapshot(
             _scenario(
-                scenario_id="partial",
+                scenario_id="aaa-low-priority",
                 priority=10,
                 match_type="partial",
                 values=["hello"],
                 reply="partial match",
             ),
             _scenario(
-                scenario_id="exact",
+                scenario_id="zzz-high-priority",
                 priority=20,
                 match_type="exact",
                 values=["HELLO"],
@@ -136,6 +148,146 @@ async def test_runtime_hands_off_when_no_scenario_matches() -> None:
     assert result.handoff_reason == "unmatched_scenario"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("match_type", "values", "text", "matched"),
+    [
+        ("exact", ["HELLO"], "hELLo", True),
+        ("exact", ["HELLO"], "please say hello", False),
+        ("partial", ["hello"], "please say HELLO!", True),
+    ],
+)
+async def test_runtime_exact_and_partial_text_matching(
+    match_type: str,
+    values: list[str],
+    text: str,
+    matched: bool,
+) -> None:
+    runtime = ScenarioRuntime(
+        _snapshot(
+            _scenario(
+                scenario_id="match",
+                priority=1,
+                match_type=match_type,
+                values=values,
+                reply="matched",
+            )
+        )
+    )
+
+    result = await runtime.respond(_message(text))
+
+    assert result.outbound_texts == (("matched",) if matched else ())
+    assert result.handoff_reason == (None if matched else "unmatched_scenario")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("match_mode", "text", "matched"),
+    [
+        ("all", "hello price", True),
+        ("all", "hello only", False),
+        ("any", "price only", True),
+        ("any", "neither phrase", False),
+    ],
+)
+async def test_runtime_combines_conditions_with_and_or(
+    match_mode: str,
+    text: str,
+    matched: bool,
+) -> None:
+    scenario = _scenario(
+        scenario_id="conditions",
+        priority=1,
+        match_type="partial",
+        values=["unused"],
+        reply="matched",
+    )
+    condition_node = scenario["nodes"][1]
+    condition_node["match_mode"] = match_mode
+    condition_node["conditions"] = [
+        {
+            "field": "event.text",
+            "operator": "text_match",
+            "match_type": "partial",
+            "value": ["hello"],
+        },
+        {
+            "field": "event.text",
+            "operator": "text_match",
+            "match_type": "partial",
+            "value": ["price"],
+        },
+    ]
+
+    result = await ScenarioRuntime(_snapshot(scenario)).respond(_message(text))
+
+    assert result.outbound_texts == (("matched",) if matched else ())
+    assert result.handoff_reason == (None if matched else "unmatched_scenario")
+
+
+@pytest.mark.anyio
+async def test_runtime_false_branch_ends_scenario_and_tries_next() -> None:
+    runtime = ScenarioRuntime(
+        _snapshot(
+            _scenario(
+                scenario_id="first",
+                priority=10,
+                match_type="exact",
+                values=["other"],
+                reply="wrong",
+            ),
+            _scenario(
+                scenario_id="second",
+                priority=5,
+                match_type="exact",
+                values=["hello"],
+                reply="second scenario",
+            ),
+        )
+    )
+
+    result = await runtime.respond(_message("hello"))
+
+    assert result.outbound_texts == ("second scenario",)
+    assert result.handoff_reason is None
+
+
+@pytest.mark.anyio
+async def test_runtime_breaks_priority_ties_by_id_not_group() -> None:
+    group_a_scenario = _scenario(
+        scenario_id="z-scenario",
+        priority=5,
+        match_type="exact",
+        values=["hello"],
+        reply="group would win",
+    )
+    group_a_scenario["group_id"] = "group-a"
+    group_z_scenario = _scenario(
+        scenario_id="a-scenario",
+        priority=5,
+        match_type="exact",
+        values=["hello"],
+        reply="id wins",
+    )
+    group_z_scenario["group_id"] = "group-z"
+    runtime = ScenarioRuntime(
+        _snapshot(
+            group_a_scenario,
+            group_z_scenario,
+            groups=[
+                {"id": "group-a", "name": "A"},
+                {"id": "group-z", "name": "Z"},
+            ],
+        )
+    )
+
+    result = await runtime.respond(_message("hello"))
+
+    assert result.outbound_texts == ("id wins",)
+    assert result.handoff_reason is None
+
+
 def test_scenario_graph_rejects_cycles() -> None:
     scenario = _scenario(
         scenario_id="loop",
@@ -161,6 +313,107 @@ def test_scenario_graph_rejects_cycles() -> None:
         )
     assert raised.value.details[0].field == (
         "scenario_graph.scenarios[0].nodes[1].id"
+    )
+
+
+@pytest.mark.parametrize(
+    ("invalid_connection", "expected_field"),
+    [
+        ("unknown_target", "scenario_graph.scenarios[0].edges[0].target"),
+        ("condition_missing_branch", "scenario_graph.scenarios[0].edges[1].branch"),
+        ("branch_on_action", "scenario_graph.scenarios[0].edges[3].branch"),
+        ("end_has_outgoing", "scenario_graph.scenarios[0].nodes[3].id"),
+    ],
+)
+def test_scenario_graph_rejects_invalid_connections(
+    invalid_connection: str,
+    expected_field: str,
+) -> None:
+    scenario = _scenario(
+        scenario_id="invalid-connection",
+        priority=1,
+        match_type="partial",
+        values=["x"],
+        reply="reply",
+    )
+    if invalid_connection == "unknown_target":
+        scenario["edges"][0]["target"] = "missing"
+    elif invalid_connection == "condition_missing_branch":
+        del scenario["edges"][1]["branch"]
+    elif invalid_connection == "branch_on_action":
+        scenario["edges"][3]["branch"] = "true"
+    else:
+        scenario["edges"].append({"source": "end", "target": "reply"})
+
+    with pytest.raises(ScenarioGraphValidationError) as raised:
+        validate_scenario_graph(_scenario_graph(scenario))
+
+    assert raised.value.details[0].field == expected_field
+
+
+def test_scenario_graph_rejects_unknown_fields() -> None:
+    graph = _scenario_graph(
+        _scenario(
+            scenario_id="unknown-field",
+            priority=1,
+            match_type="exact",
+            values=["x"],
+            reply="reply",
+        )
+    )
+    graph["unexpected"] = True
+
+    with pytest.raises(ScenarioGraphValidationError) as raised:
+        validate_scenario_graph(graph)
+
+    assert any(issue.field == "scenario_graph.unexpected" for issue in raised.value.details)
+
+
+def test_scenario_graph_rejects_unknown_node_types() -> None:
+    scenario = _scenario(
+        scenario_id="unknown-node",
+        priority=1,
+        match_type="exact",
+        values=["x"],
+        reply="reply",
+    )
+    scenario["nodes"][2]["type"] = "unknown"
+
+    with pytest.raises(ScenarioGraphValidationError) as raised:
+        validate_scenario_graph(_scenario_graph(scenario))
+
+    assert any(
+        "nodes[2]" in issue.field
+        for issue in raised.value.details
+    )
+
+
+@pytest.mark.parametrize(
+    "text_variants",
+    [
+        [],
+        [" "],
+        ["one", "two", "three", "four", "five", "six"],
+    ],
+)
+def test_scenario_graph_rejects_invalid_text_variants(
+    text_variants: list[str],
+) -> None:
+    scenario = _scenario(
+        scenario_id="invalid-variants",
+        priority=1,
+        match_type="exact",
+        values=["x"],
+        reply="reply",
+    )
+    scenario["nodes"][2]["text_variants"] = text_variants
+
+    with pytest.raises(ScenarioGraphValidationError) as raised:
+        validate_scenario_graph(_scenario_graph(scenario))
+
+    assert any(
+        issue.field.endswith(".text_variants")
+        for issue in raised.value.details
     )
 
 

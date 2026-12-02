@@ -176,6 +176,40 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _valid_scenario_graph() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "groups": [{"id": "default", "name": "Default"}],
+        "scenarios": [
+            {
+                "id": "greeting",
+                "group_id": "default",
+                "enabled": True,
+                "priority": 1,
+                "entry_node_id": "trigger",
+                "nodes": [
+                    {
+                        "id": "trigger",
+                        "type": "trigger",
+                        "event": "message.received",
+                    },
+                    {
+                        "id": "reply",
+                        "type": "action",
+                        "action": "send_message",
+                        "text_variants": ["Hello!"],
+                    },
+                    {"id": "end", "type": "end"},
+                ],
+                "edges": [
+                    {"source": "trigger", "target": "reply"},
+                    {"source": "reply", "target": "end"},
+                ],
+            }
+        ],
+    }
+
+
 def test_api_requires_authentication(api_client):
     app, _private_key, _principal, _project, _foreign_project = api_client
 
@@ -644,7 +678,7 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
         user_id=principal.user_id,
         account_id=principal.account_id,
         role=AccountRole.ADMIN,
-        scopes=frozenset({"agents:write"}),
+        scopes=frozenset({"agents:read", "agents:write"}),
     )
     agent = Agent(id=str(uuid4()), project_id=project.id, status="draft")
     original_layout = {
@@ -652,6 +686,7 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
         "nodes": {"trigger-1": {"position": {"x": 20, "y": 40}}},
         "viewport": {"x": 0, "y": 0, "zoom": 1},
     }
+    config = {"prompt": "updated", "scenario_graph": _valid_scenario_graph()}
     draft = AgentDraft(
         project_id=project.id,
         agent_id=agent.id,
@@ -698,25 +733,43 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
                 json=body,
             )
 
-    preserved = _run(request({"config": {"prompt": "updated"}}, "layout-preserve"))
+    preserved = _run(request({"config": config}, "layout-preserve"))
     assert preserved.status_code == 200
     assert preserved.json()["draft_layout"] == original_layout
+    assert preserved.json()["draft_config"] == config
     assert save_calls[0]["layout"] is None
     assert request_data[0]["layout"] is None
 
     cleared = _run(
-        request({"config": {"prompt": "updated"}, "layout": {}}, "layout-clear")
+        request({"config": config, "layout": {}}, "layout-clear")
     )
     assert cleared.status_code == 200
     assert cleared.json()["draft_layout"] == {}
+    assert cleared.json()["draft_config"] == config
     assert save_calls[1]["layout"] == {}
     assert request_data[1]["layout"] == {}
+
+    async def load():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get(
+                f"/api/v1/projects/{project.id}/agent",
+                headers={"Authorization": f"Bearer {_token(private_key)}"},
+            )
+
+    loaded = _run(load())
+    assert loaded.status_code == 200
+    assert loaded.json()["draft_config"] == config
 
 
 def test_agent_draft_validate_route_checks_config_without_saving(
     api_client,
     monkeypatch,
 ) -> None:
+    from ai_seller_core.persistence.agent_releases import _validate_config
+
     app, private_key, principal, project, _foreign_project = api_client
     writer = Principal(
         user_id=principal.user_id,
@@ -728,6 +781,7 @@ def test_agent_draft_validate_route_checks_config_without_saving(
 
     async def validate(session, **kwargs):
         assert session.in_transaction()
+        _validate_config(kwargs["config"])
         calls.append(kwargs)
 
     monkeypatch.setattr(
@@ -735,6 +789,7 @@ def test_agent_draft_validate_route_checks_config_without_saving(
         lambda *_args, **_kwargs: _principal_result(writer),
     )
     monkeypatch.setattr(agents_api, "validate_agent_draft_config", validate)
+    config = {"prompt": "Hello", "scenario_graph": _valid_scenario_graph()}
 
     async def request():
         async with httpx.AsyncClient(
@@ -744,7 +799,7 @@ def test_agent_draft_validate_route_checks_config_without_saving(
             return await client.post(
                 f"/api/v1/projects/{project.id}/agent/draft/validate",
                 headers={"Authorization": f"Bearer {_token(private_key)}"},
-                json={"config": {"prompt": "Hello"}},
+                json={"config": config},
             )
 
     response = _run(request())
@@ -755,7 +810,7 @@ def test_agent_draft_validate_route_checks_config_without_saving(
         {
             "principal": writer,
             "project_id": project.id,
-            "config": {"prompt": "Hello"},
+            "config": config,
         }
     ]
 
@@ -782,6 +837,8 @@ def test_agent_draft_validate_route_returns_field_errors(
         lambda *_args, **_kwargs: _principal_result(writer),
     )
     monkeypatch.setattr(agents_api, "validate_agent_draft_config", validate)
+    config = {"scenario_graph": _valid_scenario_graph()}
+    config["scenario_graph"]["scenarios"][0]["nodes"][1]["text_variants"] = []
 
     async def request():
         async with httpx.AsyncClient(
@@ -791,19 +848,17 @@ def test_agent_draft_validate_route_returns_field_errors(
             return await client.post(
                 f"/api/v1/projects/{project.id}/agent/draft/validate",
                 headers={"Authorization": f"Bearer {_token(private_key)}"},
-                json={"config": {"unexpected": "value"}},
+                json={"config": config},
             )
 
     response = _run(request())
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_agent_config"
-    assert response.json()["error"]["details"] == [
-        {
-            "field": "config.unexpected",
-            "reason": "Unsupported agent configuration field",
-        }
-    ]
+    assert response.json()["error"]["details"][0]["field"] == (
+        "config.scenario_graph.scenarios[0].nodes[1].action.text_variants"
+    )
+    assert response.json()["error"]["details"][0]["reason"]
 
 
 def test_validate_agent_draft_config_checks_project_access_and_entitlement(
