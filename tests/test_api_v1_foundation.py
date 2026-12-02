@@ -582,7 +582,7 @@ def test_agent_create_route_calls_service_and_returns_draft(
         scopes=frozenset({"agents:write"}),
     )
     agent = Agent(id=str(uuid4()), project_id=project.id, status="draft")
-    draft = AgentDraft(project_id=project.id, agent_id=agent.id, config={})
+    draft = AgentDraft(project_id=project.id, agent_id=agent.id, config={}, layout={})
     called: dict[str, Any] = {}
 
     async def create(_session, **kwargs):
@@ -626,11 +626,90 @@ def test_agent_create_route_calls_service_and_returns_draft(
         "status": "draft",
         "active_release_id": None,
         "draft_config": {},
+        "draft_layout": {},
     }
     assert called == {
         "principal": writer,
         "project_id": project.id,
     }
+
+
+def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
+    api_client,
+    monkeypatch,
+) -> None:
+    app, private_key, principal, project, _foreign_project = api_client
+    writer = Principal(
+        user_id=principal.user_id,
+        account_id=principal.account_id,
+        role=AccountRole.ADMIN,
+        scopes=frozenset({"agents:write"}),
+    )
+    agent = Agent(id=str(uuid4()), project_id=project.id, status="draft")
+    original_layout = {
+        "schema_version": 1,
+        "nodes": {"trigger-1": {"position": {"x": 20, "y": 40}}},
+        "viewport": {"x": 0, "y": 0, "zoom": 1},
+    }
+    draft = AgentDraft(
+        project_id=project.id,
+        agent_id=agent.id,
+        config={},
+        layout=original_layout,
+    )
+    save_calls: list[dict[str, Any]] = []
+    request_data: list[dict[str, Any]] = []
+
+    async def save(_session, **kwargs):
+        save_calls.append(kwargs)
+        draft.config = kwargs["config"]
+        if kwargs["layout"] is not None:
+            draft.layout = kwargs["layout"]
+        return draft
+
+    async def get_state(_session, **_kwargs):
+        return agent, draft
+
+    async def execute_once(session, *, action, **kwargs):
+        assert session.in_transaction()
+        request_data.append(kwargs["request_data"])
+        return await action(), False
+
+    monkeypatch.setattr(
+        "ai_seller_core.api.auth.build_principal",
+        lambda *_args, **_kwargs: _principal_result(writer),
+    )
+    monkeypatch.setattr(agents_api, "save_agent_draft", save)
+    monkeypatch.setattr(agents_api, "get_agent_state", get_state)
+    monkeypatch.setattr(agents_api, "execute_idempotently", execute_once)
+
+    async def request(body: dict[str, Any], key: str):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.patch(
+                f"/api/v1/projects/{project.id}/agent/draft",
+                headers={
+                    "Authorization": f"Bearer {_token(private_key)}",
+                    "Idempotency-Key": key,
+                },
+                json=body,
+            )
+
+    preserved = _run(request({"config": {"prompt": "updated"}}, "layout-preserve"))
+    assert preserved.status_code == 200
+    assert preserved.json()["draft_layout"] == original_layout
+    assert save_calls[0]["layout"] is None
+    assert request_data[0]["layout"] is None
+
+    cleared = _run(
+        request({"config": {"prompt": "updated"}, "layout": {}}, "layout-clear")
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["draft_layout"] == {}
+    assert save_calls[1]["layout"] == {}
+    assert request_data[1]["layout"] == {}
 
 
 def test_json_request_body_limit(api_client):

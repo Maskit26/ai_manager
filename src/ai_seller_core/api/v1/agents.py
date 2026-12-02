@@ -41,6 +41,7 @@ def _state_response(agent: Agent, draft: AgentDraft) -> dict[str, Any]:
         status=agent.status,
         active_release_id=agent.active_release_id,
         draft_config=draft.config,
+        draft_layout=draft.layout,
     ).model_dump(mode="json")
 
 
@@ -147,9 +148,10 @@ async def create_project_agent(
     summary="Save the agent draft",
     description=(
         "Сохраняет черновик конфигурации агента без публикации релиза. "
-        "Вход: `project_id` (UUID) в пути, JSON `config` (объект), Bearer JWT "
+        "Вход: `project_id` (UUID) в пути, JSON `config` (объект) и необязательный "
+        "`layout` редактора, Bearer JWT "
         "и заголовок `Idempotency-Key`. Ответ: `id`, `project_id`, `status`, "
-        "`active_release_id` и сохранённый `draft_config`."
+        "`active_release_id`, сохранённые `draft_config` и `draft_layout`."
     ),
 )
 async def update_agent_draft(
@@ -165,6 +167,7 @@ async def update_agent_draft(
             principal=principal,
             project_id=str(project_id),
             config=body.config,
+            layout=body.layout,
         )
         agent, draft = await get_agent_state(
             session,

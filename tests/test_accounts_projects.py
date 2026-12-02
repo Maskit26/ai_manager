@@ -38,6 +38,7 @@ from ai_seller_core.persistence.models import (
     AccountEntitlement,
     AccountIdentity,
     AccountMembership,
+    AgentDraft,
     AgentSlot,
     AuditLog,
     BackgroundJob,
@@ -1328,7 +1329,11 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             ),
                             project_id="agent-test-project",
                         )
-                    await create_agent(db, principal=principal, project_id="agent-test-project")
+                    agent = await create_agent(
+                        db,
+                        principal=principal,
+                        project_id="agent-test-project",
+                    )
                     agent_slot = await db.get(AgentSlot, "agent-test-project")
                     assert agent_slot is not None
                     assert agent_slot.used_slots == 1
@@ -1408,17 +1413,52 @@ def test_agent_release_lifecycle_postgresql() -> None:
                                 },
                             },
                         )
+                    layout = {
+                        "schema_version": 1,
+                        "nodes": {"trigger-1": {"position": {"x": 25, "y": 50}}},
+                        "viewport": {"x": 0, "y": 0, "zoom": 1},
+                    }
+                    await save_agent_draft(
+                        db,
+                        principal=principal,
+                        project_id="agent-test-project",
+                        config=config_for(1),
+                        layout=layout,
+                    )
+                    draft = await db.get(
+                        AgentDraft,
+                        ("agent-test-project", agent.id),
+                    )
+                    assert draft is not None
+                    assert draft.layout == layout
                     await save_agent_draft(
                         db,
                         principal=principal,
                         project_id="agent-test-project",
                         config=config_for(1),
                     )
+                    assert draft.layout == layout
+                    await save_agent_draft(
+                        db,
+                        principal=principal,
+                        project_id="agent-test-project",
+                        config=config_for(1),
+                        layout={},
+                    )
+                    assert draft.layout == {}
+                    await save_agent_draft(
+                        db,
+                        principal=principal,
+                        project_id="agent-test-project",
+                        config=config_for(1),
+                        layout=layout,
+                    )
                     release_1 = await publish_agent_release(
                         db,
                         principal=principal,
                         project_id="agent-test-project",
                     )
+                    assert release_1.snapshot == config_for(1)
                     release_1_id = release_1.id
 
             barrier = asyncio.Barrier(2)

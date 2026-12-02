@@ -179,6 +179,7 @@ async def save_agent_draft(
     principal: Principal,
     project_id: str,
     config: dict[str, Any],
+    layout: dict[str, Any] | None = None,
 ) -> AgentDraft:
     _require_transaction(db)
     await require_project_access(db, principal, project_id, permission=ProjectPermission.MANAGE)
@@ -202,10 +203,17 @@ async def save_agent_draft(
         .with_for_update()
     )
     if draft is None:
-        draft = AgentDraft(project_id=project_id, agent_id=agent.id, config=deepcopy(config))
+        draft = AgentDraft(
+            project_id=project_id,
+            agent_id=agent.id,
+            config=deepcopy(config),
+            layout=deepcopy(layout) if layout is not None else {},
+        )
         db.add(draft)
     else:
         draft.config = deepcopy(config)
+        if layout is not None:
+            draft.layout = deepcopy(layout)
     await db.flush()
     return draft
 

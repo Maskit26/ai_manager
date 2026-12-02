@@ -538,6 +538,7 @@ class AgentDraft(Base):
     __tablename__ = "agent_drafts"
     __table_args__ = (
         CheckConstraint("jsonb_typeof(config) = 'object'", name="ck_agent_drafts_config_object"),
+        CheckConstraint("jsonb_typeof(layout) = 'object'", name="ck_agent_drafts_layout_object"),
         ForeignKeyConstraint(
             ["project_id", "agent_id"],
             ["agents.project_id", "agents.id"],
@@ -549,6 +550,12 @@ class AgentDraft(Base):
     project_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     agent_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     config: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    layout: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

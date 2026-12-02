@@ -202,6 +202,13 @@ class OnboardingAccountRead(BaseModel):
 
 class AgentDraftUpdateRequest(BaseModel):
     config: dict[str, Any]
+    layout: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional editor layout; null or omitted preserves the saved layout, "
+            "{} clears it."
+        ),
+    )
 
     model_config = ConfigDict(
         extra="forbid",
@@ -211,7 +218,12 @@ class AgentDraftUpdateRequest(BaseModel):
                     "config": {
                         "prompt": "Answer customer questions",
                         "tone": "helpful",
-                    }
+                    },
+                    "layout": {
+                        "schema_version": 1,
+                        "nodes": {},
+                        "viewport": {"x": 0, "y": 0, "zoom": 1},
+                    },
                 }
             ]
         },
@@ -224,6 +236,7 @@ class AgentStateRead(BaseModel):
     status: str
     active_release_id: UUID | None
     draft_config: dict[str, Any]
+    draft_layout: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentReleaseRead(BaseModel):

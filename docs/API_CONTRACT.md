@@ -457,11 +457,13 @@ GET /api/v1/ws
 
 Реализуемый API agent draft/release:
 
+`GET /agent` возвращает `draft_config` и отдельный `draft_layout`. `PATCH /agent/draft` принимает обязательный объект `config` и необязательный объект `layout`; пропущенный `layout` или `null` сохраняет прежнее значение, `{}` очищает его, а непустой объект заменяет целиком. Layout содержит `schema_version`, словарь `nodes` с позициями/оформлением по ID узла и необязательный `viewport`. Он не входит в `config`, опубликованный release или вход runtime; отдельные endpoint’ы для нод не используются.
+
 | Method | Path | Назначение |
 |---|---|
-| `GET` | `/api/v1/projects/{project_id}/agent` | Текущий агент и draft |
+| `GET` | `/api/v1/projects/{project_id}/agent` | Текущий агент, draft config и отдельный `draft_layout` |
 | `POST` | `/api/v1/projects/{project_id}/agent` | Создание одного агента проекта |
-| `PATCH` | `/api/v1/projects/{project_id}/agent/draft` | Сохранение draft config |
+| `PATCH` | `/api/v1/projects/{project_id}/agent/draft` | Сохранение draft config и отдельного layout визуального редактора |
 | `POST` | `/api/v1/projects/{project_id}/agent/draft/validate` | Валидация draft и scenario graph без публикации |
 | `POST` | `/api/v1/projects/{project_id}/agent/publish` | Публикация неизменяемого release snapshot |
 | `POST` | `/api/v1/projects/{project_id}/agent/rollback` | Переключение active release |
