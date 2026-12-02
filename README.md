@@ -28,7 +28,7 @@ uv run uvicorn ai_seller_core.main:app --reload
 
 ### Профили конфигурации
 
-`APP_ENV` принимает `development`, `test`, `staging` или `production`. `DATABASE_URL` обязателен для всех профилей и должен использовать драйвер `postgresql+asyncpg`. Для `staging` и `production` также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. Закрытый JWT-ключ и S2S credential храните только в защищённом deployment secret store. `QDRANT_API_KEY` задаётся только при включённой аутентификации Qdrant.
+`APP_ENV` принимает `development`, `test`, `staging` или `production`. `DATABASE_URL` обязателен для всех профилей и должен использовать драйвер `postgresql+asyncpg`. Для `staging` и `production` также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. Закрытый JWT-ключ и серверный credential храните только в защищённом deployment secret store; credential напрямую защищает серверные Bitrix endpoints. `QDRANT_API_KEY` задаётся только при включённой аутентификации Qdrant.
 
 В development-профиле адрес Qdrant можно оставить локальным или не задавать. Credentials внешних AI/API-интеграций для запуска приложения не требуются. В production настройте значения через окружение процесса или защищённое хранилище секретов, а не через файл в репозитории.
 
@@ -120,7 +120,9 @@ Start-Process http://127.0.0.1:8000/docs
    sudoedit /etc/ai-seller-core/app.env
    ```
 
-   Не помещайте секреты в unit-файлы, командную строку или Git. Укажите как минимум `APP_ENV=production` и `DATABASE_URL`; для production также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. `JWT_PUBLIC_KEYS` должен содержать публичный ключ, соответствующий активному `kid`; приватный ключ и S2S credential должны поступать из защищённого хранилища. `QDRANT_API_KEY` задавайте только при включённой аутентификации. Требования к формату ключа шифрования должны быть согласованы с реализацией шифрования; не используйте для него пароль БД или фиктивное значение. После редактирования проверьте владельца/права: файл должен принадлежать `root:ai-seller` с режимом `0640`, каталог — иметь режим `0750`.
+   Не помещайте секреты в unit-файлы, командную строку или Git. Укажите как минимум `APP_ENV=production` и `DATABASE_URL`; для production также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. `JWT_PUBLIC_KEYS` должен содержать публичный ключ, соответствующий активному `kid`; приватный ключ и серверный credential должны поступать из защищённого хранилища. `QDRANT_API_KEY` задавайте только при включённой аутентификации. Требования к формату ключа шифрования должны быть согласованы с реализацией шифрования; не используйте для него пароль БД или фиктивное значение. После редактирования проверьте владельца/права: файл должен принадлежать `root:ai-seller` с режимом `0640`, каталог — иметь режим `0750`.
+
+   Сгенерируйте случайный `AUTH_EXCHANGE_SERVER_CREDENTIAL` (например, `python -c "import secrets; print(secrets.token_urlsafe(48))"`). Задайте одно и то же значение в защищённой конфигурации backend и в серверной конфигурации Bitrix; backend проверяет его напрямую на защищённых серверных endpoints. Не передавайте credential браузеру.
 
 6. До запуска служб примените миграции, загрузив переменные из защищённого файла:
 
@@ -198,7 +200,7 @@ Start-Process http://127.0.0.1:8000/docs
 ### Что требуется для запуска и обработки
 
 - Для старта API и worker обязательна доступная PostgreSQL и корректный `DATABASE_URL`. Qdrant можно не настраивать в локальном профиле, но тогда readiness будет неуспешна; для `staging` и `production` `QDRANT_URL` обязателен.
-- Credentials внешнего AI-шлюза не нужны для запуска API, Swagger UI или worker. В текущей версии конкретные обработчики задач и интеграции с AI-шлюзом ещё не зарегистрированы: worker штатно простаивает и не обрабатывает реальные задания. Для реальной обработки сначала потребуются реализация и регистрация обработчиков, а затем credentials/параметры соответствующих интеграций.
+- Credentials внешнего AI-шлюза не нужны для запуска API, Swagger UI или worker. Worker обрабатывает inbound-события по опубликованному `scenario_graph` и атомарно сохраняет ответы в Outbox. Production-доставка Outbox-сообщений в MAX пока не подключена; в development-окружении используется тестовый sender.
 - Redis и объектное хранилище для описанного локального и серверного запуска не требуются.
 
 Проверки:
@@ -229,7 +231,7 @@ API и worker запускаются отдельными процессами �
 uv run ai-seller-worker --queue inbound_dialog
 ```
 
-Worker обрабатывает `SIGINT`/`SIGTERM`, завершает текущую задачу и закрывает пул соединений при остановке. Сейчас конкретные inbox/outbox адаптеры ещё не собраны в исполняемые обработчики, поэтому пустой реестр приводит к штатному ожиданию с предупреждением: worker не забирает и не перемещает задачи в dead-letter. После появления обработчиков они должны быть зарегистрированы в `build_handlers()` в `src/ai_seller_core/jobs/cli.py`. Если реестр не пуст, задача с неизвестным типом по-прежнему считается ошибкой и после ограниченных попыток попадает в dead-letter.
+Worker обрабатывает `SIGINT`/`SIGTERM`, завершает текущую задачу и закрывает пул соединений при остановке. `build_handlers()` в `src/ai_seller_core/jobs/cli.py` регистрирует inbound-сценарный обработчик для production, а development-реестр дополнительно включает тестовый Outbox sender. Задача с неизвестным типом считается ошибкой и после ограниченных попыток попадает в dead-letter.
 
 ## Документация
 

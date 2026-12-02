@@ -8,8 +8,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException, Response
 from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import SecretStr
 
-from ai_seller_core.api.auth import verify_access_token
+from ai_seller_core.api.auth import create_access_token, verify_access_token
 from ai_seller_core.api.v1 import token_auth
 from ai_seller_core.core.config import Settings
 from ai_seller_core.persistence.access_policy import AccountRole
@@ -92,7 +93,7 @@ def _identity() -> UserIdentity:
 
 
 @pytest.mark.anyio
-async def test_exchange_returns_account_selection_without_issuing_tokens(
+async def test_authorization_returns_account_selection_without_issuing_tokens(
     monkeypatch: pytest.MonkeyPatch,
     key_pair: tuple[rsa.RSAPrivateKey, str, str],
 ) -> None:
@@ -114,8 +115,8 @@ async def test_exchange_returns_account_selection_without_issuing_tokens(
     )
     response = Response()
 
-    result = await token_auth.exchange_bitrix_identity(
-        token_auth.TokenExchangeRequest(external_user_id="145"),
+    result = await token_auth.authorize_bitrix_user(
+        token_auth.AuthorizationRequest(external_user_id="145"),
         response,
         None,
         session,
@@ -130,7 +131,7 @@ async def test_exchange_returns_account_selection_without_issuing_tokens(
 
 
 @pytest.mark.anyio
-async def test_exchange_issues_access_token_and_secure_refresh_cookie(
+async def test_authorization_issues_access_token_and_secure_refresh_cookie(
     monkeypatch: pytest.MonkeyPatch,
     key_pair: tuple[rsa.RSAPrivateKey, str, str],
 ) -> None:
@@ -145,8 +146,8 @@ async def test_exchange_issues_access_token_and_secure_refresh_cookie(
     )
     response = Response()
 
-    result = await token_auth.exchange_bitrix_identity(
-        token_auth.TokenExchangeRequest(
+    result = await token_auth.authorize_bitrix_user(
+        token_auth.AuthorizationRequest(
             external_user_id="145",
             account_id=UUID(account_id),
         ),
@@ -340,7 +341,7 @@ async def test_switch_to_account_without_membership_preserves_current_session(
 
 
 @pytest.mark.anyio
-async def test_exchange_rejects_unknown_external_identity(
+async def test_authorization_rejects_unknown_external_identity(
     monkeypatch: pytest.MonkeyPatch,
     key_pair: tuple[rsa.RSAPrivateKey, str, str],
 ) -> None:
@@ -353,8 +354,8 @@ async def test_exchange_rejects_unknown_external_identity(
     )
 
     with pytest.raises(HTTPException) as exc:
-        await token_auth.exchange_bitrix_identity(
-            token_auth.TokenExchangeRequest(external_user_id="unknown"),
+        await token_auth.authorize_bitrix_user(
+            token_auth.AuthorizationRequest(external_user_id="unknown"),
             Response(),
             None,
             session,
@@ -366,7 +367,7 @@ async def test_exchange_rejects_unknown_external_identity(
 
 
 @pytest.mark.anyio
-async def test_exchange_rejects_user_without_active_memberships(
+async def test_authorization_rejects_user_without_active_memberships(
     monkeypatch: pytest.MonkeyPatch,
     key_pair: tuple[rsa.RSAPrivateKey, str, str],
 ) -> None:
@@ -379,8 +380,8 @@ async def test_exchange_rejects_user_without_active_memberships(
     )
 
     with pytest.raises(HTTPException) as exc:
-        await token_auth.exchange_bitrix_identity(
-            token_auth.TokenExchangeRequest(external_user_id="145"),
+        await token_auth.authorize_bitrix_user(
+            token_auth.AuthorizationRequest(external_user_id="145"),
             Response(),
             None,
             session,
@@ -392,7 +393,29 @@ async def test_exchange_rejects_user_without_active_memberships(
 
 
 @pytest.mark.anyio
-async def test_exchange_server_credential_rejects_missing_or_invalid_secret() -> None:
+async def test_server_credential_accepts_configured_secret() -> None:
+    secret = "s" * 32
+    settings = Settings(
+        _env_file=None,
+        database_url=DATABASE_URL,
+        auth_exchange_server_credential=secret,
+    )
+    credentials = HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials=secret,
+    )
+
+    assert (
+        await token_auth.require_auth_exchange_server_credential(
+            credentials,
+            settings,
+        )
+        is None
+    )
+
+
+@pytest.mark.anyio
+async def test_server_credential_rejects_missing_or_invalid_secret() -> None:
     settings = Settings(_env_file=None, database_url=DATABASE_URL)
     invalid_credentials = HTTPAuthorizationCredentials(
         scheme="Bearer",
@@ -414,6 +437,32 @@ async def test_exchange_server_credential_rejects_missing_or_invalid_secret() ->
     with pytest.raises(HTTPException) as invalid:
         await token_auth.require_auth_exchange_server_credential(
             invalid_credentials,
+            settings,
+        )
+    assert getattr(invalid.value, "status_code", None) == 401
+
+
+@pytest.mark.anyio
+async def test_user_access_token_is_not_a_server_credential(
+    key_pair: tuple[rsa.RSAPrivateKey, str, str],
+) -> None:
+    _, private_pem, public_pem = key_pair
+    settings = _settings(private_pem, public_pem)
+    settings = settings.model_copy(update={"auth_exchange_server_credential": SecretStr("s" * 32)})
+    user_token = create_access_token(
+        subject="145",
+        account_id=str(uuid4()),
+        scopes={"dialogs:read"},
+        settings=settings,
+    )
+    credentials = HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials=user_token,
+    )
+
+    with pytest.raises(HTTPException) as invalid:
+        await token_auth.require_auth_exchange_server_credential(
+            credentials,
             settings,
         )
     assert getattr(invalid.value, "status_code", None) == 401

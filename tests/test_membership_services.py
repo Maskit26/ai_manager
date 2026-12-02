@@ -443,7 +443,16 @@ async def _add_dialog(
             project_id=project.id,
             agent_id=agent.id,
             version=1,
-            snapshot={},
+            snapshot={
+                "response_settings": {
+                    "unmatched_action": "handoff_to_operator",
+                },
+                "scenario_graph": {
+                    "schema_version": 1,
+                    "groups": [],
+                    "scenarios": [],
+                },
+            },
         )
         session.add(release)
         await session.flush()

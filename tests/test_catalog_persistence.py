@@ -267,7 +267,16 @@ def test_catalog_constraints_and_atomic_finalization_postgresql(monkeypatch) -> 
                         project_id=project_a_id,
                         agent_id=agent.id,
                         version=1,
-                        snapshot={},
+                        snapshot={
+                            "response_settings": {
+                                "unmatched_action": "handoff_to_operator",
+                            },
+                            "scenario_graph": {
+                                "schema_version": 1,
+                                "groups": [],
+                                "scenarios": [],
+                            },
+                        },
                     )
                 )
                 await session.flush()

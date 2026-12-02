@@ -12,6 +12,12 @@ class InboundMessage:
 
 
 @dataclass(frozen=True)
+class DialogRuntimeResult:
+    outbound_texts: tuple[str, ...] = ()
+    handoff_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class ToolCall:
     name: str
     arguments: dict[str, object]
@@ -59,7 +65,7 @@ class DialogRuntime:
         self.sanitizer = sanitizer
         self.max_tool_rounds = max_tool_rounds
 
-    async def respond(self, message: InboundMessage) -> str:
+    async def respond(self, message: InboundMessage) -> str | DialogRuntimeResult:
         cleaned_text = self.sanitizer.sanitize(message.text)
         if cleaned_text is None:
             raise ValueError("Message could not be sanitized; do not send it to the LLM")

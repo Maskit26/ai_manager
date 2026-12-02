@@ -1,6 +1,7 @@
 from copy import deepcopy
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,6 +9,11 @@ from ai_seller_core.persistence.access_policy import Principal, ProjectPermissio
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease, Project
+from ai_seller_core.scenarios.config import (
+    ResponseSettings,
+    ScenarioGraphValidationError,
+    validate_scenario_graph,
+)
 
 
 class AgentConfigValidationError(ValueError):
@@ -26,6 +32,7 @@ RELEASE_CONFIG_KEYS = frozenset(
         "sales_rules",
         "functions",
         "response_settings",
+        "scenario_graph",
     }
 )
 EXCLUDED_CONFIG_KEYS = frozenset(
@@ -71,6 +78,25 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
             f"Unsupported agent configuration fields: {sorted(unknown)}"
         )
     _reject_excluded_fields(config)
+    if "scenario_graph" in config:
+        try:
+            validate_scenario_graph(config["scenario_graph"])
+        except ScenarioGraphValidationError as exc:
+            raise AgentConfigValidationError(str(exc)) from exc
+
+    response_settings = config.get("response_settings")
+    if response_settings is not None or published:
+        try:
+            settings = ResponseSettings.model_validate(response_settings)
+        except ValidationError as exc:
+            raise AgentConfigValidationError(
+                "Invalid response_settings; unmatched_action must be "
+                "'handoff_to_operator'"
+            ) from exc
+        if published and settings.unmatched_action is None:
+            raise AgentConfigValidationError(
+                "response_settings.unmatched_action is required for published agents"
+            )
     missing = RELEASE_CONFIG_KEYS - config.keys()
     if published and missing:
         raise AgentConfigValidationError(

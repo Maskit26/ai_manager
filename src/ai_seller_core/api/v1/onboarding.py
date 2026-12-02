@@ -26,7 +26,8 @@ router = APIRouter(
     summary="Provision an account and its initial owner",
     description=(
         "Создаёт аккаунт и связывает внешнего владельца с аккаунтом. "
-        "Вход: Bearer-токен серверных учётных данных, заголовок `Idempotency-Key` и JSON "
+        "Вход: проверка `AUTH_EXCHANGE_SERVER_CREDENTIAL` в Bearer-заголовке, "
+        "заголовок `Idempotency-Key` и JSON "
         "`identity_provider` (по умолчанию `bitrix`), `external_account_id` и `external_owner_id` "
         "(непустые внешние идентификаторы Bitrix, не внутренние UUID). Сервис сохраняет связь "
         "этих идентификаторов с созданными UUID аккаунта и пользователя-владельца. "

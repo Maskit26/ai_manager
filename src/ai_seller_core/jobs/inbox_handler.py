@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.runtime import (
-    DialogRuntime,
+    DialogRuntimeResult,
     InboundMessage,
     MessageSanitizer,
 )
@@ -20,7 +20,15 @@ from ai_seller_core.dialog.session_service import (
     open_or_resume_session,
 )
 from ai_seller_core.persistence.base import SessionFactory
-from ai_seller_core.persistence.models import ChatMessage, InboxEvent
+from ai_seller_core.persistence.escalation_service import (
+    handoff_dialog_to_operator,
+)
+from ai_seller_core.persistence.models import (
+    AgentRelease,
+    ChatMessage,
+    InboxEvent,
+    Project,
+)
 from ai_seller_core.persistence.session_lease import (
     SessionLease,
     release_session_lease,
@@ -44,7 +52,16 @@ class EventDecoder(Protocol):
     def decode(self, event: InboxEvent) -> InboundCommand: ...
 
 
-RuntimeFactory = Callable[[str, str], DialogRuntime]
+class DialogRuntime(Protocol):
+    async def respond(
+        self, message: InboundMessage
+    ) -> str | DialogRuntimeResult: ...
+
+
+RuntimeFactory = Callable[
+    [str, str, dict[str, object]],
+    DialogRuntime,
+]
 
 
 async def _reset_inbox_event_for_retry(
@@ -133,6 +150,15 @@ def build_inbound_event_handler(
             )
             if context is None:
                 raise RuntimeError("Dialog session is currently leased by another worker")
+            release = await db.scalar(
+                select(AgentRelease).where(
+                    AgentRelease.id == context.release_id,
+                    AgentRelease.project_id == context.project_id,
+                )
+            )
+            if release is None:
+                raise RuntimeError("Active agent release could not be loaded")
+            release_snapshot = release.snapshot
             history = await _load_history(
                 db,
                 session_id=context.session_id,
@@ -140,7 +166,11 @@ def build_inbound_event_handler(
             )
 
         try:
-            runtime = runtime_for_project(context.project_id, context.release_id)
+            runtime = runtime_for_project(
+                context.project_id,
+                context.release_id,
+                release_snapshot,
+            )
             response_text = await _respond_with_heartbeat(
                 runtime=runtime,
                 command=command,
@@ -171,19 +201,49 @@ def build_inbound_event_handler(
                 if event is None:
                     raise LookupError(f"Inbox event {inbox_event_id!r} does not exist")
 
+                if isinstance(response_text, str):
+                    result = DialogRuntimeResult(outbound_texts=(response_text,))
+                elif isinstance(response_text, DialogRuntimeResult):
+                    result = response_text
+                else:
+                    raise TypeError("Dialog runtime returned an unsupported result")
+                if not result.outbound_texts and not result.handoff_reason:
+                    raise RuntimeError("Dialog runtime returned no response or handoff")
+
                 inbound = MessageInput(
                     role="user",
                     content={"text": sanitized_text},
                     external_message_id=command.external_message_id,
                 )
-                outbound = (MessageInput(role="assistant", content={"text": response_text}),)
-                outbox = (
-                    OutboundIntent(
-                        payload={"text": response_text},
-                        idempotency_key=f"inbox-reply:{inbox_event_id}",
-                        correlation_id=event.correlation_id,
-                    ),
+                outbound = tuple(
+                    MessageInput(role="assistant", content={"text": text})
+                    for text in result.outbound_texts
                 )
+                outbox = tuple(
+                    OutboundIntent(
+                        payload={"text": text},
+                        idempotency_key=(
+                            f"inbox-reply:{inbox_event_id}"
+                            if len(result.outbound_texts) == 1
+                            else f"inbox-reply:{inbox_event_id}:{index}"
+                        ),
+                        correlation_id=event.correlation_id,
+                    )
+                    for index, text in enumerate(result.outbound_texts)
+                )
+                if result.handoff_reason:
+                    project = await db.get(Project, context.project_id)
+                    if project is None:
+                        raise RuntimeError("Dialog project could not be loaded")
+                    await handoff_dialog_to_operator(
+                        db,
+                        account_id=project.account_id,
+                        project_id=context.project_id,
+                        session_id=context.session_id,
+                        reason=result.handoff_reason[:200],
+                        summary="No published scenario matched the inbound message.",
+                        occurred_at=datetime.now(UTC),
+                    )
                 await commit_turn(
                     db,
                     lease=context.lease,
@@ -250,7 +310,7 @@ async def _respond_with_heartbeat(
     history: tuple[dict[str, object], ...],
     correlation_id: str,
     lease_seconds: int,
-) -> str:
+) -> str | DialogRuntimeResult:
     task = asyncio.create_task(
         runtime.respond(
             InboundMessage(

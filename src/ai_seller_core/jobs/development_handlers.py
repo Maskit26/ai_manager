@@ -4,7 +4,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_seller_core.dialog.runtime import DialogRuntime, ModelTurn
+from ai_seller_core.dialog.runtime import ModelTurn
+from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.dialog.session_service import (
     MessageInput,
     OutboundIntent,
@@ -20,7 +21,7 @@ from ai_seller_core.persistence.models import ChatMessage, DialogSession, InboxE
 from ai_seller_core.persistence.session_lease import acquire_session_lease
 
 
-class _ApiEventDecoder:
+class ApiEventDecoder:
     def decode(self, event: InboxEvent) -> InboundCommand:
         normalized = event.normalized_event
         try:
@@ -47,7 +48,7 @@ class _ApiEventDecoder:
         )
 
 
-class _DevelopmentSanitizer:
+class IdentityMessageSanitizer:
     def sanitize(self, text: str) -> str:
         return text
 
@@ -70,13 +71,12 @@ class _DevelopmentTools:
         raise RuntimeError("Development worker has no tools configured")
 
 
-def _development_runtime(project_id: str, release_id: str) -> DialogRuntime:
-    sanitizer = _DevelopmentSanitizer()
-    return DialogRuntime(
-        provider=_DevelopmentProvider(),
-        tools=_DevelopmentTools(),
-        sanitizer=sanitizer,
-    )
+def _development_runtime(
+    project_id: str,
+    release_id: str,
+    release_snapshot: dict[str, object],
+) -> ScenarioRuntime:
+    return ScenarioRuntime(release_snapshot)
 
 
 def build_development_handlers(
@@ -87,8 +87,8 @@ def build_development_handlers(
 ) -> dict[str, JobHandler]:
     inbound_handler = build_inbound_event_handler(
         worker_id=worker_id,
-        decoder=_ApiEventDecoder(),
-        sanitizer=_DevelopmentSanitizer(),
+        decoder=ApiEventDecoder(),
+        sanitizer=IdentityMessageSanitizer(),
         runtime_for_project=_development_runtime,
         lease_seconds=lease_seconds,
     )

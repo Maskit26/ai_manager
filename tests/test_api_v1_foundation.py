@@ -10,7 +10,6 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from pydantic import SecretStr
 
 from ai_seller_core.api.v1 import agents as agents_api
 from ai_seller_core.api.v1 import members as members_api
@@ -92,7 +91,13 @@ def api_client(monkeypatch: pytest.MonkeyPatch):
         _env_file=None,
         database_url="postgresql+asyncpg://test:test@localhost/test",
         jwt_public_keys={"test-key": public_key},
-        onboarding_server_credential=SecretStr("test-onboarding-server-secret-32-chars"),
+        jwt_private_key=private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode(),
+        jwt_active_kid="test-key",
+        auth_exchange_server_credential="test-auth-exchange-bootstrap-secret-32",
     )
     account = Account(id=str(uuid4()), status="active")
     other_account = Account(id=str(uuid4()), status="active")
@@ -354,7 +359,7 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
     )
 
 
-def test_onboarding_uses_server_shared_secret_and_provisioning_service(
+def test_server_credential_authenticates_onboarding_and_provisioning_service(
     api_client,
     monkeypatch,
 ) -> None:
@@ -375,17 +380,6 @@ def test_onboarding_uses_server_shared_secret_and_provisioning_service(
         assert session.in_transaction()
         return await action(), False
 
-    monkeypatch.setattr(
-        "ai_seller_core.api.auth.build_principal",
-        lambda *_args, **_kwargs: _principal_result(
-            Principal(
-                user_id=str(uuid4()),
-                account_id=account_id,
-                role=AccountRole.ADMIN,
-                scopes=frozenset(),
-            )
-        ),
-    )
     monkeypatch.setattr(onboarding_api, "provision_account_with_owner", provision)
     monkeypatch.setattr(onboarding_api, "execute_idempotently", execute_once)
 
@@ -402,10 +396,21 @@ def test_onboarding_uses_server_shared_secret_and_provisioning_service(
                     "external_owner_id": "user-108",
                 },
             )
+            invalid_credential = await client.post(
+                "/api/v1/internal/onboarding/accounts",
+                headers={
+                    "Authorization": "Bearer wrong",
+                    "Idempotency-Key": "invalid-credential",
+                },
+                json={
+                    "external_account_id": "company-42",
+                    "external_owner_id": "user-108",
+                },
+            )
             accepted = await client.post(
                 "/api/v1/internal/onboarding/accounts",
                 headers={
-                    "Authorization": "Bearer test-onboarding-server-secret-32-chars",
+                    "Authorization": "Bearer test-auth-exchange-bootstrap-secret-32",
                     "Idempotency-Key": "onboarding-1",
                 },
                 json={
@@ -413,11 +418,12 @@ def test_onboarding_uses_server_shared_secret_and_provisioning_service(
                     "external_owner_id": "user-108",
                 },
             )
-            return missing_credential, accepted
+            return missing_credential, invalid_credential, accepted
 
-    missing_credential, accepted = _run(requests())
+    missing_credential, invalid_credential, accepted = _run(requests())
 
     assert missing_credential.status_code == 401
+    assert invalid_credential.status_code == 401
     assert accepted.status_code == 200
     assert accepted.json() == {
         "account_id": account_id,
@@ -429,6 +435,23 @@ def test_onboarding_uses_server_shared_secret_and_provisioning_service(
         "external_account_id": "company-42",
         "external_owner_id": "user-108",
     }
+
+
+def test_authorization_endpoint_requires_server_credential(api_client) -> None:
+    app, _private_key, _principal, _project, _foreign_project = api_client
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.post(
+                "/api/v1/auth/authorization",
+                json={"external_user_id": "user-108"},
+            )
+
+    response = _run(request())
+    assert response.status_code == 401
 
 
 def test_project_create_route_delegates_to_service_and_is_idempotent(

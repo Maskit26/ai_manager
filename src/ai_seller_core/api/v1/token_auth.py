@@ -39,7 +39,7 @@ REFRESH_TOKEN_COOKIE = "refresh_token"
 REFRESH_TOKEN_COOKIE_PATH = "/api/v1/auth"
 
 
-class TokenExchangeRequest(BaseModel):
+class AuthorizationRequest(BaseModel):
     identity_provider: Literal["bitrix"] = BITRIX_IDENTITY_PROVIDER
     external_user_id: str
     account_id: UUID | None = None
@@ -145,18 +145,19 @@ def _make_grant(
 
 
 @router.post(
-    "/internal/auth/exchange",
+    "/auth/authorization",
     response_model=TokenGrantResponse | AccountSelectionRequiredResponse,
-    summary="Обмен Bitrix-сессии на токен API",
+    summary="Выдать пользовательский токен по Bitrix ID",
     description=(
-        "Вызывается только серверным BFF Bitrix с S2S Bearer-credential. "
-        "Принимает внешний Bitrix ID и необязательный UUID аккаунта; выдаёт короткий "
-        "access-токен и устанавливает refresh-токен в HttpOnly cookie. Если у пользователя "
-        "несколько активных аккаунтов и аккаунт не указан, возвращает список для выбора."
+        "Вызывается серверным BFF Bitrix после проверки Bitrix-сессии и проверяет "
+        "`AUTH_EXCHANGE_SERVER_CREDENTIAL` в Bearer-заголовке. Находит пользователя по "
+        "внешнему Bitrix ID и выдаёт короткий пользовательский access-токен с refresh "
+        "cookie. Если у пользователя несколько активных аккаунтов и аккаунт не указан, "
+        "возвращает список для выбора."
     ),
 )
-async def exchange_bitrix_identity(
-    body: TokenExchangeRequest,
+async def authorize_bitrix_user(
+    body: AuthorizationRequest,
     response: Response,
     _: Annotated[None, Depends(require_auth_exchange_server_credential)],
     session: Annotated[AsyncSession, Depends(get_session)],

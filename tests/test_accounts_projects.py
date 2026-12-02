@@ -205,7 +205,7 @@ def test_accounts_projects_postgresql_migrations() -> None:
                 await connection.run_sync(upgrade)
                 assert await connection.scalar(text("SELECT count(*) FROM alembic_version")) == 1
                 assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-                    "20261208_billing_api"
+                    "20261214_catalog_import_errors"
                 )
                 assert (
                     await connection.scalar(select(User.id).where(User.id == "user-1")) == "user-1"
@@ -850,7 +850,9 @@ def test_accounts_projects_postgresql_migrations() -> None:
                         ('release-1', 'project-1', 'agent-1', 1,
                          '{"prompt": {}, "tone": {}, "model_settings": {},
                            "sales_rules": {}, "functions": {},
-                           "response_settings": {}}'::jsonb),
+                           "response_settings": {"unmatched_action": "handoff_to_operator"},
+                           "scenario_graph": {"schema_version": 1, "groups": [],
+                                              "scenarios": []}}'::jsonb),
                         ('release-2', 'project-2', 'agent-2', 1,
                          '{"prompt": {}, "tone": {}, "model_settings": {},
                            "sales_rules": {}, "functions": {},
@@ -1182,7 +1184,15 @@ def test_agent_release_lifecycle_postgresql() -> None:
             "model_settings": {"temperature": 0.1 * version},
             "sales_rules": {"version": version},
             "functions": {"enabled": ["lookup"]},
-            "response_settings": {"format": "plain"},
+            "response_settings": {
+                "format": "plain",
+                "unmatched_action": "handoff_to_operator",
+            },
+            "scenario_graph": {
+                "schema_version": 1,
+                "groups": [],
+                "scenarios": [],
+            },
         }
 
     async def verify() -> None:

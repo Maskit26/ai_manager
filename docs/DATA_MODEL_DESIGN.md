@@ -183,6 +183,23 @@ Project owner — owner аккаунта, к которому привязан �
 
 Схема и миграции отражают реализованную persistence-основу. Публичные API, внешние интеграции и отдельные runtime-сценарии могут оставаться задачами последующих частей.
 
+### Часть 5 — MAX и диалоговый runtime (реализовано)
+
+Этот раздел фиксирует выполненные работы Части 5, а не только целевую модель. В этой части входящие сообщения MAX проходят через API и Inbox в PostgreSQL, после чего worker исполняет опубликованный сценарий без LLM и каталога.
+
+| Направление | Реализовано |
+|---|---|
+| Подключение MAX | `POST /api/v1/projects/{project_id}/channels/max/connect` проверяет bot token, сохраняет его зашифрованным, задаёт webhook secret для канала проекта и регистрирует MAX-подписку. Описание и контракт endpoint находятся в `src/ai_seller_core/api/v1/channels.py` и `docs/API_CONTRACT.md`. |
+| Приём webhook | Проверяется `X-Max-Bot-Api-Secret`, событие нормализуется, а `provider_event_id` используется для дедупликации. Inbox-событие и задача `process_inbound_event` сохраняются до успешного ответа MAX. Повтор webhook не должен создавать дубликат обработки. Реализация: `src/ai_seller_core/api/v1/webhooks.py`, `src/ai_seller_core/jobs/inbox.py`. |
+| Очередь и worker | PostgreSQL-очередь `background_jobs` использует claim с `FOR UPDATE SKIP LOCKED`, ограничение попыток и lease задачи. CLI worker запускается для очереди `inbound_dialog`; production-реестр включает обработчик входящего события. Реализация: `src/ai_seller_core/jobs/repository.py`, `src/ai_seller_core/jobs/worker.py`, `src/ai_seller_core/jobs/cli.py`. |
+| Диалог и сессия | Обработчик загружает snapshot опубликованного релиза, открывает или продолжает диалоговую сессию и захватывает lease с fencing token. Lease продлевается heartbeat во время исполнения; конкурирующая обработка того же диалога не должна одновременно фиксировать turn. Реализация: `src/ai_seller_core/jobs/inbox_handler.py`, `src/ai_seller_core/persistence/session_lease.py`. |
+| Сценарии | `scenario_graph` версии 1 проходит строгую валидацию и исполняется через LangGraph: поддержаны `trigger`, `condition`, `action/send_message`, `end`, `exact`/`partial`, `all`/`any` и варианты готового текста. Сценарии выбираются по убыванию приоритета, затем по `id`. LLM, RAG и каталог в эту часть не входят. Реализация: `src/ai_seller_core/scenarios/config.py`, `src/ai_seller_core/dialog/scenario_runtime.py`, `src/ai_seller_core/persistence/agent_releases.py`. |
+| Turn и Outbox | В одной транзакции фиксируются входящее сообщение, ответные сообщения, Outbox-записи и задачи доставки; также обновляется статус Inbox. Для handoff в той же транзакции создаётся эскалация и выполняется попытка назначить первого свободного оператора. `sla_deadline` выставляется на момент создания эскалации согласно принятому решению. Реализация: `src/ai_seller_core/dialog/session_service.py`, `src/ai_seller_core/jobs/outbox.py`, `src/ai_seller_core/persistence/escalation_service.py`. |
+
+**Границы текущей реализации:** автоматический handoff срабатывает, когда ни один опубликованный сценарий не подошёл. Исключения обработки продолжают идти по retry-пути worker; автоматическое создание эскалации для исчерпанных/невосстановимых ошибок ещё не подключено. Production-обработчик создаёт Outbox и задачу доставки, но фактический production sender для отправки Outbox-ответа в MAX пока не зарегистрирован; тестовый sender используется только в development.
+
+Ключевые ревизии схемы для этой работы: `20261211_idempotency_scope` (область идемпотентности), `20261212_max_webhook_secret` (секрет webhook), `20261213_max_channel_connection` (состояние MAX-подключения канала). Дополнительная ревизия `20261214_catalog_import_errors` исправляет пропущенный `updated_at` в `catalog_import_errors`, чтобы схема соответствовала ORM-модели. Первая попытка миграции была откатана: идентификатор ревизии превышал лимит `alembic_version.version_num` в 32 символа. После сокращения идентификатора миграция применена на серверной БД; текущая ревизия — `20261214_catalog_import_errors` (head). Пройдены четыре PostgreSQL-теста: проверка persistence каталога, миграций аккаунтов/проектов и два membership-теста. Сценарный runtime использует существующие JSONB snapshot релиза и таблицы диалога/Outbox, поэтому отдельная миграция только для добавления `scenario_graph` не требуется. Секрет webhook и bot token хранятся отдельно от клиентского `Idempotency-Key`: последний создаёт frontend для запроса connect, а события MAX дедуплицируются по `provider_event_id`.
+
 ### API foundation — Часть 4 (реализовано частично)
 
 В `create_app()` подключён версионированный router `/api/v1`. Реализованы:
@@ -192,7 +209,7 @@ Project owner — owner аккаунта, к которому привязан �
 | `GET` | `/api/v1/account` | Текущий account по principal |
 | `GET`, `POST` | `/api/v1/account/members` | Список и добавление membership |
 | `PATCH`, `DELETE` | `/api/v1/account/members/{user_id}` | Изменение роли/статуса и удаление membership |
-| `POST` | `/api/v1/internal/onboarding/accounts` | Server-to-server provisioning account, user, identity и owner membership |
+| `POST` | `/api/v1/internal/onboarding/accounts` | Прямая проверка `AUTH_EXCHANGE_SERVER_CREDENTIAL` в Bearer-заголовке: provisioning account, user, identity и owner membership |
 | `GET`, `POST` | `/api/v1/projects` | Список и создание проектов |
 | `GET`, `PATCH`, `DELETE` | `/api/v1/projects/{project_id}` | Чтение, изменение и запрос удаления проекта |
 | `POST` | `/api/v1/projects/{project_id}/archive` | Архивация проекта с retention-запросом |
@@ -202,7 +219,7 @@ Project owner — owner аккаунта, к которому привязан �
 | `POST` | `/api/v1/projects/{project_id}/agent/publish` | Создание release snapshot |
 | `POST` | `/api/v1/projects/{project_id}/agent/rollback` | Переключение active release |
 
-Маршруты используют request-scoped DB-сессию и типизированный `Principal`/scopes. Роли, проверка tenant ownership и операции membership/project/agent остаются в persistence services; DTO проектов не раскрывают `Project.settings`. Список account members ограничен `owner`/`admin`. Onboarding защищён отдельным `ONBOARDING_SERVER_CREDENTIAL` (не менее 32 символов) и не использует пользовательский JWT. Создание проекта проверяет активную подписку и `max_projects`; изменение настроек проекта и agent draft/release проверяют `configuration` entitlement (активная подписка или configuration grace period). Agent create атомарно проверяет Entitlements Engine и резервирует `agent_slots`; project purge удаляет принадлежащую проекту строку слота.
+Маршруты используют request-scoped DB-сессию и типизированный `Principal`/scopes. Роли, проверка tenant ownership и операции membership/project/agent остаются в persistence services; DTO проектов не раскрывают `Project.settings`. Список account members ограничен `owner`/`admin`. Onboarding напрямую проверяет `AUTH_EXCHANGE_SERVER_CREDENTIAL` в Bearer-заголовке; отдельный S2S JWT не выпускается. Создание проекта проверяет активную подписку и `max_projects`; изменение настроек проекта и agent draft/release проверяют `configuration` entitlement (активная подписка или configuration grace period). Agent create атомарно проверяет Entitlements Engine и резервирует `agent_slots`; project purge удаляет принадлежащую проекту строку слота.
 
 Для повторяемых изменений используется `Idempotency-Key` (до 200 символов). Таблица `api_idempotency_records` хранит хэши ключа и тела, JSON-ответ и `expires_at`; одинаковый ключ/тело повторно выдаёт сохранённый результат, другое тело даёт `409`. Срок хранения — 30 дней; просроченные записи удаляются функцией retention scheduler и при повторном обращении с истёкшим ключом.
 
@@ -252,7 +269,7 @@ Project owner — owner аккаунта, к которому привязан �
 
 Проверка access-токена использует `users`, `user_identities` и `account_memberships`. Выдача/обновление токенов дополнительно использует `refresh_token_sessions`; эта таблица не участвует в построении principal.
 
-1. Bitrix BFF проверяет сайт-сессию и вызывает `POST /api/v1/internal/auth/exchange` с отдельным S2S credential. Backend — единственный issuer: подписывает RS256 access JWT активным приватным ключом `JWT_PRIVATE_KEY`/`JWT_ACTIVE_KID`; браузер приватный ключ и S2S credential не получает. Access-токен возвращается в JSON, opaque refresh-токен — только HttpOnly/Secure/SameSite=Lax cookie с TTL 30 дней.
+1. Bitrix BFF проверяет сайт-сессию и вызывает `POST /api/v1/auth/authorization`, передавая напрямую `AUTH_EXCHANGE_SERVER_CREDENTIAL` и внешний Bitrix ID пользователя. Тот же credential защищает `POST /api/v1/internal/onboarding/accounts`; отдельный endpoint обмена и S2S JWT не используются. Backend — единственный issuer: подписывает пользовательские RS256 токены активным приватным ключом `JWT_PRIVATE_KEY`/`JWT_ACTIVE_KID`; браузер не получает серверный credential. Пользовательский access-токен возвращается в JSON, opaque refresh-токен — только HttpOnly/Secure/SameSite=Lax cookie с TTL 30 дней.
 2. Клиент передаёт JWT в `Authorization: Bearer`. Backend проверяет `alg=RS256`, выбирает публичный RSA-ключ по `kid` из `JWT_PUBLIC_KEYS` и валидирует key ring при запуске. Обязательные claims: `iss=ai-manager-api`, `aud=ai-manager-api`, `exp`, `nbf`, `iat`, `sub`, `account_id`, `scopes`. `sub` — непустой внешний immutable ID пользователя Bitrix; `account_id` — canonical backend UUID. `scopes` — массив строк. `iat` не может быть в будущем; `exp - iat` должен быть больше нуля и не превышать 15 минут.
 3. `sub` разрешается только по `(identity_provider='bitrix', external_user_id=sub)` в `user_identities`. Неизвестный или неоднозначный mapping отклоняется; fallback на email/name отсутствует. `account_id` принимается как canonical ID из токена и не разрешается по внешней identity.
 4. Для каждой сборки principal backend по `account_id` и найденному `user_id` читает `account_memberships` с `status='active'`. Отсутствие active membership отклоняется; текущая роль берётся из БД, а не из JWT.

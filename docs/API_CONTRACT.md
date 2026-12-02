@@ -94,21 +94,22 @@ Endpoint:
 
 ```http
 POST /api/v1/internal/onboarding/accounts
-Authorization: Bearer <server-to-server-credential>
+Authorization: Bearer <AUTH_EXCHANGE_SERVER_CREDENTIAL>
 Idempotency-Key: <key>
 ```
 
-Он создаёт account, backend user, Bitrix identity mapping и initial owner membership. Это отдельная server-to-server аутентификация, не пользовательский JWT. Credential передаётся только в `Authorization: Bearer`, хранится в deployment setting `ONBOARDING_SERVER_CREDENTIAL` и не выдаётся браузеру. Значение должно содержать не менее 32 символов; при отсутствии настройки endpoint отвечает `503`, при неверном credential — `401`.
+Он создаёт account, backend user, Bitrix identity mapping и initial owner membership. Endpoint напрямую проверяет `AUTH_EXCHANGE_SERVER_CREDENTIAL`; пользовательский JWT не принимается. Отдельный S2S JWT для этого вызова не выпускается.
 
 Тело содержит `identity_provider` (по умолчанию `bitrix`), `external_account_id` и `external_owner_id`. Успешный ответ (`200`) содержит canonical `account_id`, `owner_user_id` и `owner_membership_created`. Повтор с тем же ключом и телом возвращает сохранённый результат.
 
 ### Получение и обновление access-токена
 
-Bitrix BFF проверяет авторизованную Bitrix-сессию и вызывает backend только с серверным credential. Браузеру S2S credential не выдаётся. Обмен не создаёт account или membership: новый tenant и его первоначальный owner создаются через onboarding; exchange работает только с уже существующей записью `user_identities` и активными членствами.
-Credential передаётся в `Authorization: Bearer`, хранится в deployment setting `AUTH_EXCHANGE_SERVER_CREDENTIAL` и должен содержать не менее 32 символов. При отсутствии настройки exchange отвечает `503`, при неверном credential — `401`.
+Bitrix BFF использует `AUTH_EXCHANGE_SERVER_CREDENTIAL`, заранее установленный в конфигурации backend и серверной конфигурации Bitrix. Он должен содержать не менее 32 символов и никогда не передаётся браузеру. Backend проверяет этот credential напрямую на защищённых серверных endpoints; отдельный endpoint обмена и отдельный S2S JWT не нужны.
+
+После проверки Bitrix-сессии BFF вызывает user authorization endpoint с серверным credential:
 
 ```http
-POST /api/v1/internal/auth/exchange
+POST /api/v1/auth/authorization
 Authorization: Bearer <AUTH_EXCHANGE_SERVER_CREDENTIAL>
 Content-Type: application/json
 ```
@@ -121,7 +122,7 @@ Content-Type: application/json
 }
 ```
 
-`identity_provider` ограничен значением `bitrix`; `external_user_id` — непустая строка. Backend находит пользователя только по `(identity_provider, external_user_id)`. Если mapping отсутствует или неоднозначен, возвращается `404`; если нет активного membership — `403`. При одном активном аккаунте он выбирается автоматически. Если аккаунтов несколько и `account_id` не передан, возвращается `200` со статусом `account_selection_required` и массивом доступных `{account_id, role}`. При повторном запросе переданный UUID должен иметь активное membership пользователя, иначе возвращается `403`.
+`/auth/authorization` напрямую проверяет `AUTH_EXCHANGE_SERVER_CREDENTIAL`; `identity_provider` ограничен значением `bitrix`, `external_user_id` — непустая строка. Backend находит пользователя только по `(identity_provider, external_user_id)`. Если mapping отсутствует или неоднозначен, возвращается `404`; если нет активного membership — `403`. При одном активном аккаунте он выбирается автоматически. Если аккаунтов несколько и `account_id` не передан, возвращается `200` со статусом `account_selection_required` и массивом доступных `{account_id, role}`. При повторном запросе переданный UUID должен иметь активное membership пользователя, иначе возвращается `403`. Отсутствующий или неверный `AUTH_EXCHANGE_SERVER_CREDENTIAL` возвращает `401`.
 
 Ответ при выборе аккаунта:
 
@@ -134,7 +135,7 @@ Content-Type: application/json
 }
 ```
 
-Успешный обмен возвращает в JSON только access-токен (`access_token`, `token_type`, `expires_in`, `account_id`), например:
+Успешная авторизация пользователя возвращает в JSON access-токен (`access_token`, `token_type`, `expires_in`, `account_id`), например:
 
 ```json
 {
@@ -146,14 +147,14 @@ Content-Type: application/json
 }
 ```
 
-Refresh-токен передаётся только cookie `refresh_token` с атрибутами `HttpOnly; Secure; SameSite=Lax`, `Path=/api/v1/auth` и сроком 30 дней. Backend использует `JWT_PRIVATE_KEY` и `JWT_ACTIVE_KID` для подписи; соответствующий публичный ключ должен присутствовать в `JWT_PUBLIC_KEYS`. Неверный S2S credential возвращает `401`, отсутствующая server-конфигурация — `503`.
+Refresh-токен передаётся только cookie `refresh_token` с атрибутами `HttpOnly; Secure; SameSite=Lax`, `Path=/api/v1/auth` и сроком 30 дней. Backend использует `JWT_PRIVATE_KEY` и `JWT_ACTIVE_KID` для подписи; соответствующий публичный ключ должен присутствовать в `JWT_PUBLIC_KEYS`.
 
 ```http
 POST /api/v1/auth/refresh
 Cookie: refresh_token=<opaque-token>
 ```
 
-Refresh endpoint принимает токен только из cookie, выполняет ротацию, повторно читает identity и активную роль из БД и выдаёт JSON-ответ того же формата, что и успешный exchange, с актуальными scopes; новая refresh cookie устанавливается в `Set-Cookie`. Сам refresh-токен в JSON не возвращается. В БД хранится только SHA-256 hash refresh-токена, его family ID, identity/user/account IDs и состояние срока/отзыва. Повторное предъявление отозванного токена отзывает всю family; отсутствующий, истёкший или повторно использованный токен отклоняется с `401`. При отсутствии активного membership refresh-семейство отзывается и возвращается `403`.
+Refresh endpoint принимает токен только из cookie, выполняет ротацию, повторно читает identity и активную роль из БД и выдаёт JSON-ответ того же формата, что и успешная `/auth/authorization`, с актуальными scopes; новая refresh cookie устанавливается в `Set-Cookie`. Сам refresh-токен в JSON не возвращается. В БД хранится только SHA-256 hash refresh-токена, его family ID, identity/user/account IDs и состояние срока/отзыва. Повторное предъявление отозванного токена отзывает всю family; отсутствующий, истёкший или повторно использованный токен отклоняется с `401`. При отсутствии активного membership refresh-семейство отзывается и возвращается `403`.
 
 Для переключения аккаунта клиент отправляет `POST /api/v1/auth/switch-account` с телом `{ "account_id": "<uuid>" }` и текущей refresh cookie. Backend проверяет активное членство в целевом аккаунте, отзывает прежнюю refresh-family и выдаёт новую пару токенов. Если membership отсутствует, возвращается `403`, а текущая сессия сохраняется.
 
@@ -601,7 +602,7 @@ Endpoints для leads и analytics фиксируются в соответст
 4. Состав scopes и правила их формирования для ролей: определить при согласовании матрицы endpoint permissions.
 5. Idempotency-Key: формат, длина (текущая колонка — максимум 200 символов) и retention period.
 6. Лимиты количества вложений, файлов и частоты запросов; лимиты JSON body, текста и пагинации зафиксированы в разделе 9.
-7. Server-to-server credential: формат, выдача, хранение, rotation/revocation.
+7. Ротация и отзыв bootstrap-секрета `AUTH_EXCHANGE_SERVER_CREDENTIAL`; короткоживущие S2S JWT выдаются endpoint-ом exchange и истекают через 5 минут.
 8. Provider-specific MAX handshake/signature; Telegram fallback setup; максимальная длина event ID (текущая колонка — 200 символов).
 9. Семантика повторной доставки WebSocket событий и лимит соединений; ticket TTL 60 секунд, одноразовое подключение, heartbeat 30 секунд, восстановление по cursor и DB poller с интервалом 1 секунда определены.
 10. Публичные статусы операций и безопасное представление worker failures.

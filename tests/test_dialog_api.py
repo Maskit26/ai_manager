@@ -98,7 +98,42 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                     project_id=project_id,
                     agent_id=agent.id,
                     version=1,
-                    snapshot={},
+                    snapshot={
+                        "response_settings": {
+                            "unmatched_action": "handoff_to_operator",
+                        },
+                        "scenario_graph": {
+                            "schema_version": 1,
+                            "groups": [{"id": "default", "name": "Default"}],
+                            "scenarios": [
+                                {
+                                    "id": "default",
+                                    "group_id": "default",
+                                    "enabled": True,
+                                    "priority": 0,
+                                    "entry_node_id": "trigger",
+                                    "nodes": [
+                                        {
+                                            "id": "trigger",
+                                            "type": "trigger",
+                                            "event": "message.received",
+                                        },
+                                        {
+                                            "id": "reply",
+                                            "type": "action",
+                                            "action": "send_message",
+                                            "text_variants": ["Development-mode response."],
+                                        },
+                                        {"id": "end", "type": "end"},
+                                    ],
+                                    "edges": [
+                                        {"source": "trigger", "target": "reply"},
+                                        {"source": "reply", "target": "end"},
+                                    ],
+                                }
+                            ],
+                        },
+                    },
                 )
                 session.add(release)
                 await session.flush()

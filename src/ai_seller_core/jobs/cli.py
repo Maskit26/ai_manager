@@ -16,15 +16,23 @@ logger = logging.getLogger(__name__)
 
 
 def build_handlers(*, settings: Settings, worker_id: str) -> dict[str, JobHandler]:
-    if settings.app_env not in {"local", "development", "test"}:
-        return {}
-    from ai_seller_core.jobs.development_handlers import build_development_handlers
+    if settings.app_env in {"local", "development", "test"}:
+        from ai_seller_core.jobs.development_handlers import (
+            build_development_handlers,
+        )
 
-    logger.warning("Using development dialog runtime and fake outbound delivery")
-    return build_development_handlers(
+        logger.warning("Using development dialog runtime and fake outbound delivery")
+        return build_development_handlers(
+            worker_id=worker_id,
+            lease_seconds=settings.job_lease_seconds,
+            session_factory=get_session_factory(),
+        )
+
+    from ai_seller_core.jobs.production_handlers import build_production_handlers
+
+    return build_production_handlers(
         worker_id=worker_id,
         lease_seconds=settings.job_lease_seconds,
-        session_factory=get_session_factory(),
     )
 
 

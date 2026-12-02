@@ -20,7 +20,6 @@ class Settings(BaseSettings):
     jwt_active_kid: str | None = None
     jwt_standalone_enabled: bool = False
     jwt_standalone_secret: SecretStr | None = None
-    onboarding_server_credential: SecretStr | None = None
     auth_exchange_server_credential: SecretStr | None = None
     database_url: SecretStr
     qdrant_url: AnyHttpUrl | None = None
@@ -72,7 +71,6 @@ class Settings(BaseSettings):
         "qdrant_api_key",
         "secret_encryption_key",
         "jwt_standalone_secret",
-        "onboarding_server_credential",
     )
     @classmethod
     def validate_optional_secrets(cls, value: SecretStr | None) -> SecretStr | None:
@@ -83,16 +81,6 @@ class Settings(BaseSettings):
             raise ValueError("Configured secrets must not be empty")
         if _is_placeholder(raw_value):
             raise ValueError("Configured secrets must not contain placeholders")
-        return value
-
-    @field_validator("onboarding_server_credential")
-    @classmethod
-    def validate_onboarding_server_credential(
-        cls,
-        value: SecretStr | None,
-    ) -> SecretStr | None:
-        if value is not None and len(value.get_secret_value()) < 32:
-            raise ValueError("ONBOARDING_SERVER_CREDENTIAL must be at least 32 characters")
         return value
 
     @field_validator("jwt_public_keys")
@@ -116,9 +104,7 @@ class Settings(BaseSettings):
 
     @field_validator("public_api_base_url")
     @classmethod
-    def validate_public_api_base_url(
-        cls, value: AnyHttpUrl | None
-    ) -> AnyHttpUrl | None:
+    def validate_public_api_base_url(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
         if value is None:
             return None
         if value.scheme != "https":
