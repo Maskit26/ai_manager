@@ -151,7 +151,7 @@ def test_scenario_graph_rejects_cycles() -> None:
         {"source": "reply", "target": "end"},
     ]
 
-    with pytest.raises(ScenarioGraphValidationError, match="cycles"):
+    with pytest.raises(ScenarioGraphValidationError, match="cycles") as raised:
         validate_scenario_graph(
             {
                 "schema_version": 1,
@@ -159,6 +159,60 @@ def test_scenario_graph_rejects_cycles() -> None:
                 "scenarios": [scenario],
             }
         )
+    assert raised.value.details[0].field == (
+        "scenario_graph.scenarios[0].nodes[1].id"
+    )
+
+
+def test_scenario_graph_validation_errors_include_field_paths() -> None:
+    scenario = _scenario(
+        scenario_id="invalid",
+        priority=1,
+        match_type="partial",
+        values=["x"],
+        reply="reply",
+    )
+    scenario["nodes"][2]["text_variants"] = []
+
+    with pytest.raises(ScenarioGraphValidationError) as raised:
+        validate_scenario_graph(
+            {
+                "schema_version": 1,
+                "groups": [{"id": "default", "name": "Default"}],
+                "scenarios": [scenario],
+            }
+        )
+
+    assert raised.value.details
+    assert raised.value.details[0].field == (
+        "scenario_graph.scenarios[0].nodes[2].action.text_variants"
+    )
+
+
+def test_agent_config_validation_prefixes_scenario_field_paths() -> None:
+    scenario = _scenario(
+        scenario_id="invalid",
+        priority=1,
+        match_type="partial",
+        values=["x"],
+        reply="reply",
+    )
+    scenario["nodes"][2]["text_variants"] = []
+
+    with pytest.raises(AgentConfigValidationError) as raised:
+        _validate_config(
+            {
+                "scenario_graph": {
+                    "schema_version": 1,
+                    "groups": [{"id": "default", "name": "Default"}],
+                    "scenarios": [scenario],
+                }
+            }
+        )
+
+    assert raised.value.details[0].field == (
+        "config.scenario_graph.scenarios[0].nodes[2].action.text_variants"
+    )
 
 
 def test_published_agent_config_requires_scenario_and_handoff_action() -> None:

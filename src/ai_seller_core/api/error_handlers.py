@@ -243,6 +243,10 @@ async def handle_agent_config_validation_error(
         status_code=422,
         code="invalid_agent_config",
         message=str(exc),
+        details=[
+            {"field": issue.field, "reason": issue.reason}
+            for issue in exc.details
+        ],
     )
 
 

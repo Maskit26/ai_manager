@@ -336,6 +336,7 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
     assert "/api/v1/projects" in schema["paths"]
     assert "/api/v1/projects/{project_id}/agent" in schema["paths"]
     assert "/api/v1/projects/{project_id}/agent/draft" in schema["paths"]
+    assert "/api/v1/projects/{project_id}/agent/draft/validate" in schema["paths"]
     assert "/api/v1/projects/{project_id}/agent/publish" in schema["paths"]
     dialog_write_paths = (
         "/api/v1/projects/{project_id}/dialogs",
@@ -710,6 +711,160 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     assert cleared.json()["draft_layout"] == {}
     assert save_calls[1]["layout"] == {}
     assert request_data[1]["layout"] == {}
+
+
+def test_agent_draft_validate_route_checks_config_without_saving(
+    api_client,
+    monkeypatch,
+) -> None:
+    app, private_key, principal, project, _foreign_project = api_client
+    writer = Principal(
+        user_id=principal.user_id,
+        account_id=principal.account_id,
+        role=AccountRole.ADMIN,
+        scopes=frozenset({"agents:write"}),
+    )
+    calls: list[dict[str, Any]] = []
+
+    async def validate(session, **kwargs):
+        assert session.in_transaction()
+        calls.append(kwargs)
+
+    monkeypatch.setattr(
+        "ai_seller_core.api.auth.build_principal",
+        lambda *_args, **_kwargs: _principal_result(writer),
+    )
+    monkeypatch.setattr(agents_api, "validate_agent_draft_config", validate)
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.post(
+                f"/api/v1/projects/{project.id}/agent/draft/validate",
+                headers={"Authorization": f"Bearer {_token(private_key)}"},
+                json={"config": {"prompt": "Hello"}},
+            )
+
+    response = _run(request())
+
+    assert response.status_code == 200
+    assert response.json() == {"valid": True}
+    assert calls == [
+        {
+            "principal": writer,
+            "project_id": project.id,
+            "config": {"prompt": "Hello"},
+        }
+    ]
+
+
+def test_agent_draft_validate_route_returns_field_errors(
+    api_client,
+    monkeypatch,
+) -> None:
+    from ai_seller_core.persistence.agent_releases import _validate_config
+
+    app, private_key, principal, project, _foreign_project = api_client
+    writer = Principal(
+        user_id=principal.user_id,
+        account_id=principal.account_id,
+        role=AccountRole.ADMIN,
+        scopes=frozenset({"agents:write"}),
+    )
+
+    async def validate(_session, *, config, **_kwargs):
+        _validate_config(config)
+
+    monkeypatch.setattr(
+        "ai_seller_core.api.auth.build_principal",
+        lambda *_args, **_kwargs: _principal_result(writer),
+    )
+    monkeypatch.setattr(agents_api, "validate_agent_draft_config", validate)
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.post(
+                f"/api/v1/projects/{project.id}/agent/draft/validate",
+                headers={"Authorization": f"Bearer {_token(private_key)}"},
+                json={"config": {"unexpected": "value"}},
+            )
+
+    response = _run(request())
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_agent_config"
+    assert response.json()["error"]["details"] == [
+        {
+            "field": "config.unexpected",
+            "reason": "Unsupported agent configuration field",
+        }
+    ]
+
+
+def test_validate_agent_draft_config_checks_project_access_and_entitlement(
+    monkeypatch,
+) -> None:
+    from ai_seller_core.persistence import agent_releases
+    from ai_seller_core.persistence.access_policy import ProjectPermission
+
+    principal = Principal(
+        user_id="user-1",
+        account_id="account-1",
+        role=AccountRole.ADMIN,
+        scopes=frozenset({"agents:write"}),
+    )
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class ActiveTransaction:
+        def in_transaction(self) -> bool:
+            return True
+
+    async def require_project_access(_session, _principal, project_id, *, permission):
+        calls.append(
+            (
+                "project",
+                {"project_id": project_id, "permission": permission},
+            )
+        )
+
+    async def check_access(_session, **kwargs):
+        calls.append(("entitlement", kwargs))
+
+    monkeypatch.setattr(
+        agent_releases,
+        "require_project_access",
+        require_project_access,
+    )
+    monkeypatch.setattr(agent_releases, "check_access", check_access)
+
+    _run(
+        agent_releases.validate_agent_draft_config(
+            ActiveTransaction(),
+            principal=principal,
+            project_id="project-1",
+            config={},
+        )
+    )
+
+    assert calls == [
+        (
+            "project",
+            {"project_id": "project-1", "permission": ProjectPermission.MANAGE},
+        ),
+        (
+            "entitlement",
+            {
+                "account_id": "account-1",
+                "action": "configuration",
+                "project_id": "project-1",
+            },
+        ),
+    ]
 
 
 def test_json_request_body_limit(api_client):

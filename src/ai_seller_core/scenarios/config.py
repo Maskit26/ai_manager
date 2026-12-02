@@ -4,11 +4,19 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from ai_seller_core.core.validation import ValidationIssue, format_field_path
+
 NonEmptyString = Annotated[str, Field(min_length=1)]
 
 
 class ScenarioGraphValidationError(ValueError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        details: list[ValidationIssue] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.details = details or []
 
 
 class _StrictModel(BaseModel):
@@ -114,86 +122,201 @@ def validate_scenario_graph(value: object) -> ScenarioGraph:
     try:
         graph = ScenarioGraph.model_validate(value)
     except ValidationError as exc:
-        details = "; ".join(
-            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+        issues = [
+            ValidationIssue(
+                field=format_field_path("scenario_graph", error["loc"]),
+                reason=error["msg"],
+            )
             for error in exc.errors(include_input=False)
-        )
+        ]
+        details = "; ".join(f"{issue.field}: {issue.reason}" for issue in issues)
         raise ScenarioGraphValidationError(
-            f"Invalid scenario_graph: {details}"
+            f"Invalid scenario_graph: {details}",
+            details=issues,
         ) from exc
 
     group_ids = [group.id for group in graph.groups]
     if len(group_ids) != len(set(group_ids)):
-        raise ScenarioGraphValidationError("Scenario group IDs must be unique")
+        raise ScenarioGraphValidationError(
+            "Scenario group IDs must be unique",
+            details=[
+                ValidationIssue(
+                    field="scenario_graph.groups",
+                    reason="Group IDs must be unique",
+                )
+            ],
+        )
 
     scenario_ids = [scenario.id for scenario in graph.scenarios]
     if len(scenario_ids) != len(set(scenario_ids)):
-        raise ScenarioGraphValidationError("Scenario IDs must be unique")
+        raise ScenarioGraphValidationError(
+            "Scenario IDs must be unique",
+            details=[
+                ValidationIssue(
+                    field="scenario_graph.scenarios",
+                    reason="Scenario IDs must be unique",
+                )
+            ],
+        )
 
-    for scenario in graph.scenarios:
+    for scenario_index, scenario in enumerate(graph.scenarios):
         if scenario.group_id not in set(group_ids):
             raise ScenarioGraphValidationError(
-                f"Scenario {scenario.id!r} references an unknown group"
+                f"Scenario {scenario.id!r} references an unknown group",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path(
+                            "scenario_graph",
+                            ("scenarios", scenario_index, "group_id"),
+                        ),
+                        reason=f"Unknown group ID {scenario.group_id!r}",
+                    )
+                ],
             )
-        _validate_scenario(scenario)
+        _validate_scenario(scenario, scenario_index)
 
     return graph
 
 
-def _validate_scenario(scenario: Scenario) -> None:
+def _validate_scenario(scenario: Scenario, scenario_index: int) -> None:
+    scenario_path = ("scenarios", scenario_index)
     if len(scenario.nodes) > MAX_SCENARIO_NODES:
         raise ScenarioGraphValidationError(
-            f"Scenario {scenario.id!r} exceeds the {MAX_SCENARIO_NODES}-node limit"
+            f"Scenario {scenario.id!r} exceeds the {MAX_SCENARIO_NODES}-node limit",
+            details=[
+                ValidationIssue(
+                    field=format_field_path(
+                        "scenario_graph", (*scenario_path, "nodes")
+                    ),
+                    reason=f"Scenario exceeds the {MAX_SCENARIO_NODES}-node limit",
+                )
+            ],
         )
 
     node_by_id = {node.id: node for node in scenario.nodes}
     if len(node_by_id) != len(scenario.nodes):
         raise ScenarioGraphValidationError(
-            f"Scenario {scenario.id!r} has duplicate node IDs"
+            f"Scenario {scenario.id!r} has duplicate node IDs",
+            details=[
+                ValidationIssue(
+                    field=format_field_path(
+                        "scenario_graph", (*scenario_path, "nodes")
+                    ),
+                    reason="Node IDs must be unique within a scenario",
+                )
+            ],
         )
 
     entry = node_by_id.get(scenario.entry_node_id)
     trigger_nodes = [node for node in scenario.nodes if isinstance(node, TriggerNode)]
     if not isinstance(entry, TriggerNode) or trigger_nodes != [entry]:
         raise ScenarioGraphValidationError(
-            f"Scenario {scenario.id!r} must have one trigger as its entry node"
+            f"Scenario {scenario.id!r} must have one trigger as its entry node",
+            details=[
+                ValidationIssue(
+                    field=format_field_path(
+                        "scenario_graph", (*scenario_path, "entry_node_id")
+                    ),
+                    reason="The entry node must be the scenario's only trigger node",
+                )
+            ],
         )
 
     outgoing: dict[str, list[ScenarioEdge]] = {
         node_id: [] for node_id in node_by_id
     }
-    for edge in scenario.edges:
-        if edge.source not in node_by_id or edge.target not in node_by_id:
+    for edge_index, edge in enumerate(scenario.edges):
+        if edge.source not in node_by_id:
             raise ScenarioGraphValidationError(
-                f"Scenario {scenario.id!r} has an edge to an unknown node"
+                f"Scenario {scenario.id!r} has an edge to an unknown node",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path(
+                            "scenario_graph",
+                            (*scenario_path, "edges", edge_index, "source"),
+                        ),
+                        reason=f"Unknown node ID {edge.source!r}",
+                    )
+                ],
+            )
+        if edge.target not in node_by_id:
+            raise ScenarioGraphValidationError(
+                f"Scenario {scenario.id!r} has an edge to an unknown node",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path(
+                            "scenario_graph",
+                            (*scenario_path, "edges", edge_index, "target"),
+                        ),
+                        reason=f"Unknown node ID {edge.target!r}",
+                    )
+                ],
             )
         source = node_by_id[edge.source]
         if isinstance(source, ConditionNode):
             if edge.branch is None:
                 raise ScenarioGraphValidationError(
-                    f"Condition node {source.id!r} requires true/false branches"
+                    f"Condition node {source.id!r} requires true/false branches",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path(
+                                "scenario_graph",
+                                (*scenario_path, "edges", edge_index, "branch"),
+                            ),
+                            reason="Condition edges require a true or false branch",
+                        )
+                    ],
                 )
         elif edge.branch is not None:
             raise ScenarioGraphValidationError(
-                "Only condition nodes may have branched edges"
+                "Only condition nodes may have branched edges",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path(
+                            "scenario_graph",
+                            (*scenario_path, "edges", edge_index, "branch"),
+                        ),
+                        reason="Only condition nodes may have branched edges",
+                    )
+                ],
             )
         outgoing[edge.source].append(edge)
 
+    node_index_by_id = {node.id: index for index, node in enumerate(scenario.nodes)}
     for node in scenario.nodes:
+        node_path = (*scenario_path, "nodes", node_index_by_id[node.id], "id")
         edges = outgoing[node.id]
         if isinstance(node, EndNode):
             if edges:
                 raise ScenarioGraphValidationError(
-                    f"End node {node.id!r} must not have outgoing edges"
+                    f"End node {node.id!r} must not have outgoing edges",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path("scenario_graph", node_path),
+                            reason="End nodes must not have outgoing edges",
+                        )
+                    ],
                 )
         elif isinstance(node, ConditionNode):
             if len(edges) != 2 or {edge.branch for edge in edges} != {"true", "false"}:
                 raise ScenarioGraphValidationError(
-                    f"Condition node {node.id!r} requires one true and one false edge"
+                    f"Condition node {node.id!r} requires one true and one false edge",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path("scenario_graph", node_path),
+                            reason="Condition nodes require one true and one false edge",
+                        )
+                    ],
                 )
         elif len(edges) != 1:
             raise ScenarioGraphValidationError(
-                f"Node {node.id!r} must have exactly one outgoing edge"
+                f"Node {node.id!r} must have exactly one outgoing edge",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path("scenario_graph", node_path),
+                        reason="This node must have exactly one outgoing edge",
+                    )
+                ],
             )
 
     visiting: set[str] = set()
@@ -202,7 +325,21 @@ def _validate_scenario(scenario: Scenario) -> None:
     def visit(node_id: str) -> None:
         if node_id in visiting:
             raise ScenarioGraphValidationError(
-                f"Scenario {scenario.id!r} must not contain cycles"
+                f"Scenario {scenario.id!r} must not contain cycles",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path(
+                            "scenario_graph",
+                            (
+                                *scenario_path,
+                                "nodes",
+                                node_index_by_id[node_id],
+                                "id",
+                            ),
+                        ),
+                        reason=f"Node {node_id!r} is part of a cycle",
+                    )
+                ],
             )
         if node_id in visited:
             return
@@ -214,6 +351,15 @@ def _validate_scenario(scenario: Scenario) -> None:
 
     visit(scenario.entry_node_id)
     if visited != set(node_by_id):
+        unreachable = sorted(set(node_by_id) - visited)
         raise ScenarioGraphValidationError(
-            f"Scenario {scenario.id!r} contains unreachable nodes"
+            f"Scenario {scenario.id!r} contains unreachable nodes",
+            details=[
+                ValidationIssue(
+                    field=format_field_path(
+                        "scenario_graph", (*scenario_path, "nodes")
+                    ),
+                    reason=f"Unreachable node IDs: {unreachable}",
+                )
+            ],
         )

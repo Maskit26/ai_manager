@@ -230,6 +230,32 @@ class AgentDraftUpdateRequest(BaseModel):
     )
 
 
+class AgentDraftValidateRequest(BaseModel):
+    config: dict[str, Any]
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "config": {
+                        "prompt": "Answer customer questions",
+                        "scenario_graph": {
+                            "schema_version": 1,
+                            "groups": [],
+                            "scenarios": [],
+                        },
+                    }
+                }
+            ]
+        },
+    )
+
+
+class AgentDraftValidateResponse(BaseModel):
+    valid: bool
+
+
 class AgentStateRead(BaseModel):
     id: UUID
     project_id: UUID

@@ -13,6 +13,8 @@ from ai_seller_core.api.dependencies import (
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
     AgentDraftUpdateRequest,
+    AgentDraftValidateRequest,
+    AgentDraftValidateResponse,
     AgentReleaseRead,
     AgentRollbackRequest,
     AgentStateRead,
@@ -23,6 +25,7 @@ from ai_seller_core.persistence.agent_releases import (
     publish_agent_release,
     rollback_agent_release,
     save_agent_draft,
+    validate_agent_draft_config,
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease
@@ -188,6 +191,33 @@ async def update_agent_draft(
         action=action,
     )
     return AgentStateRead.model_validate(response_data)
+
+
+@router.post(
+    "/draft/validate",
+    response_model=AgentDraftValidateResponse,
+    summary="Validate the agent draft configuration",
+    description=(
+        "Проверяет переданный конфиг черновика без его сохранения и публикации. "
+        "Требуются Bearer JWT, право `agents:write`, доступ к проекту и entitlement "
+        "`configuration`. При успехе возвращает `{\"valid\": true}`; ошибки "
+        "конфигурации возвращаются с HTTP 422 и привязкой к полям или узлам."
+    ),
+)
+async def validate_agent_draft(
+    project_id: UUID,
+    body: AgentDraftValidateRequest,
+    principal: AgentWriter,
+    session: DatabaseSession,
+) -> AgentDraftValidateResponse:
+    async with session.begin():
+        await validate_agent_draft_config(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            config=body.config,
+        )
+    return AgentDraftValidateResponse(valid=True)
 
 
 @router.post(

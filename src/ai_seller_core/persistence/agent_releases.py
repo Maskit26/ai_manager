@@ -5,6 +5,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.core.validation import ValidationIssue, format_field_path
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.entitlements_service import check_access
@@ -18,6 +19,14 @@ from ai_seller_core.scenarios.config import (
 
 class AgentConfigValidationError(ValueError):
     """Raised when an agent config violates the persistence contract."""
+
+    def __init__(
+        self,
+        message: str,
+        details: list[ValidationIssue] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.details = details or []
 
 
 class AgentAlreadyExistsError(Exception):
@@ -69,20 +78,71 @@ def _require_transaction(db: AsyncSession) -> None:
         raise RuntimeError("Agent release operations require an active transaction")
 
 
+async def validate_agent_draft_config(
+    db: AsyncSession,
+    *,
+    principal: Principal,
+    project_id: str,
+    config: dict[str, Any],
+) -> None:
+    _require_transaction(db)
+    await _require_configuration_access(db, principal=principal, project_id=project_id)
+    _validate_config(config)
+
+
+async def _require_configuration_access(
+    db: AsyncSession,
+    *,
+    principal: Principal,
+    project_id: str,
+) -> None:
+    await require_project_access(db, principal, project_id, permission=ProjectPermission.MANAGE)
+    await check_access(
+        db,
+        account_id=principal.account_id,
+        action="configuration",
+        project_id=project_id,
+    )
+
+
 def _validate_config(config: dict[str, Any], *, published: bool = False) -> None:
     if not isinstance(config, dict):
-        raise AgentConfigValidationError("Agent configuration must be a JSON object")
+        raise AgentConfigValidationError(
+            "Agent configuration must be a JSON object",
+            details=[
+                ValidationIssue(
+                    field="config",
+                    reason="Agent configuration must be a JSON object",
+                )
+            ],
+        )
     unknown = config.keys() - RELEASE_CONFIG_KEYS
     if unknown:
         raise AgentConfigValidationError(
-            f"Unsupported agent configuration fields: {sorted(unknown)}"
+            f"Unsupported agent configuration fields: {sorted(unknown)}",
+            details=[
+                ValidationIssue(
+                    field=format_field_path("config", (field,)),
+                    reason="Unsupported agent configuration field",
+                )
+                for field in sorted(unknown)
+            ],
         )
     _reject_excluded_fields(config)
     if "scenario_graph" in config:
         try:
             validate_scenario_graph(config["scenario_graph"])
         except ScenarioGraphValidationError as exc:
-            raise AgentConfigValidationError(str(exc)) from exc
+            raise AgentConfigValidationError(
+                str(exc),
+                details=[
+                    ValidationIssue(
+                        field=f"config.{issue.field}",
+                        reason=issue.reason,
+                    )
+                    for issue in exc.details
+                ],
+            ) from exc
 
     response_settings = config.get("response_settings")
     if response_settings is not None or published:
@@ -91,25 +151,57 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
         except ValidationError as exc:
             raise AgentConfigValidationError(
                 "Invalid response_settings; unmatched_action must be "
-                "'handoff_to_operator'"
+                "'handoff_to_operator'",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path(
+                            "config",
+                            ("response_settings", *error["loc"]),
+                        ),
+                        reason=error["msg"],
+                    )
+                    for error in exc.errors(include_input=False)
+                ],
             ) from exc
         if published and settings.unmatched_action is None:
             raise AgentConfigValidationError(
-                "response_settings.unmatched_action is required for published agents"
+                "response_settings.unmatched_action is required for published agents",
+                details=[
+                    ValidationIssue(
+                        field="config.response_settings.unmatched_action",
+                        reason="This field is required for published agents",
+                    )
+                ],
             )
     missing = RELEASE_CONFIG_KEYS - config.keys()
     if published and missing:
         raise AgentConfigValidationError(
-            f"Agent release is missing configuration fields: {sorted(missing)}"
+            f"Agent release is missing configuration fields: {sorted(missing)}",
+            details=[
+                ValidationIssue(
+                    field=format_field_path("config", (field,)),
+                    reason="This field is required for published agents",
+                )
+                for field in sorted(missing)
+            ],
         )
 
 
-def _reject_excluded_fields(value: Any) -> None:
+def _reject_excluded_fields(value: Any, *, path: str = "config") -> None:
     if isinstance(value, dict):
         for key, nested_value in value.items():
             if not isinstance(key, str):
-                raise AgentConfigValidationError("Agent configuration object keys must be strings")
+                raise AgentConfigValidationError(
+                    "Agent configuration object keys must be strings",
+                    details=[
+                        ValidationIssue(
+                            field=path,
+                            reason="Object keys must be strings",
+                        )
+                    ],
+                )
             normalized_key = key.casefold().replace("-", "_")
+            key_path = format_field_path(path, (key,))
             if (
                 normalized_key in EXCLUDED_CONFIG_KEYS
                 or normalized_key.endswith("_credentials")
@@ -118,12 +210,21 @@ def _reject_excluded_fields(value: Any) -> None:
                 or normalized_key.startswith("knowledge_base")
             ):
                 raise AgentConfigValidationError(
-                    f"Agent configuration cannot contain excluded field {key!r}"
+                    f"Agent configuration cannot contain excluded field {key!r}",
+                    details=[
+                        ValidationIssue(
+                            field=key_path,
+                            reason="This field is not allowed in agent configuration",
+                        )
+                    ],
                 )
-            _reject_excluded_fields(nested_value)
+            _reject_excluded_fields(nested_value, path=key_path)
     elif isinstance(value, list):
-        for item in value:
-            _reject_excluded_fields(item)
+        for index, item in enumerate(value):
+            _reject_excluded_fields(
+                item,
+                path=format_field_path(path, (index,)),
+            )
 
 
 async def create_agent(db: AsyncSession, *, principal: Principal, project_id: str) -> Agent:
@@ -182,13 +283,7 @@ async def save_agent_draft(
     layout: dict[str, Any] | None = None,
 ) -> AgentDraft:
     _require_transaction(db)
-    await require_project_access(db, principal, project_id, permission=ProjectPermission.MANAGE)
-    await check_access(
-        db,
-        account_id=principal.account_id,
-        action="configuration",
-        project_id=project_id,
-    )
+    await _require_configuration_access(db, principal=principal, project_id=project_id)
     _validate_config(config)
     agent = await db.scalar(select(Agent).where(Agent.project_id == project_id).with_for_update())
     if agent is None:
