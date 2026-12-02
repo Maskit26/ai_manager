@@ -1461,6 +1461,21 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert release_1.snapshot == config_for(1)
                     release_1_id = release_1.id
 
+            async with AsyncSession(engine) as db:
+                async with db.begin():
+                    await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                    existing_context = await open_or_resume_session(
+                        db,
+                        project_id="agent-test-project",
+                        channel_id="agent-test-channel",
+                        customer_id="agent-test-customer",
+                        external_chat_id="agent-test-chat-before-release-2",
+                        worker_id="agent-test-worker",
+                        lease_seconds=60,
+                    )
+                    assert existing_context is not None
+                    assert existing_context.release_id == release_1_id
+
             barrier = asyncio.Barrier(2)
 
             async def publish_next_release() -> str:
@@ -1507,21 +1522,43 @@ def test_agent_release_lifecycle_postgresql() -> None:
             async with AsyncSession(engine) as db:
                 async with db.begin():
                     await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
-                    pinned_release = await db.scalar(
-                        select(AgentRelease).where(AgentRelease.id == pinned_release_id)
+                    release_2_context = await open_or_resume_session(
+                        db,
+                        project_id="agent-test-project",
+                        channel_id="agent-test-channel",
+                        customer_id="agent-test-customer",
+                        external_chat_id="agent-test-chat-after-release-2",
+                        worker_id="agent-test-worker",
+                        lease_seconds=60,
                     )
-                    assert pinned_release is not None
-                    assert pinned_release.snapshot in (
-                        config_for(1),
-                        config_for(2),
+                    assert release_2_context is not None
+                    assert release_2_context.release_id == release_2_id
+
+            async with AsyncSession(engine) as db:
+                async with db.begin():
+                    await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                    for release_id, expected_snapshot in (
+                        (release_1_id, config_for(1)),
+                        (release_2_id, config_for(2)),
+                    ):
+                        release = await db.scalar(
+                            select(AgentRelease).where(AgentRelease.id == release_id)
+                        )
+                        assert release is not None
+                        assert release.snapshot == expected_snapshot
+                        with pytest.raises(DBAPIError):
+                            async with db.begin_nested():
+                                await db.execute(
+                                    update(AgentRelease)
+                                    .where(AgentRelease.id == release_id)
+                                    .values(snapshot=config_for(99))
+                                )
+                    existing_release_id = await db.scalar(
+                        select(DialogSession.release_id).where(
+                            DialogSession.id == existing_context.session_id
+                        )
                     )
-                    with pytest.raises(DBAPIError):
-                        async with db.begin_nested():
-                            await db.execute(
-                                update(AgentRelease)
-                                .where(AgentRelease.id == pinned_release_id)
-                                .values(snapshot=config_for(99))
-                            )
+                    assert existing_release_id == release_1_id
 
             async with AsyncSession(engine) as db:
                 async with db.begin():
@@ -1543,6 +1580,18 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert new_context is not None
                     assert new_context.release_id == release_1_id
+                    old_dialog_release_id = await db.scalar(
+                        select(DialogSession.release_id).where(
+                            DialogSession.id == existing_context.session_id
+                        )
+                    )
+                    assert old_dialog_release_id == release_1_id
+                    second_release_dialog_id = await db.scalar(
+                        select(DialogSession.release_id).where(
+                            DialogSession.id == release_2_context.session_id
+                        )
+                    )
+                    assert second_release_dialog_id == release_2_id
                     existing_release_id = await db.scalar(
                         select(DialogSession.release_id).where(DialogSession.id == session_id)
                     )
