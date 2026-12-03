@@ -56,6 +56,12 @@ class Principal:
     scopes: frozenset[str]
 
 
+@dataclass(frozen=True)
+class PlatformPrincipal:
+    user_id: str
+    scopes: frozenset[str]
+
+
 # The owner role is in no set: it is created only by provisioning and never managed by the service.
 _MANAGEABLE_ROLES: dict[AccountRole, frozenset[AccountRole]] = {
     AccountRole.OWNER: frozenset({AccountRole.ADMIN, AccountRole.OPERATOR}),

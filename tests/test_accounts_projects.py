@@ -1,6 +1,7 @@
 import asyncio
 import io
 import os
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -17,7 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from ai_seller_core.core.config import Settings
 from ai_seller_core.dialog.session_service import close_session, open_or_resume_session
-from ai_seller_core.persistence.access_policy import AccountRole, Principal
+from ai_seller_core.persistence.access_policy import (
+    AccountRole,
+    AuthorizationError,
+    PlatformPrincipal,
+    Principal,
+)
 from ai_seller_core.persistence.idempotency_service import (
     IdempotencyConflictError,
     execute_idempotently,
@@ -38,7 +44,9 @@ from ai_seller_core.persistence.models import (
     AccountEntitlement,
     AccountIdentity,
     AccountMembership,
+    Agent,
     AgentDraft,
+    AgentRelease,
     AgentSlot,
     AuditLog,
     BackgroundJob,
@@ -56,11 +64,24 @@ from ai_seller_core.persistence.models import (
     Payment,
     PaymentEvent,
     Project,
+    ScenarioTemplateVersion,
     Subscription,
     TariffPlan,
     UsageRecord,
     User,
     UserIdentity,
+)
+from ai_seller_core.persistence.scenario_template_service import (
+    create_platform_template,
+    create_platform_template_version,
+    create_project_template,
+    create_project_template_version,
+    get_platform_template,
+    get_project_template,
+    install_scenario_template,
+    list_platform_templates,
+    publish_platform_template_version,
+    publish_project_template_version,
 )
 from ai_seller_core.persistence.session_lease import acquire_session_lease, assert_current_fence
 
@@ -918,6 +939,12 @@ def test_accounts_projects_postgresql_migrations() -> None:
                 )
                 await connection.execute(
                     text(
+                        "INSERT INTO agent_drafts (project_id, agent_id, config, layout) "
+                        "VALUES ('project-2', 'agent-2', '{}'::jsonb, '{}'::jsonb)"
+                    )
+                )
+                await connection.execute(
+                    text(
                         "INSERT INTO scenario_template_installations "
                         "(installation_id, project_id, agent_id, source_template_id, "
                         "source_version, copied_scenario_ids) "
@@ -956,6 +983,229 @@ def test_accounts_projects_postgresql_migrations() -> None:
                         "CASE id WHEN 'agent-1' THEN 'release-1' ELSE 'release-2' END"
                     )
                 )
+
+                project_graph = {
+                    "schema_version": 1,
+                    "groups": [{"id": "default", "name": "Default"}],
+                    "scenarios": [
+                        {
+                            "id": "greeting",
+                            "group_id": "default",
+                            "enabled": True,
+                            "priority": 1,
+                            "entry_node_id": "trigger",
+                            "nodes": [
+                                {
+                                    "id": "trigger",
+                                    "type": "trigger",
+                                    "event": "message.received",
+                                },
+                                {
+                                    "id": "reply",
+                                    "type": "action",
+                                    "action": "send_message",
+                                    "text_variants": ["Hello!"],
+                                },
+                                {"id": "end", "type": "end"},
+                            ],
+                            "edges": [
+                                {"source": "trigger", "target": "reply"},
+                                {"source": "reply", "target": "end"},
+                            ],
+                        }
+                    ],
+                }
+                owner_1 = Principal(
+                    user_id="user-1",
+                    account_id="account-1",
+                    role=AccountRole.OWNER,
+                    scopes=frozenset({"agents:read", "agents:write"}),
+                )
+                owner_2 = Principal(
+                    user_id="user-2",
+                    account_id="account-2",
+                    role=AccountRole.OWNER,
+                    scopes=frozenset({"agents:read", "agents:write"}),
+                )
+                platform_admin = PlatformPrincipal(
+                    user_id="platform-admin",
+                    scopes=frozenset({"platform:scenario_templates:write"}),
+                )
+                async with AsyncSession(bind=connection, expire_on_commit=False) as service_session:
+                    async with service_session.begin():
+                        with pytest.raises(AuthorizationError):
+                            await create_platform_template(
+                                service_session,
+                                principal=PlatformPrincipal(
+                                    user_id="tenant-user",
+                                    scopes=frozenset(),
+                                ),
+                                name="Unauthorized template",
+                            )
+                        agent_1_snapshot = await service_session.scalar(
+                            select(AgentRelease.snapshot).where(AgentRelease.id == "release-1")
+                        )
+                        agent_2_snapshot = await service_session.scalar(
+                            select(AgentRelease.snapshot).where(AgentRelease.id == "release-2")
+                        )
+                        draft_1 = await service_session.get(
+                            AgentDraft, {"project_id": "project-1", "agent_id": "agent-1"}
+                        )
+                        draft_2 = await service_session.get(
+                            AgentDraft, {"project_id": "project-2", "agent_id": "agent-2"}
+                        )
+                        assert draft_1 is not None
+                        assert draft_2 is not None
+                        draft_1.config = deepcopy(agent_1_snapshot)
+                        draft_2.config = deepcopy(agent_2_snapshot)
+                        await service_session.flush()
+
+                        shared_template = await create_platform_template(
+                            service_session,
+                            principal=platform_admin,
+                            name="Shared greeting",
+                        )
+                        shared_draft = await create_platform_template_version(
+                            service_session,
+                            principal=platform_admin,
+                            template_id=shared_template.id,
+                            scenario_graph=project_graph,
+                            kind="single",
+                        )
+                        with pytest.raises(LookupError):
+                            await install_scenario_template(
+                                service_session,
+                                principal=owner_1,
+                                project_id="project-1",
+                                agent_id="agent-1",
+                                template_id=shared_template.id,
+                                version=shared_draft.version,
+                            )
+                        shared_version = await publish_platform_template_version(
+                            service_session,
+                            principal=platform_admin,
+                            template_id=shared_template.id,
+                            version=shared_draft.version,
+                        )
+                        original_template_graph = deepcopy(shared_version.scenario_graph)
+                        project_template = await create_project_template(
+                            service_session,
+                            principal=owner_1,
+                            project_id="project-1",
+                            name="Project greeting",
+                        )
+                        project_draft = await create_project_template_version(
+                            service_session,
+                            principal=owner_1,
+                            project_id="project-1",
+                            template_id=project_template.id,
+                            scenario_graph=project_graph,
+                            kind="single",
+                        )
+                        await publish_project_template_version(
+                            service_session,
+                            principal=owner_1,
+                            project_id="project-1",
+                            template_id=project_template.id,
+                            version=project_draft.version,
+                        )
+                        assert await list_platform_templates(service_session, principal=owner_1)
+                        assert (
+                            await get_platform_template(
+                                service_session,
+                                principal=owner_1,
+                                template_id=shared_template.id,
+                            )
+                        )[1] == [shared_version]
+                        assert (
+                            await get_project_template(
+                                service_session,
+                                principal=owner_1,
+                                project_id="project-1",
+                                template_id=project_template.id,
+                            )
+                        )[0].id == project_template.id
+                        with pytest.raises(LookupError):
+                            await get_project_template(
+                                service_session,
+                                principal=owner_2,
+                                project_id="project-2",
+                                template_id=project_template.id,
+                            )
+
+                        install_1 = await install_scenario_template(
+                            service_session,
+                            principal=owner_1,
+                            project_id="project-1",
+                            agent_id="agent-1",
+                            template_id=shared_template.id,
+                            version=shared_version.version,
+                        )
+                        install_1_again = await install_scenario_template(
+                            service_session,
+                            principal=owner_1,
+                            project_id="project-1",
+                            agent_id="agent-1",
+                            template_id=shared_template.id,
+                            version=shared_version.version,
+                        )
+                        install_2 = await install_scenario_template(
+                            service_session,
+                            principal=owner_2,
+                            project_id="project-2",
+                            agent_id="agent-2",
+                            template_id=shared_template.id,
+                            version=shared_version.version,
+                        )
+                        assert install_1.installation_id != install_1_again.installation_id
+                        assert install_1.copied_scenario_ids != install_1_again.copied_scenario_ids
+                        assert install_1.copied_scenario_ids != install_2.copied_scenario_ids
+                        project_1_graph = deepcopy(draft_1.config["scenario_graph"])
+                        action_node = next(
+                            node
+                            for scenario in project_1_graph["scenarios"]
+                            for node in scenario["nodes"]
+                            if node["type"] == "action"
+                        )
+                        action_node["text_variants"] = ["Project-specific reply"]
+                        project_1_config = {
+                            **draft_1.config,
+                            "scenario_graph": project_1_graph,
+                        }
+                        draft_1.config = project_1_config
+                        project_1_release = AgentRelease(
+                            id="template-test-release",
+                            project_id="project-1",
+                            agent_id="agent-1",
+                            version=2,
+                            snapshot=deepcopy(project_1_config),
+                        )
+                        service_session.add(project_1_release)
+                        await service_session.flush()
+                        agent_1 = await service_session.get(Agent, "agent-1")
+                        assert agent_1 is not None
+                        agent_1.active_release_id = project_1_release.id
+                        await service_session.flush()
+                        assert project_1_release.snapshot["scenario_graph"]["scenarios"][0][
+                            "nodes"
+                        ][1]["text_variants"] == ["Project-specific reply"]
+                        assert (
+                            await service_session.scalar(
+                                select(ScenarioTemplateVersion.scenario_graph).where(
+                                    ScenarioTemplateVersion.id == shared_version.id
+                                )
+                            )
+                            == original_template_graph
+                        )
+                        persisted_project_2_config = await service_session.scalar(
+                            select(AgentDraft.config).where(
+                                AgentDraft.project_id == "project-2",
+                                AgentDraft.agent_id == "agent-2",
+                            )
+                        )
+                        assert persisted_project_2_config["scenario_graph"]["scenarios"][0][
+                            "nodes"
+                        ][1]["text_variants"] == ["Hello!"]
 
                 session_row = {
                     "id": "session-1",
