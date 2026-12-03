@@ -355,6 +355,7 @@ async def update_project_template(
             raise ValueError("Template description must be a string or null")
         template.description = value
     await session.flush()
+    await session.refresh(template)
     return template
 
 

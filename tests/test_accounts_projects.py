@@ -2325,6 +2325,22 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert response.status_code == 201, response.text
                     template_id = response.json()["id"]
+                    created_template = response.json()
+
+                    replay = await client.post(
+                        "/api/v1/platform/scenario-templates",
+                        json={"name": "Lifecycle template"},
+                        headers=template_headers,
+                    )
+                    assert replay.status_code == 201, replay.text
+                    assert replay.json() == created_template
+
+                    conflict = await client.post(
+                        "/api/v1/platform/scenario-templates",
+                        json={"name": "Different template body"},
+                        headers=template_headers,
+                    )
+                    assert conflict.status_code == 409, conflict.text
 
                     response = await client.post(
                         f"/api/v1/platform/scenario-templates/{template_id}/versions",
@@ -2348,6 +2364,16 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert response.status_code == 200, response.text
 
+                    project_b_id = str(uuid4())
+                    await api_connection.execute(
+                        text(
+                            "INSERT INTO projects "
+                            "(id, account_id, locale, timezone, settings, status) "
+                            "VALUES (:id, :account_id, 'ru-RU', 'UTC', '{}'::jsonb, 'active')"
+                        ),
+                        {"id": project_b_id, "account_id": api_principal.account_id},
+                    )
+
                     project_id = created_project_id
                     response = await client.post(
                         f"/api/v1/projects/{project_id}/agent",
@@ -2357,6 +2383,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         },
                     )
                     assert response.status_code == 201, response.text
+                    agent_id = response.json()["id"]
 
                     response = await client.patch(
                         f"/api/v1/projects/{project_id}/agent/draft",
@@ -2375,6 +2402,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         },
                     )
                     assert response.status_code == 201, response.text
+                    installation_a = response.json()
 
                     response = await client.get(
                         f"/api/v1/projects/{project_id}/agent",
@@ -2384,6 +2412,163 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     draft_v1 = response.json()["draft_config"]
                     assert draft_v1["scenario_graph"]["groups"][0]["name"] == "Greetings v1"
                     assert draft_v1["scenario_graph"]["groups"][0]["id"] != "greetings"
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_b_id}/agent",
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "template-agent-create-b",
+                        },
+                    )
+                    assert response.status_code == 201, response.text
+                    agent_b_id = response.json()["id"]
+
+                    response = await client.patch(
+                        f"/api/v1/projects/{project_b_id}/agent/draft",
+                        json={"config": config_for(1)},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "agent-draft-initialize-b",
+                        },
+                    )
+                    assert response.status_code == 200, response.text
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_b_id}/agent/draft/"
+                        "scenario-template-installations",
+                        json={"template_id": template_id, "version": 1},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "template-install-b-v1",
+                        },
+                    )
+                    assert response.status_code == 201, response.text
+                    installation_b = response.json()
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_b_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    draft_b_v1 = response.json()["draft_config"]
+                    assert draft_b_v1["scenario_graph"]["groups"][0]["name"] == "Greetings v1"
+                    assert draft_b_v1["scenario_graph"]["groups"][0]["id"] != (
+                        draft_v1["scenario_graph"]["groups"][0]["id"]
+                    )
+                    assert set(installation_a["copied_scenario_ids"]).isdisjoint(
+                        installation_b["copied_scenario_ids"]
+                    )
+
+                    read_only_principal = Principal(
+                        user_id=api_principal.user_id,
+                        account_id=api_principal.account_id,
+                        role=api_principal.role,
+                        scopes=frozenset({"agents:read"}),
+                    )
+                    app.dependency_overrides[get_current_principal] = (
+                        lambda: read_only_principal
+                    )
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/scenario-templates",
+                        json={"name": "Forbidden template"},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "project-template-forbidden",
+                        },
+                    )
+                    assert response.status_code == 403, response.text
+                    app.dependency_overrides[get_current_principal] = lambda: api_principal
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/scenario-templates",
+                        json={"name": "Private template A"},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "project-template-create-a",
+                        },
+                    )
+                    assert response.status_code == 201, response.text
+                    project_template_id = response.json()["id"]
+
+                    response = await client.patch(
+                        f"/api/v1/projects/{project_id}/scenario-templates/"
+                        f"{project_template_id}",
+                        json={"name": "Private template A updated"},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "project-template-update-a",
+                        },
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["name"] == "Private template A updated"
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/scenario-templates/"
+                        f"{project_template_id}/versions",
+                        json={"scenario_graph": graph_v1, "kind": "single"},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "project-template-version-a-v1",
+                        },
+                    )
+                    assert response.status_code == 201, response.text
+
+                    project_publish_headers = {
+                        **tenant_headers,
+                        "Idempotency-Key": "project-template-publish-a-v1",
+                    }
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/scenario-templates/"
+                        f"{project_template_id}/publish",
+                        json={"version": 1},
+                        headers=project_publish_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["status"] == "published"
+
+                    replay = await client.post(
+                        f"/api/v1/projects/{project_id}/scenario-templates/"
+                        f"{project_template_id}/publish",
+                        json={"version": 1},
+                        headers=project_publish_headers,
+                    )
+                    assert replay.status_code == 200, replay.text
+                    assert replay.json() == response.json()
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_b_id}/scenario-templates",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    assert project_template_id not in {
+                        template["id"] for template in response.json()["items"]
+                    }
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_b_id}/scenario-templates/"
+                        f"{project_template_id}",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 404, response.text
+                    assert response.json()["error"]["code"] == "not_found"
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_b_id}/agent/draft/"
+                        "scenario-template-installations",
+                        json={"template_id": project_template_id, "version": 1},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "cross-project-private-install",
+                        },
+                    )
+                    assert response.status_code == 404, response.text
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_b_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["draft_config"] == draft_b_v1
 
                     config_v2 = deepcopy(draft_v1)
                     config_v2["scenario_graph"]["groups"][0]["name"] = "Greetings v2"
@@ -2404,6 +2589,13 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert release_v2["snapshot"]["scenario_graph"]["groups"][0]["name"] == (
                         "Greetings v2"
                     )
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_b_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["draft_config"] == draft_b_v1
 
                     response = await client.get(
                         f"/api/v1/projects/{project_id}/agent",
@@ -2433,6 +2625,78 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert release_v3["snapshot"]["scenario_graph"]["groups"][0]["name"] == (
                         "Greetings v3"
                     )
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_b_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["draft_config"] == draft_b_v1
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/rollback",
+                        json={"release_id": release_v2["id"]},
+                        headers={**tenant_headers, "Idempotency-Key": "agent-rollback-v2"},
+                    )
+                    assert response.status_code == 200, response.text
+                    rollback_state = response.json()
+                    assert rollback_state["active_release_id"] == release_v2["id"]
+                    assert rollback_state["draft_config"] == config_v3
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    state_after_rollback = response.json()
+                    assert state_after_rollback["active_release_id"] == release_v2["id"]
+                    assert state_after_rollback["draft_config"] == config_v3
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_b_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["draft_config"] == draft_b_v1
+
+                    installation_rows = await api_connection.execute(
+                        text(
+                            "SELECT project_id, agent_id, installation_id, "
+                            "source_template_id, source_version, "
+                            "copied_scenario_ids FROM scenario_template_installations "
+                            "WHERE (project_id = :project_id AND agent_id = :agent_id) "
+                            "OR (project_id = :project_b_id AND agent_id = :agent_b_id) "
+                            "ORDER BY project_id, installation_id"
+                        ),
+                        {
+                            "project_id": project_id,
+                            "agent_id": agent_id,
+                            "project_b_id": project_b_id,
+                            "agent_b_id": agent_b_id,
+                        },
+                    )
+                    persisted_installations = [
+                        dict(row) for row in installation_rows.mappings()
+                    ]
+                    expected_installations = []
+                    for installation in (installation_a, installation_b):
+                        expected_installations.append(
+                            {
+                                "project_id": installation["project_id"],
+                                "agent_id": installation["agent_id"],
+                                "installation_id": installation["installation_id"],
+                                "source_template_id": installation["source_template_id"],
+                                "source_version": installation["source_version"],
+                                "copied_scenario_ids": installation["copied_scenario_ids"],
+                            }
+                        )
+                    expected_installations.sort(
+                        key=lambda installation: (
+                            installation["project_id"],
+                            installation["installation_id"],
+                        )
+                    )
+                    assert persisted_installations == expected_installations
 
                     response = await client.get(
                         f"/api/v1/scenario-templates/{template_id}",

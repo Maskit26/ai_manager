@@ -441,6 +441,7 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
         "/api/v1/projects/{project_id}/scenario-templates": "post",
         "/api/v1/projects/{project_id}/scenario-templates/{template_id}": "patch",
         "/api/v1/projects/{project_id}/scenario-templates/{template_id}/versions": "post",
+        "/api/v1/projects/{project_id}/scenario-templates/{template_id}/publish": "post",
         "/api/v1/projects/{project_id}/agent/draft/scenario-template-installations": "post",
         "/api/v1/platform/scenario-templates": "post",
         "/api/v1/platform/scenario-templates/{template_id}/versions": "post",

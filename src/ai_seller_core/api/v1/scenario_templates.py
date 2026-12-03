@@ -38,6 +38,7 @@ from ai_seller_core.persistence.scenario_template_service import (
     list_platform_templates,
     list_project_templates,
     publish_platform_template_version,
+    publish_project_template_version,
     update_project_template,
 )
 
@@ -247,7 +248,7 @@ async def patch_project_scenario_template(
     response_data = await _execute_project_write(
         session,
         principal=principal,
-        operation=f"scenario_templates.project.update:{project_id}:{template_id}",
+        operation="scenario_templates.project.update",
         idempotency_key=idempotency_key,
         request_data={
             "project_id": str(project_id),
@@ -288,7 +289,49 @@ async def create_project_scenario_template_version(
     response_data = await _execute_project_write(
         session,
         principal=principal,
-        operation=f"scenario_templates.project.version.create:{project_id}:{template_id}",
+        operation="scenario_templates.project.version.create",
+        idempotency_key=idempotency_key,
+        request_data={
+            "project_id": str(project_id),
+            "template_id": str(template_id),
+            **request.model_dump(mode="json"),
+        },
+        action=action,
+    )
+    return ScenarioTemplateVersionRead.model_validate(response_data)
+
+
+@router.post(
+    "/projects/{project_id}/scenario-templates/{template_id}/publish",
+    response_model=ScenarioTemplateVersionRead,
+    summary="Опубликовать версию шаблона проекта",
+    description=(
+        "Публикует draft-версию проектного шаблона; требуется agents:write "
+        "и Idempotency-Key."
+    ),
+)
+async def publish_project_scenario_template_version(
+    project_id: UUID,
+    template_id: UUID,
+    request: ScenarioTemplatePublishRequest,
+    principal: AgentWriter,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> ScenarioTemplateVersionRead:
+    async def action() -> dict[str, Any]:
+        version = await publish_project_template_version(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            template_id=str(template_id),
+            version=request.version,
+        )
+        return ScenarioTemplateVersionRead.model_validate(version).model_dump(mode="json")
+
+    response_data = await _execute_project_write(
+        session,
+        principal=principal,
+        operation="scenario_templates.project.publish",
         idempotency_key=idempotency_key,
         request_data={
             "project_id": str(project_id),

@@ -249,6 +249,8 @@ Backend сам вычисляет scopes по актуальной роли пр
 
 Дополнительно ключ обязателен для изменяющих account membership, project и agent draft/release API. Для webhook dedupe выполняется по provider event ID и channel/project; повторное событие не создаёт второе входящее сообщение или job. Повтор с тем же ключом и тем же телом возвращает исходный результат; тот же ключ с другим телом — `409`.
 
+Ключ также обязателен для публикации версии проектного шаблона (`POST /api/v1/projects/{project_id}/scenario-templates/{template_id}/publish`): повтор с тем же ключом и телом возвращает исходный результат, а повтор ключа с другим телом — `409`.
+
 Результат и отпечатки ключа/тела хранятся 30 дней; после истечения срока ключ может быть использован для новой операции. Если официальный provider event ID длиннее 200 символов, потребуется расширить соответствующую колонку до подключения provider.
 
 ### Статус операции
@@ -474,6 +476,7 @@ GET /api/v1/ws
 | `GET`, `POST` | `/api/v1/projects/{project_id}/scenario-templates` | Список и создание приватных шаблонов проекта |
 | `GET`, `PATCH` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}` | Чтение и изменение draft приватного шаблона проекта |
 | `POST` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}/versions` | Создание новой неизменяемой версии приватного шаблона |
+| `POST` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}/publish` | Публикация выбранной в теле запроса версии проектного шаблона; требует `agents:write`, доступа к проекту и `Idempotency-Key`; возвращает `ScenarioTemplateVersionRead` |
 | `POST` | `/api/v1/platform/scenario-templates` | Создание общего шаблона администратором платформы |
 | `POST` | `/api/v1/platform/scenario-templates/{template_id}/versions` | Создание версии общего шаблона администратором платформы |
 | `POST` | `/api/v1/platform/scenario-templates/{template_id}/publish` | Публикация версии в каталоге для всех tenant-ов |
@@ -512,6 +515,8 @@ Test sessions/messages изолированы от production `chat_sessions`, �
 `PATCH /agent/draft` заменяет весь объект `config`, а не сливает отдельные поля. Допустимые ключи верхнего уровня: `prompt`, `tone`, `model_settings`, `sales_rules`, `functions`, `response_settings`, `scenario_graph`. Layout передаётся отдельно: пропуск или `null` сохраняет прежний layout; `{}` очищает его; объект заменяет целиком. `GET /agent` возвращает активный `active_release_id`, но не snapshot активного релиза. Успешный `POST /agent/publish` возвращает snapshot нового immutable release и назначает его активным. Уже открытые диалоги продолжают использовать закреплённый за ними релиз; новые используют текущий активный.
 
 **Редактирование установленного шаблона.** `POST /agent/draft/scenario-template-installations` копирует выбранную опубликованную версию в `agent_drafts.config.scenario_graph`; исходная версия шаблона при этом не меняется. Чтобы доработать установленную копию, клиент получает актуальный `draft_config` через `GET /agent`, изменяет `scenario_graph` и отправляет весь `config` через `PATCH /agent/draft`. Публикация через `POST /agent/publish` создаёт неизменяемый snapshot текущего draft, но не очищает и не заменяет сам draft. После публикации `GET /agent` возвращает сохранённый draft, поэтому следующая правка продолжается с последнего состояния, а не с исходной версии шаблона; повторный `POST /agent/publish` создаёт следующий релиз. Повторно устанавливать шаблон для продолжения редактирования не нужно: установка добавляет копию в draft, а не обновляет уже установленную копию. Изменяющие запросы требуют `Idempotency-Key`; используются `agents:read` для чтения и `agents:write` для установки, редактирования и публикации.
+
+`POST /agent/rollback` переключает только `active_release_id` на выбранный существующий релиз. Rollback не меняет snapshots релизов, `agent_drafts`, записи `scenario_template_installations` или версии исходного шаблона. Поэтому после отката `GET /agent` возвращает переключённый `active_release_id` вместе с сохранённым актуальным draft; дальнейшее редактирование и публикация продолжаются с этого draft.
 
 Пример полного `AgentConfig` для `PATCH /agent/draft` (для `POST /agent/draft/validate` тот же config передаётся в поле `config`):
 
