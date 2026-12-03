@@ -187,7 +187,7 @@ def test_max_sender_classifies_http_errors(
         asyncio.run(run())
 
 
-def test_production_handlers_register_outbox_delivery() -> None:
+def test_production_handlers_register_dialog_write_and_outbox_delivery() -> None:
     async def run() -> None:
         async with httpx.AsyncClient(base_url=MAX_API_BASE_URL) as client:
             handlers = build_production_handlers(
@@ -196,6 +196,7 @@ def test_production_handlers_register_outbox_delivery() -> None:
                 max_api_client=client,
                 session_factory=_ChannelSessionFactory(_channel()),
             )
+            assert callable(handlers["process_dialog_write"])
             assert callable(handlers["deliver_outbox_message"])
 
     asyncio.run(run())

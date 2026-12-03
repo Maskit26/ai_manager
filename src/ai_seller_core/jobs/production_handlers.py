@@ -11,6 +11,7 @@ from ai_seller_core.jobs.development_handlers import (
     ApiEventDecoder,
     IdentityMessageSanitizer,
 )
+from ai_seller_core.jobs.dialog_write_handler import build_dialog_write_handler
 from ai_seller_core.jobs.inbox_handler import build_inbound_event_handler
 from ai_seller_core.jobs.max_sender import MaxChannelSender
 from ai_seller_core.jobs.worker import JobHandler
@@ -30,6 +31,11 @@ def build_production_handlers(
             sanitizer=IdentityMessageSanitizer(),
             runtime_for_project=_scenario_runtime,
             lease_seconds=lease_seconds,
+        ),
+        "process_dialog_write": build_dialog_write_handler(
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            session_factory=session_factory,
         ),
         "deliver_outbox_message": build_outbox_delivery_handler(
             sender=MaxChannelSender(
