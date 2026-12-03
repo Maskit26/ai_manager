@@ -46,6 +46,20 @@ class DeliveryPermanentError(Exception):
     """The request cannot be delivered without changing its data or configuration."""
 
 
+def _max_delivery_destination(external_chat_id: str, customer_id: str) -> str:
+    provider, separator, remainder = external_chat_id.partition(":")
+    chat_type, type_separator, _ = remainder.partition(":")
+    if provider != "max" or not separator or not type_separator or chat_type != "dialog":
+        return external_chat_id
+
+    customer_provider, customer_separator, user_id = customer_id.partition(":")
+    if customer_provider != "max" or not customer_separator or not user_id:
+        raise DeliveryPermanentError(
+            "MAX personal dialog is missing a valid customer user ID"
+        )
+    return f"max:dialog:{user_id}"
+
+
 class ActiveDialogDeliveryPolicy:
     async def may_send(
         self,
@@ -145,7 +159,19 @@ class OutboxDelivery:
                 return
 
             channel_id = message.channel_id
-            destination = dialog.external_chat_id
+            try:
+                destination = _max_delivery_destination(
+                    dialog.external_chat_id,
+                    dialog.customer_id,
+                )
+            except DeliveryPermanentError as error:
+                await self._record_status(
+                    session,
+                    message,
+                    "failed",
+                    str(error),
+                )
+                return
             body = message.payload
             key = message.idempotency_key
             session_id = message.session_id
