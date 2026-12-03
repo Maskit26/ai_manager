@@ -1641,6 +1641,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         locale="ru-RU",
                         timezone="Europe/Moscow",
                     )
+                    created_project_id = str(created_project.id)
                     assert created_project.settings == {}
                     await update_project(
                         db,
@@ -2239,6 +2240,215 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert dialog is not None
                     assert dialog.reopen_count == 1
                     assert dialog.version == 4
+
+            from copy import deepcopy
+            from types import SimpleNamespace
+
+            import httpx
+            from fastapi import FastAPI
+            from pydantic import SecretStr
+
+            from ai_seller_core.api.auth import get_current_principal
+            from ai_seller_core.api.error_handlers import register_exception_handlers
+            from ai_seller_core.api.v1.router import router as v1_router
+            from ai_seller_core.core.config import get_settings
+            from ai_seller_core.persistence.base import get_session
+
+            api_principal = Principal(
+                user_id=principal.user_id,
+                account_id=principal.account_id,
+                role=principal.role,
+                scopes=frozenset({"agents:read", "agents:write"}),
+            )
+            platform_api_key = "postgres-template-test-platform-key-32-chars"
+            api_settings = SimpleNamespace(
+                platform_admin_api_key=SecretStr(platform_api_key)
+            )
+            app = FastAPI()
+            register_exception_handlers(app)
+            app.include_router(v1_router)
+
+            api_connection = await engine.connect()
+            api_transaction = await api_connection.begin()
+            try:
+                await api_connection.execute(
+                    text(f'SET LOCAL search_path TO "{schema}"')
+                )
+
+                async def override_session():
+                    async with AsyncSession(
+                        bind=api_connection,
+                        expire_on_commit=False,
+                        join_transaction_mode="create_savepoint",
+                    ) as api_db:
+                        yield api_db
+
+                app.dependency_overrides[get_session] = override_session
+                app.dependency_overrides[get_settings] = lambda: api_settings
+                app.dependency_overrides[get_current_principal] = lambda: api_principal
+
+                graph_v1 = {
+                    "schema_version": 1,
+                    "groups": [{"id": "greetings", "name": "Greetings v1"}],
+                    "scenarios": [
+                        {
+                            "id": "greeting",
+                            "group_id": "greetings",
+                            "enabled": True,
+                            "priority": 100,
+                            "entry_node_id": "trigger",
+                            "nodes": [
+                                {
+                                    "id": "trigger",
+                                    "type": "trigger",
+                                    "event": "message.received",
+                                },
+                                {"id": "end", "type": "end"},
+                            ],
+                            "edges": [{"source": "trigger", "target": "end"}],
+                        }
+                    ],
+                }
+                tenant_headers = {"Authorization": "Bearer test-tenant-token"}
+                template_headers = {
+                    "Authorization": f"Bearer {platform_api_key}",
+                    "Idempotency-Key": "template-create-v1",
+                }
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://test",
+                ) as client:
+                    response = await client.post(
+                        "/api/v1/platform/scenario-templates",
+                        json={"name": "Lifecycle template"},
+                        headers=template_headers,
+                    )
+                    assert response.status_code == 201, response.text
+                    template_id = response.json()["id"]
+
+                    response = await client.post(
+                        f"/api/v1/platform/scenario-templates/{template_id}/versions",
+                        json={"scenario_graph": graph_v1, "kind": "single"},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "template-version-v1",
+                        },
+                    )
+                    assert response.status_code == 201, response.text
+                    assert response.json()["version"] == 1
+                    stored_graph_v1 = response.json()["scenario_graph"]
+
+                    response = await client.post(
+                        f"/api/v1/platform/scenario-templates/{template_id}/publish",
+                        json={"version": 1},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "template-publish-v1",
+                        },
+                    )
+                    assert response.status_code == 200, response.text
+
+                    project_id = created_project_id
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/agent",
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "template-agent-create",
+                        },
+                    )
+                    assert response.status_code == 201, response.text
+
+                    response = await client.patch(
+                        f"/api/v1/projects/{project_id}/agent/draft",
+                        json={"config": config_for(1)},
+                        headers={**tenant_headers, "Idempotency-Key": "agent-draft-initialize"},
+                    )
+                    assert response.status_code == 200, response.text
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/draft/"
+                        "scenario-template-installations",
+                        json={"template_id": template_id, "version": 1},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "template-install-v1",
+                        },
+                    )
+                    assert response.status_code == 201, response.text
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    draft_v1 = response.json()["draft_config"]
+                    assert draft_v1["scenario_graph"]["groups"][0]["name"] == "Greetings v1"
+                    assert draft_v1["scenario_graph"]["groups"][0]["id"] != "greetings"
+
+                    config_v2 = deepcopy(draft_v1)
+                    config_v2["scenario_graph"]["groups"][0]["name"] = "Greetings v2"
+                    response = await client.patch(
+                        f"/api/v1/projects/{project_id}/agent/draft",
+                        json={"config": config_v2},
+                        headers={**tenant_headers, "Idempotency-Key": "agent-draft-v2"},
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["draft_config"] == config_v2
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/publish",
+                        headers={**tenant_headers, "Idempotency-Key": "agent-publish-v2"},
+                    )
+                    assert response.status_code == 201, response.text
+                    release_v2 = response.json()
+                    assert release_v2["snapshot"]["scenario_graph"]["groups"][0]["name"] == (
+                        "Greetings v2"
+                    )
+
+                    response = await client.get(
+                        f"/api/v1/projects/{project_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    draft_after_release = response.json()["draft_config"]
+                    assert draft_after_release == config_v2
+
+                    config_v3 = deepcopy(draft_after_release)
+                    config_v3["scenario_graph"]["groups"][0]["name"] = "Greetings v3"
+                    response = await client.patch(
+                        f"/api/v1/projects/{project_id}/agent/draft",
+                        json={"config": config_v3},
+                        headers={**tenant_headers, "Idempotency-Key": "agent-draft-v3"},
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["draft_config"] == config_v3
+
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/publish",
+                        headers={**tenant_headers, "Idempotency-Key": "agent-publish-v3"},
+                    )
+                    assert response.status_code == 201, response.text
+                    release_v3 = response.json()
+                    assert release_v3["version"] == release_v2["version"] + 1
+                    assert release_v3["snapshot"]["scenario_graph"]["groups"][0]["name"] == (
+                        "Greetings v3"
+                    )
+
+                    response = await client.get(
+                        f"/api/v1/scenario-templates/{template_id}",
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    source_v1 = next(
+                        version
+                        for version in response.json()["versions"]
+                        if version["version"] == 1
+                    )
+                    assert source_v1["scenario_graph"] == stored_graph_v1
+            finally:
+                app.dependency_overrides.clear()
+                await api_transaction.rollback()
+                await api_connection.close()
         finally:
             try:
                 if schema_created:

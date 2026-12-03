@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ai_seller_core.scenarios.config import ScenarioGraphValidationError, validate_scenario_graph
+
 AGENT_CONFIG_JSON_V1_EXAMPLE: dict[str, Any] = {
     "prompt": {"text": "Answer customer questions"},
     "tone": {"style": "helpful"},
@@ -939,6 +941,124 @@ class BillingModelsResponse(BaseModel):
             ]
         }
     )
+
+
+class ScenarioTemplateCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Template name must not be empty")
+        return normalized
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScenarioTemplateUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Template name must not be empty")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> "ScenarioTemplateUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("At least one template field must be provided")
+        if "name" in self.model_fields_set and self.name is None:
+            raise ValueError("Template name cannot be null")
+        return self
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScenarioTemplateVersionCreateRequest(BaseModel):
+    scenario_graph: dict[str, Any]
+    kind: Literal["single", "bundle"] = "single"
+
+    @model_validator(mode="after")
+    def validate_graph(self) -> "ScenarioTemplateVersionCreateRequest":
+        try:
+            validate_scenario_graph(self.scenario_graph)
+        except ScenarioGraphValidationError as error:
+            raise ValueError(f"Invalid scenario_graph: {error}") from error
+        return self
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScenarioTemplatePublishRequest(BaseModel):
+    version: int = Field(gt=0)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScenarioTemplateInstallRequest(BaseModel):
+    template_id: UUID
+    version: int = Field(gt=0)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScenarioTemplateRead(BaseModel):
+    id: UUID
+    scope: Literal["platform", "project"]
+    project_id: UUID | None
+    name: str
+    description: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ScenarioTemplateVersionRead(BaseModel):
+    id: UUID
+    template_id: UUID
+    version: int
+    scenario_graph: dict[str, Any]
+    kind: Literal["single", "bundle"]
+    status: Literal["draft", "published"]
+    created_at: datetime
+    published_at: datetime | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ScenarioTemplateListResponse(BaseModel):
+    items: list[ScenarioTemplateRead]
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScenarioTemplateDetailResponse(BaseModel):
+    template: ScenarioTemplateRead
+    versions: list[ScenarioTemplateVersionRead]
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScenarioTemplateInstallationRead(BaseModel):
+    installation_id: UUID
+    project_id: UUID
+    agent_id: UUID
+    source_template_id: UUID
+    source_version: int
+    copied_scenario_ids: list[str]
+    installed_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 COMMON_ERROR_RESPONSES: dict[int, dict[str, Any]] = {

@@ -1,18 +1,28 @@
+import hmac
 from typing import Annotated
 
 import httpx
 from fastapi import Depends, Header, HTTPException, Request, Security, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.api.auth import get_current_principal
-from ai_seller_core.core.config import get_settings
-from ai_seller_core.persistence.access_policy import AccountRole, AuthorizationError, Principal
+from ai_seller_core.core.config import Settings, get_settings
+from ai_seller_core.persistence.access_policy import (
+    AccountRole,
+    AuthorizationError,
+    PlatformPrincipal,
+    Principal,
+)
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.fake_payment_provider import FakePaymentProvider
 from ai_seller_core.persistence.payment_service import (
     PaymentProvider,
     PaymentProviderNotConfiguredError,
 )
+
+_platform_admin_bearer_scheme = HTTPBearer(auto_error=False)
+_PLATFORM_TEMPLATE_WRITE_SCOPE = "platform:scenario_templates:write"
 
 
 def get_max_api_client(request: Request) -> httpx.AsyncClient:
@@ -117,5 +127,38 @@ def require_idempotency_key(
         )
     return value
 
+
+async def require_platform_admin_credential(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(_platform_admin_bearer_scheme),
+    ],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> PlatformPrincipal:
+    expected = settings.platform_admin_api_key
+    if expected is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Platform administration is not configured",
+        )
+    if credentials is None or not hmac.compare_digest(
+        credentials.credentials,
+        expected.get_secret_value(),
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid platform administrator credential",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return PlatformPrincipal(
+        user_id="platform-admin-api-key",
+        scopes=frozenset({_PLATFORM_TEMPLATE_WRITE_SCOPE}),
+    )
+
+
+PlatformAdmin = Annotated[
+    PlatformPrincipal,
+    Depends(require_platform_admin_credential),
+]
 
 IdempotencyKey = Annotated[str, Depends(require_idempotency_key)]

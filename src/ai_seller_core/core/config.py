@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     jwt_standalone_enabled: bool = False
     jwt_standalone_secret: SecretStr | None = None
     auth_exchange_server_credential: SecretStr | None = None
+    platform_admin_api_key: SecretStr | None = None
     database_url: SecretStr
     qdrant_url: AnyHttpUrl | None = None
     qdrant_api_key: SecretStr | None = None
@@ -71,6 +72,7 @@ class Settings(BaseSettings):
         "qdrant_api_key",
         "secret_encryption_key",
         "jwt_standalone_secret",
+        "platform_admin_api_key",
     )
     @classmethod
     def validate_optional_secrets(cls, value: SecretStr | None) -> SecretStr | None:
@@ -81,6 +83,13 @@ class Settings(BaseSettings):
             raise ValueError("Configured secrets must not be empty")
         if _is_placeholder(raw_value):
             raise ValueError("Configured secrets must not contain placeholders")
+        return value
+
+    @field_validator("platform_admin_api_key")
+    @classmethod
+    def validate_platform_admin_api_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and len(value.get_secret_value()) < 32:
+            raise ValueError("Platform admin API key must be at least 32 characters long")
         return value
 
     @field_validator("jwt_public_keys")

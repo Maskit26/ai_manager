@@ -1,6 +1,7 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -10,11 +11,14 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from pydantic import SecretStr
 
 from ai_seller_core.api.v1 import agents as agents_api
 from ai_seller_core.api.v1 import members as members_api
 from ai_seller_core.api.v1 import onboarding as onboarding_api
 from ai_seller_core.api.v1 import projects as projects_api
+from ai_seller_core.api.v1 import scenario_templates as scenario_templates_api
+from ai_seller_core.api.v1.schemas import ScenarioTemplateInstallRequest
 from ai_seller_core.core.config import Settings, get_settings
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
 from ai_seller_core.persistence.base import get_session
@@ -433,6 +437,163 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
     assert {"400", "401", "402", "403", "404", "409", "413", "415", "422", "429", "500"} <= set(
         project_responses
     )
+    template_write_operations = {
+        "/api/v1/projects/{project_id}/scenario-templates": "post",
+        "/api/v1/projects/{project_id}/scenario-templates/{template_id}": "patch",
+        "/api/v1/projects/{project_id}/scenario-templates/{template_id}/versions": "post",
+        "/api/v1/projects/{project_id}/agent/draft/scenario-template-installations": "post",
+        "/api/v1/platform/scenario-templates": "post",
+        "/api/v1/platform/scenario-templates/{template_id}/versions": "post",
+        "/api/v1/platform/scenario-templates/{template_id}/publish": "post",
+    }
+    assert "/api/v1/scenario-templates" in schema["paths"]
+    assert "/api/v1/scenario-templates/{template_id}" in schema["paths"]
+    assert "/api/v1/projects/{project_id}/scenario-templates/{template_id}" in schema["paths"]
+    for path, method in template_write_operations.items():
+        operation = schema["paths"][path][method]
+        assert operation["security"]
+        assert any(
+            parameter.get("in") == "header"
+            and parameter.get("name", "").lower() == "idempotency-key"
+            and parameter.get("required") is True
+            for parameter in operation.get("parameters", [])
+        )
+
+
+def test_platform_template_api_key_is_separate_and_required(api_client, monkeypatch):
+    app, _private_key, _principal, _project, _foreign_project = api_client
+    settings_provider = app.dependency_overrides[get_settings]
+    original_settings = settings_provider()
+    platform_key = "platform-admin-test-key-with-more-than-32-characters"
+    configured_settings = original_settings.model_copy(
+        update={"platform_admin_api_key": SecretStr(platform_key)}
+    )
+    captured_principal = {}
+
+    async def execute_without_persistence(_session, *, action, **_kwargs):
+        return await action(), False
+
+    async def create_platform_template_stub(_session, *, principal, name, description):
+        captured_principal["value"] = principal
+        now = datetime.now(UTC)
+        return SimpleNamespace(
+            id=str(uuid4()),
+            scope="platform",
+            project_id=None,
+            name=name,
+            description=description,
+            created_at=now,
+            updated_at=now,
+        )
+
+    monkeypatch.setattr(
+        scenario_templates_api,
+        "execute_idempotently",
+        execute_without_persistence,
+    )
+    monkeypatch.setattr(
+        scenario_templates_api,
+        "create_platform_template",
+        create_platform_template_stub,
+    )
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            no_configured_key = await client.post(
+                "/api/v1/platform/scenario-templates",
+                json={"name": "Common template"},
+                headers={"Idempotency-Key": "key-unconfigured"},
+            )
+            app.dependency_overrides[get_settings] = lambda: configured_settings
+            unauthenticated = await client.post(
+                "/api/v1/platform/scenario-templates",
+                json={"name": "Common template"},
+                headers={"Idempotency-Key": "key-no-auth"},
+            )
+            invalid = await client.post(
+                "/api/v1/platform/scenario-templates",
+                json={"name": "Common template"},
+                headers={
+                    "Authorization": "Bearer invalid-platform-key",
+                    "Idempotency-Key": "key-invalid",
+                },
+            )
+            valid = await client.post(
+                "/api/v1/platform/scenario-templates",
+                json={"name": "Common template"},
+                headers={
+                    "Authorization": f"Bearer {platform_key}",
+                    "Idempotency-Key": "key-valid",
+                },
+            )
+            return no_configured_key, unauthenticated, invalid, valid
+
+    no_configured_key, unauthenticated, invalid, valid = _run(request())
+
+    assert no_configured_key.status_code == 503
+    assert unauthenticated.status_code == 401
+    assert invalid.status_code == 401
+    assert valid.status_code == 201
+    assert captured_principal["value"].scopes == frozenset({"platform:scenario_templates:write"})
+
+
+def test_template_install_resolves_agent_for_project(monkeypatch):
+    project_id = uuid4()
+    agent_id = str(uuid4())
+    template_id = uuid4()
+    captured_agent_id = {}
+
+    class InstallSession:
+        @asynccontextmanager
+        async def begin(self):
+            yield
+
+        async def scalar(self, _query):
+            return agent_id
+
+    async def execute_without_persistence(_session, *, action, **_kwargs):
+        return await action(), False
+
+    async def install_template_stub(
+        _session, *, principal, project_id, agent_id, template_id, version
+    ):
+        captured_agent_id["value"] = agent_id
+        return SimpleNamespace(
+            installation_id=str(uuid4()),
+            project_id=project_id,
+            agent_id=agent_id,
+            source_template_id=template_id,
+            source_version=version,
+            copied_scenario_ids=["copied-scenario"],
+            installed_at=datetime.now(UTC),
+        )
+
+    monkeypatch.setattr(
+        scenario_templates_api,
+        "execute_idempotently",
+        execute_without_persistence,
+    )
+    monkeypatch.setattr(
+        scenario_templates_api,
+        "install_scenario_template",
+        install_template_stub,
+    )
+
+    result = _run(
+        scenario_templates_api.install_project_scenario_template(
+            project_id=project_id,
+            request=ScenarioTemplateInstallRequest(template_id=template_id, version=1),
+            principal=SimpleNamespace(account_id=str(uuid4())),
+            session=InstallSession(),
+            idempotency_key="install-key",
+        )
+    )
+
+    assert captured_agent_id["value"] == agent_id
+    assert str(result.agent_id) == agent_id
 
 
 def test_server_credential_authenticates_onboarding_and_provisioning_service(
