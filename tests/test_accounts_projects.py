@@ -1537,6 +1537,47 @@ def test_agent_release_lifecycle_postgresql() -> None:
             async with AsyncSession(engine) as db:
                 async with db.begin():
                     await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                    existing_dialog = await db.scalar(
+                        select(DialogSession)
+                        .where(DialogSession.id == existing_context.session_id)
+                        .with_for_update()
+                    )
+                    assert existing_dialog is not None
+                    existing_dialog.lease_owner = None
+                    existing_dialog.lease_until = None
+                    previous_version = existing_dialog.version
+                    previous_state = existing_dialog.state
+                    previous_variables = dict(existing_dialog.variables)
+                    messages_before_switch = await db.scalar(
+                        select(func.count())
+                        .select_from(ChatMessage)
+                        .where(ChatMessage.session_id == existing_context.session_id)
+                    )
+                    resumed_context = await open_or_resume_session(
+                        db,
+                        project_id="agent-test-project",
+                        channel_id="agent-test-channel",
+                        customer_id="agent-test-customer",
+                        external_chat_id="agent-test-chat-before-release-2",
+                        worker_id="agent-test-worker",
+                        lease_seconds=60,
+                    )
+                    assert resumed_context is not None
+                    assert resumed_context.session_id == existing_context.session_id
+                    assert resumed_context.release_id == release_2_id
+                    assert existing_dialog.version == previous_version + 1
+                    assert existing_dialog.state == previous_state
+                    assert existing_dialog.variables == previous_variables
+                    messages_after_switch = await db.scalar(
+                        select(func.count())
+                        .select_from(ChatMessage)
+                        .where(ChatMessage.session_id == existing_context.session_id)
+                    )
+                    assert messages_after_switch == messages_before_switch
+
+            async with AsyncSession(engine) as db:
+                async with db.begin():
+                    await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
                     for release_id, expected_snapshot in (
                         (release_1_id, config_for(1)),
                         (release_2_id, config_for(2)),
@@ -1558,7 +1599,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             DialogSession.id == existing_context.session_id
                         )
                     )
-                    assert existing_release_id == release_1_id
+                    assert existing_release_id == release_2_id
 
             async with AsyncSession(engine) as db:
                 async with db.begin():
@@ -1580,6 +1621,26 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert new_context is not None
                     assert new_context.release_id == release_1_id
+                    existing_dialog = await db.scalar(
+                        select(DialogSession)
+                        .where(DialogSession.id == existing_context.session_id)
+                        .with_for_update()
+                    )
+                    assert existing_dialog is not None
+                    existing_dialog.lease_owner = None
+                    existing_dialog.lease_until = None
+                    reverted_context = await open_or_resume_session(
+                        db,
+                        project_id="agent-test-project",
+                        channel_id="agent-test-channel",
+                        customer_id="agent-test-customer",
+                        external_chat_id="agent-test-chat-before-release-2",
+                        worker_id="agent-test-worker",
+                        lease_seconds=60,
+                    )
+                    assert reverted_context is not None
+                    assert reverted_context.session_id == existing_context.session_id
+                    assert reverted_context.release_id == release_1_id
                     old_dialog_release_id = await db.scalar(
                         select(DialogSession.release_id).where(
                             DialogSession.id == existing_context.session_id
