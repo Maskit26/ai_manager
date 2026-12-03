@@ -957,3 +957,133 @@ class ChatMessage(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class ScenarioTemplate(Base):
+    __tablename__ = "scenario_templates"
+    __table_args__ = (
+        CheckConstraint(
+            "scope IN ('platform', 'project')",
+            name="ck_scenario_templates_scope",
+        ),
+        CheckConstraint(
+            "(scope = 'platform' AND project_id IS NULL) "
+            "OR (scope = 'project' AND project_id IS NOT NULL)",
+            name="ck_scenario_templates_scope_project",
+        ),
+        ForeignKeyConstraint(
+            ["project_id"],
+            ["projects.id"],
+            name="fk_scenario_templates_project",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_scenario_templates_project_id", "project_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    project_id: Mapped[str | None] = mapped_column(String(100))
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class ScenarioTemplateVersion(Base):
+    __tablename__ = "scenario_template_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "version > 0",
+            name="ck_scenario_template_versions_version_positive",
+        ),
+        CheckConstraint(
+            "kind IN ('single', 'bundle')",
+            name="ck_scenario_template_versions_kind",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'published')",
+            name="ck_scenario_template_versions_status",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(scenario_graph) = 'object'",
+            name="ck_scenario_template_versions_graph_object",
+        ),
+        ForeignKeyConstraint(
+            ["template_id"],
+            ["scenario_templates.id"],
+            name="fk_scenario_template_versions_template",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "template_id",
+            "version",
+            name="uq_scenario_template_versions_template_version",
+        ),
+        Index("ix_scenario_template_versions_template_id", "template_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    template_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    scenario_graph: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="single", server_default=text("'single'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="draft", server_default=text("'draft'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ScenarioTemplateInstallation(Base):
+    __tablename__ = "scenario_template_installations"
+    __table_args__ = (
+        CheckConstraint(
+            "jsonb_typeof(copied_scenario_ids) = 'array'",
+            name="ck_scenario_template_installations_scenario_ids_array",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "agent_id"],
+            ["agent_drafts.project_id", "agent_drafts.agent_id"],
+            name="fk_scenario_template_installations_draft",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["source_template_id", "source_version"],
+            ["scenario_template_versions.template_id", "scenario_template_versions.version"],
+            name="fk_scenario_template_installations_version",
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "ix_scenario_template_installations_project_agent",
+            "project_id",
+            "agent_id",
+        ),
+        Index(
+            "ix_scenario_template_installations_source",
+            "source_template_id",
+            "source_version",
+        ),
+    )
+
+    installation_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    source_template_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    source_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    copied_scenario_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    installed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

@@ -87,6 +87,12 @@ def test_accounts_projects_offline_migration() -> None:
     assert "CREATE TABLE projects" in sql
     assert "CREATE TABLE channels" in sql
     for table in (
+        "scenario_templates",
+        "scenario_template_versions",
+        "scenario_template_installations",
+    ):
+        assert f"CREATE TABLE {table}" in sql
+    for table in (
         "tariff_plans",
         "llm_models",
         "dancoin_packages",
@@ -116,6 +122,10 @@ def test_accounts_projects_offline_migration() -> None:
     assert "uq_usage_records_idempotency_key" in sql
     assert "trg_dancoin_transactions_immutable" in sql
     assert "trg_usage_records_immutable" in sql
+    assert "trg_scenario_template_versions_immutable" in sql
+    assert "uq_scenario_template_versions_template_version" in sql
+    assert "fk_scenario_template_installations_draft" in sql
+    assert "fk_scenario_template_installations_version" in sql
     assert "trg_subscriptions_invalidate_entitlements" in sql
     assert "trg_dancoin_balances_invalidate_entitlements" in sql
     assert "trg_agent_slots_invalidate_entitlements" in sql
@@ -206,7 +216,7 @@ def test_accounts_projects_postgresql_migrations() -> None:
                 await connection.run_sync(upgrade)
                 assert await connection.scalar(text("SELECT count(*) FROM alembic_version")) == 1
                 assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-                    "20261215_agent_draft_layout"
+                    "20261216_scenario_templates"
                 )
                 assert (
                     await connection.scalar(select(User.id).where(User.id == "user-1")) == "user-1"
@@ -272,6 +282,62 @@ def test_accounts_projects_postgresql_migrations() -> None:
                     {"id": "account-1", "status": "active"},
                 )
                 await connection.execute(insert(Project), {**project, "account_id": "account-1"})
+                await connection.execute(
+                    text(
+                        "INSERT INTO scenario_templates (id, scope, project_id, name) "
+                        "VALUES ('template-1', 'platform', NULL, 'Shared template')"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO scenario_template_versions "
+                        "(id, template_id, version, scenario_graph, kind, status) "
+                        "VALUES ('template-version-1', 'template-1', 1, '{}'::jsonb, "
+                        "'single', 'draft')"
+                    )
+                )
+                with pytest.raises(IntegrityError):
+                    async with connection.begin_nested():
+                        await connection.execute(
+                            text(
+                                "INSERT INTO scenario_template_versions "
+                                "(id, template_id, version, scenario_graph, kind, status) "
+                                "VALUES ('template-version-duplicate', 'template-1', 1, "
+                                "'{}'::jsonb, 'single', 'draft')"
+                            )
+                        )
+                await connection.execute(
+                    text(
+                        "UPDATE scenario_template_versions "
+                        "SET status = 'published', published_at = now() "
+                        "WHERE id = 'template-version-1'"
+                    )
+                )
+                with pytest.raises(DBAPIError):
+                    async with connection.begin_nested():
+                        await connection.execute(
+                            text(
+                                "UPDATE scenario_template_versions "
+                                "SET scenario_graph = '{\"changed\": true}'::jsonb "
+                                "WHERE id = 'template-version-1'"
+                            )
+                        )
+                await connection.execute(
+                    text(
+                        "INSERT INTO scenario_template_versions "
+                        "(id, template_id, version, scenario_graph, kind, status) "
+                        "VALUES ('template-version-2', 'template-1', 2, '{}'::jsonb, "
+                        "'single', 'published')"
+                    )
+                )
+                with pytest.raises(DBAPIError):
+                    async with connection.begin_nested():
+                        await connection.execute(
+                            text(
+                                "DELETE FROM scenario_template_versions "
+                                "WHERE id = 'template-version-2'"
+                            )
+                        )
                 await connection.execute(
                     insert(Account),
                     {"id": "account-2", "status": "active"},
@@ -843,6 +909,30 @@ def test_accounts_projects_postgresql_migrations() -> None:
                         "('agent-1', 'project-1', 'draft'), "
                         "('agent-2', 'project-2', 'draft')"
                     )
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO agent_drafts (project_id, agent_id, config, layout) "
+                        "VALUES ('project-1', 'agent-1', '{}'::jsonb, '{}'::jsonb)"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "INSERT INTO scenario_template_installations "
+                        "(installation_id, project_id, agent_id, source_template_id, "
+                        "source_version, copied_scenario_ids) "
+                        "VALUES ('template-install-1', 'project-1', 'agent-1', "
+                        "'template-1', 1, '[\"scenario-copy-1\"]'::jsonb)"
+                    )
+                )
+                assert (
+                    await connection.scalar(
+                        text(
+                            "SELECT source_version FROM scenario_template_installations "
+                            "WHERE installation_id = 'template-install-1'"
+                        )
+                    )
+                    == 1
                 )
                 await connection.execute(
                     text(
