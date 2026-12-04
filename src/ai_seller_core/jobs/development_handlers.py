@@ -6,6 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.runtime import ModelTurn
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+from ai_seller_core.jobs.agent_test_chat_handler import (
+    build_agent_test_chat_handler,
+)
 from ai_seller_core.jobs.delivery import (
     ChannelSender,
     build_outbox_delivery_handler,
@@ -127,6 +130,9 @@ def build_development_handlers(
 
     return {
         "process_inbound_event": inbound_handler,
+        "process_agent_test_chat_message": build_agent_test_chat_handler(
+            session_factory=session_factory,
+        ),
         "process_dialog_write": process_dialog_write,
         "process_escalation_offer": escalation_offer_handler,
         "process_escalation_accept": escalation_accept_handler,

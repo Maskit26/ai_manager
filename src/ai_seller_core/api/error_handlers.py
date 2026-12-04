@@ -11,6 +11,7 @@ from ai_seller_core.api.auth import (
     InvalidAccessToken,
     UnknownIdentityError,
 )
+from ai_seller_core.api.v1.test_chats import AgentTestChatApiError
 from ai_seller_core.persistence.access_policy import AuthorizationError
 from ai_seller_core.persistence.agent_releases import (
     AgentAlreadyExistsError,
@@ -152,6 +153,18 @@ async def handle_not_found_error(request: Request, _exc: Exception) -> JSONRespo
     )
 
 
+async def handle_agent_test_chat_error(
+    request: Request,
+    exc: AgentTestChatApiError,
+) -> JSONResponse:
+    return _error_response(
+        request,
+        status_code=exc.status_code,
+        code=exc.code,
+        message=str(exc),
+    )
+
+
 async def handle_conflict_error(request: Request, _exc: Exception) -> JSONResponse:
     return _error_response(
         request,
@@ -252,6 +265,7 @@ async def handle_agent_config_validation_error(
 
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, handle_http_error)
+    app.add_exception_handler(AgentTestChatApiError, handle_agent_test_chat_error)
     app.add_exception_handler(RequestValidationError, handle_request_validation_error)
     app.add_exception_handler(InvalidAccessToken, handle_unauthorized_error)
     app.add_exception_handler(UnknownIdentityError, handle_unauthorized_error)

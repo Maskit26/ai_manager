@@ -6,6 +6,9 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+from ai_seller_core.jobs.agent_test_chat_handler import (
+    build_agent_test_chat_handler,
+)
 from ai_seller_core.jobs.delivery import build_outbox_delivery_handler
 from ai_seller_core.jobs.development_handlers import (
     ApiEventDecoder,
@@ -35,6 +38,9 @@ def build_production_handlers(
             sanitizer=IdentityMessageSanitizer(),
             runtime_for_project=_scenario_runtime,
             lease_seconds=lease_seconds,
+        ),
+        "process_agent_test_chat_message": build_agent_test_chat_handler(
+            session_factory=session_factory,
         ),
         "process_dialog_write": build_dialog_write_handler(
             worker_id=worker_id,

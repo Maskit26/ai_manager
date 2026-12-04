@@ -647,6 +647,8 @@ class AgentTestMessage(Base):
         String(24), nullable=False, default="pending", server_default="pending"
     )
     draft_revision: Mapped[int | None] = mapped_column(Integer)
+    handoff_preview_reason: Mapped[str | None] = mapped_column(Text)
+    failure_code: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

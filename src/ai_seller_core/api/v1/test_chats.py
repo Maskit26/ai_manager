@@ -1,0 +1,605 @@
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, status
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ai_seller_core.api.dependencies import (
+    AgentReader,
+    AgentWriter,
+    DatabaseSession,
+    IdempotencyKey,
+)
+from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
+from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+from ai_seller_core.jobs.repository import enqueue_job
+from ai_seller_core.persistence.access_policy import (
+    Principal,
+    ProjectPermission,
+)
+from ai_seller_core.persistence.agent_releases import get_agent_state
+from ai_seller_core.persistence.authorization_service import require_project_access
+from ai_seller_core.persistence.idempotency_service import execute_idempotently
+from ai_seller_core.persistence.models import (
+    Agent,
+    AgentDraft,
+    AgentTestMessage,
+    AgentTestSession,
+)
+
+
+class AgentTestChatApiError(Exception):
+    def __init__(self, *, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
+class TestChatMessageCreateRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=10000)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class TestChatMessageRead(BaseModel):
+    message_id: UUID
+    run_id: UUID
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime
+    status: Literal["pending", "processing", "succeeded", "failed"]
+    draft_revision: int | None = None
+    handoff_preview: dict[str, str] | None = None
+    failure_code: str | None = None
+
+
+class TestChatSessionRead(BaseModel):
+    test_session_id: UUID
+    current_run_id: UUID
+    status: Literal["active", "paused"]
+    is_paused: bool
+    last_activity_at: datetime
+
+
+class TestChatMessagesRead(BaseModel):
+    items: list[TestChatMessageRead]
+    next_cursor: str | None = None
+
+
+class TestChatOperationAccepted(BaseModel):
+    status: Literal["accepted"] = "accepted"
+    operation_id: UUID
+    message_id: UUID
+
+
+router = APIRouter(
+    prefix="/projects/{project_id}/agent/test-sessions",
+    tags=["agent-test-chat"],
+    responses=COMMON_ERROR_RESPONSES,
+)
+
+
+def _session_response(test_session: AgentTestSession) -> dict[str, Any]:
+    return TestChatSessionRead(
+        test_session_id=test_session.id,
+        current_run_id=test_session.current_run_id,
+        status="paused" if test_session.is_paused else "active",
+        is_paused=test_session.is_paused,
+        last_activity_at=test_session.last_activity_at,
+    ).model_dump(mode="json")
+
+
+def _message_response(message: AgentTestMessage) -> dict[str, Any]:
+    return TestChatMessageRead(
+        message_id=message.id,
+        run_id=message.run_id,
+        role=message.role,
+        content=message.content,
+        created_at=message.created_at,
+        status=message.status,
+        draft_revision=message.draft_revision,
+        failure_code=message.failure_code,
+        handoff_preview=(
+            {"reason": message.handoff_preview_reason}
+            if message.handoff_preview_reason is not None
+            else None
+        ),
+    ).model_dump(mode="json")
+
+
+async def _execute_test_chat_write(
+    session: AsyncSession,
+    *,
+    principal: Principal,
+    operation: str,
+    idempotency_key: str,
+    request_data: dict[str, Any],
+    action: Callable[[], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    async with session.begin():
+        response_data, _ = await execute_idempotently(
+            session,
+            scope=f"account:{principal.account_id}",
+            operation=operation,
+            key=idempotency_key,
+            request_data=request_data,
+            action=action,
+        )
+    return response_data
+
+
+async def _require_project_manager(
+    session: AsyncSession,
+    *,
+    principal: Principal,
+    project_id: str,
+) -> None:
+    await require_project_access(
+        session,
+        principal,
+        project_id,
+        permission=ProjectPermission.MANAGE,
+    )
+
+
+async def _load_test_session(
+    session: AsyncSession,
+    *,
+    principal: Principal,
+    project_id: str,
+    test_session_id: str,
+    for_update: bool = False,
+) -> AgentTestSession:
+    statement = select(AgentTestSession).where(
+        AgentTestSession.id == test_session_id,
+        AgentTestSession.project_id == project_id,
+        AgentTestSession.created_by_user_id == principal.user_id,
+    )
+    if for_update:
+        statement = statement.with_for_update()
+    test_session = await session.scalar(statement)
+    if test_session is None:
+        raise AgentTestChatApiError(
+            status_code=404,
+            code="test_session_not_found",
+            message="Test chat session was not found",
+        )
+    return test_session
+
+
+async def _queue_message(
+    session: AsyncSession,
+    *,
+    test_session: AgentTestSession,
+    message: AgentTestMessage,
+    draft_revision: int,
+) -> TestChatOperationAccepted:
+    job = await enqueue_job(
+        session,
+        project_id=test_session.project_id,
+        queue="inbound_dialog",
+        kind="process_agent_test_chat_message",
+        payload={
+            "test_session_id": test_session.id,
+            "message_id": message.id,
+            "run_id": message.run_id,
+            "draft_revision": draft_revision,
+        },
+        idempotency_key=f"agent-test-chat:{message.id}",
+        correlation_id=message.id,
+    )
+    return TestChatOperationAccepted(
+        operation_id=job.id,
+        message_id=message.id,
+    )
+
+
+async def _validate_current_draft(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    agent_id: str,
+) -> AgentDraft:
+    draft = await session.scalar(
+        select(AgentDraft).where(
+            AgentDraft.project_id == project_id,
+            AgentDraft.agent_id == agent_id,
+        )
+    )
+    if draft is None:
+        raise LookupError("Agent draft is missing")
+    try:
+        ScenarioRuntime(draft.config)
+    except (ValidationError, ValueError) as error:
+        raise AgentTestChatApiError(
+            status_code=422,
+            code="invalid_agent_config",
+            message="The current draft cannot be run in the test chat",
+        ) from error
+    return draft
+
+
+@router.post(
+    "",
+    response_model=TestChatSessionRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create the current isolated test chat",
+)
+async def create_test_chat(
+    project_id: UUID,
+    principal: AgentWriter,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> TestChatSessionRead:
+    async def action() -> dict[str, Any]:
+        await _require_project_manager(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        agent, _ = await get_agent_state(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        locked_agent = await session.scalar(
+            select(Agent)
+            .where(Agent.id == agent.id, Agent.project_id == str(project_id))
+            .with_for_update()
+        )
+        if locked_agent is None:
+            raise LookupError("Agent not found")
+        existing = await session.scalar(
+            select(AgentTestSession).where(
+                AgentTestSession.project_id == str(project_id),
+                AgentTestSession.agent_id == locked_agent.id,
+                AgentTestSession.created_by_user_id == principal.user_id,
+            )
+        )
+        if existing is not None:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_session_exists",
+                message="The current test chat already exists",
+            )
+        test_session = AgentTestSession(
+            project_id=str(project_id),
+            agent_id=locked_agent.id,
+            created_by_user_id=principal.user_id,
+        )
+        session.add(test_session)
+        await session.flush()
+        return _session_response(test_session)
+
+    response_data = await _execute_test_chat_write(
+        session,
+        principal=principal,
+        operation=f"agents.test_chat.create:{project_id}",
+        idempotency_key=idempotency_key,
+        request_data={"project_id": str(project_id)},
+        action=action,
+    )
+    return TestChatSessionRead.model_validate(response_data)
+
+
+@router.get(
+    "/current",
+    response_model=TestChatSessionRead,
+    summary="Get the current isolated test chat",
+)
+async def get_current_test_chat(
+    project_id: UUID,
+    principal: AgentReader,
+    session: DatabaseSession,
+) -> TestChatSessionRead:
+    async with session.begin():
+        agent, _ = await get_agent_state(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        test_session = await session.scalar(
+            select(AgentTestSession).where(
+                AgentTestSession.project_id == str(project_id),
+                AgentTestSession.agent_id == agent.id,
+                AgentTestSession.created_by_user_id == principal.user_id,
+            )
+        )
+        if test_session is None:
+            raise AgentTestChatApiError(
+                status_code=404,
+                code="test_session_not_found",
+                message="Test chat session was not found",
+            )
+        response_data = _session_response(test_session)
+    return TestChatSessionRead.model_validate(response_data)
+
+
+@router.get(
+    "/{test_session_id}",
+    response_model=TestChatSessionRead,
+    summary="Get an isolated test chat",
+)
+async def get_test_chat(
+    project_id: UUID,
+    test_session_id: UUID,
+    principal: AgentReader,
+    session: DatabaseSession,
+) -> TestChatSessionRead:
+    async with session.begin():
+        await get_agent_state(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        test_session = await _load_test_session(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            test_session_id=str(test_session_id),
+        )
+        response_data = _session_response(test_session)
+    return TestChatSessionRead.model_validate(response_data)
+
+
+@router.get(
+    "/{test_session_id}/messages",
+    response_model=TestChatMessagesRead,
+    summary="Get the current test-chat transcript",
+)
+async def get_test_chat_messages(
+    project_id: UUID,
+    test_session_id: UUID,
+    principal: AgentReader,
+    session: DatabaseSession,
+) -> TestChatMessagesRead:
+    async with session.begin():
+        await get_agent_state(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        test_session = await _load_test_session(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            test_session_id=str(test_session_id),
+        )
+        messages = (
+            await session.scalars(
+                select(AgentTestMessage)
+                .where(
+                    AgentTestMessage.test_session_id == test_session.id,
+                    AgentTestMessage.run_id == test_session.current_run_id,
+                )
+                .order_by(AgentTestMessage.created_at, AgentTestMessage.id)
+            )
+        ).all()
+        response_data = {
+            "items": [_message_response(message) for message in messages],
+            "next_cursor": None,
+        }
+    return TestChatMessagesRead.model_validate(response_data)
+
+
+@router.post(
+    "/{test_session_id}/messages",
+    response_model=TestChatOperationAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Send a message to the isolated test chat",
+)
+async def send_test_chat_message(
+    project_id: UUID,
+    test_session_id: UUID,
+    body: TestChatMessageCreateRequest,
+    principal: AgentWriter,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> TestChatOperationAccepted:
+    async def action() -> dict[str, Any]:
+        await _require_project_manager(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        test_session = await _load_test_session(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            test_session_id=str(test_session_id),
+            for_update=True,
+        )
+        if test_session.is_paused:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_session_paused",
+                message="The test chat is paused",
+            )
+        latest_message = await session.scalar(
+            select(AgentTestMessage)
+            .where(AgentTestMessage.test_session_id == test_session.id)
+            .order_by(
+                AgentTestMessage.created_at.desc(),
+                AgentTestMessage.id.desc(),
+            )
+            .limit(1)
+        )
+        if latest_message is not None and latest_message.status in {
+            "pending",
+            "processing",
+        }:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_chat_operation_pending",
+                message="Wait for the current test-chat operation to finish",
+            )
+        draft = await _validate_current_draft(
+            session,
+            project_id=test_session.project_id,
+            agent_id=test_session.agent_id,
+        )
+        message = AgentTestMessage(
+            test_session_id=test_session.id,
+            run_id=test_session.current_run_id,
+            role="user",
+            content=body.content,
+        )
+        session.add(message)
+        await session.flush()
+        test_session.last_activity_at = func.now()
+        accepted = await _queue_message(
+            session,
+            test_session=test_session,
+            message=message,
+            draft_revision=draft.revision,
+        )
+        return accepted.model_dump(mode="json")
+
+    response_data = await _execute_test_chat_write(
+        session,
+        principal=principal,
+        operation=f"agents.test_chat.message:{test_session_id}",
+        idempotency_key=idempotency_key,
+        request_data={
+            "project_id": str(project_id),
+            "test_session_id": str(test_session_id),
+            **body.model_dump(mode="json"),
+        },
+        action=action,
+    )
+    return TestChatOperationAccepted.model_validate(response_data)
+
+
+@router.patch(
+    "/{test_session_id}/messages/{message_id}",
+    response_model=TestChatOperationAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Edit the last user message in the isolated test chat",
+)
+async def edit_last_test_chat_message(
+    project_id: UUID,
+    test_session_id: UUID,
+    message_id: UUID,
+    body: TestChatMessageCreateRequest,
+    principal: AgentWriter,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> TestChatOperationAccepted:
+    async def action() -> dict[str, Any]:
+        await _require_project_manager(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        test_session = await _load_test_session(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            test_session_id=str(test_session_id),
+            for_update=True,
+        )
+        if test_session.is_paused:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_session_paused",
+                message="The test chat is paused",
+            )
+        draft = await _validate_current_draft(
+            session,
+            project_id=test_session.project_id,
+            agent_id=test_session.agent_id,
+        )
+        messages = (
+            await session.scalars(
+                select(AgentTestMessage)
+                .where(
+                    AgentTestMessage.test_session_id == test_session.id,
+                    AgentTestMessage.run_id == test_session.current_run_id,
+                )
+                .order_by(AgentTestMessage.created_at, AgentTestMessage.id)
+                .with_for_update()
+            )
+        ).all()
+        target_index = next(
+            (
+                index
+                for index, message in enumerate(messages)
+                if message.id == str(message_id)
+            ),
+            None,
+        )
+        if target_index is None:
+            raise AgentTestChatApiError(
+                status_code=404,
+                code="test_message_not_found",
+                message="Test chat message was not found",
+            )
+        last_user_index = next(
+            (
+                index
+                for index in range(len(messages) - 1, -1, -1)
+                if messages[index].role == "user"
+            ),
+            None,
+        )
+        if (
+            messages[target_index].role != "user"
+            or target_index != last_user_index
+        ):
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_message_not_editable",
+                message="Only the last user message can be edited",
+            )
+        if any(
+            message.status not in {"succeeded", "failed"}
+            for message in messages[target_index + 1 :]
+        ):
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_chat_operation_pending",
+                message="Wait for the current test-chat operation to finish",
+            )
+
+        await session.execute(
+            delete(AgentTestMessage).where(
+                AgentTestMessage.id.in_(
+                    [message.id for message in messages[target_index:]]
+                )
+            )
+        )
+        replacement = AgentTestMessage(
+            test_session_id=test_session.id,
+            run_id=test_session.current_run_id,
+            role="user",
+            content=body.content,
+        )
+        session.add(replacement)
+        await session.flush()
+        test_session.last_activity_at = func.now()
+        accepted = await _queue_message(
+            session,
+            test_session=test_session,
+            message=replacement,
+            draft_revision=draft.revision,
+        )
+        return accepted.model_dump(mode="json")
+
+    response_data = await _execute_test_chat_write(
+        session,
+        principal=principal,
+        operation=f"agents.test_chat.message.edit:{test_session_id}",
+        idempotency_key=idempotency_key,
+        request_data={
+            "project_id": str(project_id),
+            "test_session_id": str(test_session_id),
+            "message_id": str(message_id),
+            **body.model_dump(mode="json"),
+        },
+        action=action,
+    )
+    return TestChatOperationAccepted.model_validate(response_data)
