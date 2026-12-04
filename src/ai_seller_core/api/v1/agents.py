@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from ai_seller_core.persistence.agent_releases import (
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease
+from ai_seller_core.scenarios.config import ResponseSettings
 
 router = APIRouter(
     prefix="/projects/{project_id}/agent",
@@ -38,12 +40,16 @@ router = APIRouter(
 
 
 def _state_response(agent: Agent, draft: AgentDraft) -> dict[str, Any]:
+    draft_config = deepcopy(draft.config)
+    draft_config["response_settings"] = ResponseSettings.model_validate(
+        draft_config.get("response_settings") or {}
+    ).model_dump(exclude_none=True)
     return AgentStateRead(
         id=agent.id,
         project_id=agent.project_id,
         status=agent.status,
         active_release_id=agent.active_release_id,
-        draft_config=draft.config,
+        draft_config=draft_config,
         draft_layout=draft.layout,
     ).model_dump(mode="json")
 

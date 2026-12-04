@@ -26,6 +26,7 @@ from ai_seller_core.persistence.escalation_service import (
 from ai_seller_core.persistence.models import (
     AgentRelease,
     ChatMessage,
+    DialogSession,
     InboxEvent,
     Project,
 )
@@ -34,6 +35,7 @@ from ai_seller_core.persistence.session_lease import (
     release_session_lease,
     renew_session_lease,
 )
+from ai_seller_core.scenarios.config import ResponseSettings
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,7 @@ def build_inbound_event_handler(
             )
             if context is None:
                 raise RuntimeError("Dialog session is currently leased by another worker")
+            event.session_id = context.session_id
             release = await db.scalar(
                 select(AgentRelease).where(
                     AgentRelease.id == context.release_id,
@@ -159,6 +162,17 @@ def build_inbound_event_handler(
             if release is None:
                 raise RuntimeError("Active agent release could not be loaded")
             release_snapshot = release.snapshot
+            response_settings = ResponseSettings.model_validate(
+                release_snapshot.get("response_settings") or {}
+            )
+            automation_paused = await db.scalar(
+                select(DialogSession.automation_paused).where(
+                    DialogSession.id == context.session_id,
+                    DialogSession.project_id == context.project_id,
+                )
+            )
+            if automation_paused is None:
+                raise RuntimeError("Dialog session could not be loaded")
             history = await _load_history(
                 db,
                 session_id=context.session_id,
@@ -166,20 +180,23 @@ def build_inbound_event_handler(
             )
 
         try:
-            runtime = runtime_for_project(
-                context.project_id,
-                context.release_id,
-                release_snapshot,
-            )
-            response_text = await _respond_with_heartbeat(
-                runtime=runtime,
-                command=command,
-                context=context,
-                text=sanitized_text,
-                history=history,
-                correlation_id=correlation_id,
-                lease_seconds=lease_seconds,
-            )
+            if automation_paused:
+                response_text = DialogRuntimeResult(outbound_texts=())
+            else:
+                runtime = runtime_for_project(
+                    context.project_id,
+                    context.release_id,
+                    release_snapshot,
+                )
+                response_text = await _respond_with_heartbeat(
+                    runtime=runtime,
+                    command=command,
+                    context=context,
+                    text=sanitized_text,
+                    history=history,
+                    correlation_id=correlation_id,
+                    lease_seconds=lease_seconds,
+                )
         except asyncio.CancelledError:
             await _reset_inbox_event_for_retry(
                 inbox_event_id,
@@ -207,7 +224,11 @@ def build_inbound_event_handler(
                     result = response_text
                 else:
                     raise TypeError("Dialog runtime returned an unsupported result")
-                if not result.outbound_texts and not result.handoff_reason:
+                if (
+                    not result.outbound_texts
+                    and not result.handoff_reason
+                    and not automation_paused
+                ):
                     raise RuntimeError("Dialog runtime returned no response or handoff")
 
                 inbound = MessageInput(
@@ -243,6 +264,14 @@ def build_inbound_event_handler(
                         reason=result.handoff_reason[:200],
                         summary="No published scenario matched the inbound message.",
                         occurred_at=datetime.now(UTC),
+                        operator_accept_timeout_seconds=(
+                            response_settings.operator_accept_timeout_seconds
+                        ),
+                        operator_search_window_minutes=(
+                            response_settings.operator_search_window_minutes
+                        ),
+                        after_missed_action=response_settings.after_missed_action,
+                        correlation_id=event.correlation_id,
                     )
                 await commit_turn(
                     db,

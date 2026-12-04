@@ -24,6 +24,9 @@ from ai_seller_core.api.v1.schemas import (
     DialogRead,
     DialogTextRequest,
     DialogWriteAccepted,
+    EscalationClaimed,
+    EscalationListResponse,
+    EscalationRead,
 )
 from ai_seller_core.jobs.inbox import ingest_channel_event
 from ai_seller_core.jobs.repository import enqueue_job
@@ -34,12 +37,18 @@ from ai_seller_core.persistence.access_policy import (
     can_access_project,
     require_scopes,
 )
+from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.authorization_service import (
     require_dialog_access,
     require_project_access,
     require_project_belongs_to_account,
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
+from ai_seller_core.persistence.membership_service import (
+    accept_escalation_offer,
+    claim_open_escalation,
+    has_active_project_operator_access,
+)
 from ai_seller_core.persistence.models import (
     AccountMembership,
     Channel,
@@ -419,6 +428,240 @@ async def _submit_dialog_write(
             ),
         )
     return response_data
+
+
+@router.post(
+    "/dialogs/{dialog_id}/escalation/accept",
+    response_model=DialogWriteAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses=COMMON_ERROR_RESPONSES,
+)
+async def accept_dialog_escalation(
+    dialog_id: str,
+    session: DatabaseSession,
+    principal: DialogWriter,
+    idempotency_key: IdempotencyKey,
+) -> DialogWriteAccepted:
+    async with session.begin():
+        dialog = await _get_dialog(
+            session,
+            principal=principal,
+            dialog_id=dialog_id,
+            required_scope="dialogs:write",
+        )
+        if dialog.state != "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Escalation cannot be accepted for a closed dialog",
+            )
+
+        async def queue_acceptance() -> dict[str, Any]:
+            escalation = await session.scalar(
+                select(Escalation).where(
+                    Escalation.project_id == dialog.project_id,
+                    Escalation.session_id == dialog.id,
+                    Escalation.status.in_(("open", "searching")),
+                )
+            )
+            if escalation is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Open escalation not found",
+                )
+            await accept_escalation_offer(
+                session,
+                account_id=principal.account_id,
+                actor_user_id=principal.user_id,
+                project_id=dialog.project_id,
+                session_id=dialog.id,
+                escalation_id=escalation.id,
+            )
+            correlation_id = uuid4().hex
+            digest = hashlib.sha256(
+                f"{principal.account_id}:{dialog.id}:escalation-accept:{idempotency_key}".encode()
+            ).hexdigest()
+            job = await enqueue_job(
+                session,
+                project_id=dialog.project_id,
+                queue="inbound_dialog",
+                kind="process_escalation_accept",
+                payload={
+                    "escalation_id": escalation.id,
+                    "actor_user_id": principal.user_id,
+                    "correlation_id": correlation_id,
+                },
+                idempotency_key=f"escalation-accept:{digest}",
+                correlation_id=correlation_id,
+            )
+            return {"status": "accepted", "job_id": job.id}
+
+        response_data, _ = await execute_idempotently(
+            session,
+            scope=f"account:{principal.account_id}",
+            operation=f"dialogs.escalation.accept:{dialog_id}",
+            key=idempotency_key,
+            request_data={},
+            action=queue_acceptance,
+        )
+    return DialogWriteAccepted.model_validate(response_data)
+
+
+@router.post(
+    "/dialogs/{dialog_id}/escalations/{escalation_id}/claim",
+    response_model=EscalationClaimed,
+    responses=COMMON_ERROR_RESPONSES,
+)
+async def claim_missed_dialog_escalation(
+    dialog_id: str,
+    escalation_id: str,
+    session: DatabaseSession,
+    principal: DialogWriter,
+    idempotency_key: IdempotencyKey,
+) -> EscalationClaimed:
+    async with session.begin():
+        dialog = await session.scalar(
+            select(DialogSession).where(DialogSession.id == dialog_id)
+        )
+        if dialog is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Dialog not found",
+            )
+        await require_project_belongs_to_account(
+            session,
+            account_id=principal.account_id,
+            project_id=dialog.project_id,
+        )
+        if dialog.state != "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Escalation cannot be claimed for a closed dialog",
+            )
+        if not await has_active_project_operator_access(
+            session,
+            account_id=principal.account_id,
+            project_id=dialog.project_id,
+            user_id=principal.user_id,
+        ):
+            raise AuthorizationError("An active project operator membership is required")
+
+        async def claim_escalation() -> dict[str, Any]:
+            escalation = await session.scalar(
+                select(Escalation).where(
+                    Escalation.id == escalation_id,
+                    Escalation.account_id == principal.account_id,
+                    Escalation.project_id == dialog.project_id,
+                    Escalation.session_id == dialog.id,
+                    Escalation.status == "missed",
+                )
+            )
+            if escalation is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Missed escalation not found",
+                )
+            claimed = await claim_open_escalation(
+                session,
+                account_id=principal.account_id,
+                actor_user_id=principal.user_id,
+                escalation_id=escalation.id,
+            )
+            return {
+                "status": "claimed",
+                "escalation_id": claimed.id,
+                "dialog_id": dialog.id,
+            }
+
+        response_data, _ = await execute_idempotently(
+            session,
+            scope=f"account:{principal.account_id}",
+            operation=f"dialogs.escalation.claim:{dialog_id}:{escalation_id}",
+            key=idempotency_key,
+            request_data={},
+            action=claim_escalation,
+        )
+    return EscalationClaimed.model_validate(response_data)
+
+
+@router.get(
+    "/projects/{project_id}/escalations",
+    response_model=EscalationListResponse,
+    responses=COMMON_ERROR_RESPONSES,
+)
+async def list_project_escalations(
+    project_id: str,
+    session: DatabaseSession,
+    principal: DialogReader,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: Annotated[str | None, Query(max_length=1024)] = None,
+) -> EscalationListResponse:
+    require_scopes(principal, ("dialogs:read",))
+    async with session.begin():
+        await require_project_belongs_to_account(
+            session,
+            account_id=principal.account_id,
+            project_id=project_id,
+        )
+        if not can_access_project(principal.role, ProjectPermission.READ):
+            has_operator_access = await has_active_project_operator_access(
+                session,
+                account_id=principal.account_id,
+                project_id=project_id,
+                user_id=principal.user_id,
+            )
+            if principal.role != AccountRole.OPERATOR or not has_operator_access:
+                raise AuthorizationError("Project escalation access is not allowed")
+
+        statement = select(Escalation).where(
+            Escalation.account_id == principal.account_id,
+            Escalation.project_id == project_id,
+            Escalation.status.in_(("open", "searching", "missed")),
+        )
+        if cursor is not None:
+            cursor_created_at, cursor_id = _decode_cursor(cursor)
+            statement = statement.where(
+                or_(
+                    Escalation.created_at < cursor_created_at,
+                    and_(
+                        Escalation.created_at == cursor_created_at,
+                        Escalation.id < cursor_id,
+                    ),
+                )
+            )
+        escalations = (
+            await session.scalars(
+                statement.order_by(
+                    Escalation.created_at.desc(),
+                    Escalation.id.desc(),
+                ).limit(limit + 1)
+            )
+        ).all()
+        has_more = len(escalations) > limit
+        page = escalations[:limit]
+        next_cursor = (
+            _encode_cursor(page[-1].created_at, page[-1].id)
+            if has_more and page
+            else None
+        )
+        items = [
+            EscalationRead(
+                id=escalation.id,
+                dialog_id=escalation.session_id,
+                project_id=escalation.project_id,
+                reason=escalation.reason,
+                summary=escalation.summary,
+                assignee_membership_id=escalation.assignee_membership_id,
+                status=escalation.status,
+                sla_deadline=escalation.sla_deadline,
+                offer_count=escalation.offer_count,
+                offer_expires_at=escalation.offer_expires_at,
+                missed_at=escalation.missed_at,
+                created_at=escalation.created_at,
+                updated_at=escalation.updated_at,
+            )
+            for escalation in page
+        ]
+    return EscalationListResponse(items=items, next_cursor=next_cursor)
 
 
 @router.post(

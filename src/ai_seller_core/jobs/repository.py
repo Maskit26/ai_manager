@@ -58,21 +58,25 @@ async def enqueue_job(
     idempotency_key: str,
     correlation_id: str,
     priority: int = 0,
+    available_at: datetime | None = None,
 ) -> BackgroundJob:
     if "project_id" in payload and payload["project_id"] != project_id:
         raise ValueError("Job payload project_id must match the job project_id")
     job_payload = {**payload, "project_id": project_id}
+    values = {
+        "project_id": project_id,
+        "queue": queue,
+        "kind": kind,
+        "payload": job_payload,
+        "idempotency_key": idempotency_key,
+        "correlation_id": correlation_id,
+        "priority": priority,
+    }
+    if available_at is not None:
+        values["available_at"] = available_at
     statement = (
         insert(BackgroundJob)
-        .values(
-            project_id=project_id,
-            queue=queue,
-            kind=kind,
-            payload=job_payload,
-            idempotency_key=idempotency_key,
-            correlation_id=correlation_id,
-            priority=priority,
-        )
+        .values(**values)
         .on_conflict_do_nothing(
             constraint="uq_background_jobs_project_idempotency"
         )
@@ -101,6 +105,7 @@ async def enqueue_job(
         existing_job.queue != queue
         or existing_job.kind != kind
         or existing_job.priority != priority
+        or (available_at is not None and existing_job.available_at != available_at)
         or existing_job.payload != redact_sensitive_data(job_payload)
     ):
         raise IdempotencyConflictError(

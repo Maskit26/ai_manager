@@ -324,19 +324,23 @@ POST /api/v1/webhooks/max/{project_id}/{channel_id}
 | Method | Path | Назначение | Режим |
 |---|---|---|---|
 | `GET` | `/api/v1/projects/{project_id}/dialogs` | Список доступных диалогов; фильтры по статусу/назначению | Синхронно |
+| `GET` | `/api/v1/projects/{project_id}/escalations` | Ограниченные карточки активных и пропущенных эскалаций проекта | Синхронно |
 | `GET` | `/api/v1/dialogs/{dialog_id}` | Метаданные доступного диалога | Синхронно |
 | `GET` | `/api/v1/dialogs/{dialog_id}/messages` | История сообщений с cursor pagination | Синхронно |
 | `PUT` | `/api/v1/dialogs/{dialog_id}/read-cursor` | Подтвердить последнюю прочитанную позицию оператора | Синхронно |
 | `POST` | `/api/v1/projects/{project_id}/dialogs` | Принять сообщение через authenticated API; InboxEvent и job создаются в одной транзакции | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/messages` | Поставить операторское сообщение в worker/Outbox | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/notes` | Поставить внутреннюю системную заметку в worker | `202` |
-| `POST` | `/api/v1/dialogs/{dialog_id}/escalation/accept` | Принять доступную неназначенную эскалацию | `202` |
+| `POST` | `/api/v1/dialogs/{dialog_id}/escalation/accept` | Принять адресованное оператору предложение эскалации | `202` |
+| `POST` | `/api/v1/dialogs/{dialog_id}/escalations/{escalation_id}/claim` | Забрать пропущенную эскалацию без назначенного оператора | `200` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/escalation/resolve` | Завершить эскалацию | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/bot/resume` | Возобновить автоматические ответы бота согласно настройке проекта/диалога | `202` |
 
 `POST /projects/{project_id}/dialogs` требует `dialogs:write` и project-manager права. Тело содержит `channel_id`, `customer_id`, `external_chat_id`, `text` и необязательный `external_message_id`. `Idempotency-Key` обязателен и используется как `provider_event_id`; HTTP idempotency и уникальность Inbox предотвращают повторное создание задания. Ответ `202` содержит `status`, `event_id` и признак `duplicate`. HTTP handler не создаёт `DialogSession`; его создаёт worker при обработке InboxEvent.
 
-Операторское сообщение, системная заметка и команды эскалации требуют `dialogs:write` и доступа к конкретному диалогу. Owner/admin видят диалоги своего account; operator получает полный доступ к назначенным ему активным диалогам и может принять доступную неназначенную эскалацию. До назначения оператор видит в общей очереди только ограниченную карточку; полная история доступна после назначения. В доступном диалоге оператор может выполнять все действия по ведению диалога, включая завершение эскалации и возобновление бота; настройка диалога и LLM ему недоступны. Автор сообщения определяется из principal; поле `role` в запросе не принимается. Все команды требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`. После завершения эскалации автоматические ответы возобновляются согласно настроенной политике проекта/диалога.
+`GET /projects/{project_id}/escalations` возвращает `{"items": [...], "next_cursor": ...}`; карточка содержит `id`, `dialog_id`, `project_id`, `reason`, `summary`, `assignee_membership_id`, `status`, `sla_deadline`, `offer_count`, `offer_expires_at`, `missed_at`, `created_at` и `updated_at`. Очередь включает `open`, `searching` и `missed` эскалации; cursor основан на `created_at` и `id`.
+
+Операторское сообщение, системная заметка и команды эскалации требуют `dialogs:write`; чтение очереди требует `dialogs:read`. Owner/admin видят данные своего account; активный operator проекта видит в общей очереди ограниченные карточки эскалаций проекта. Полная история и отправка сообщений доступны только после назначения оператора на диалог. Предложение принимается через durable job (`202`); missed-эскалация без другого активного handoff может быть захвачена активным оператором проекта через идемпотентную DB-операцию (`200`), которая создаёт `DialogOperatorAssignment`, сохраняет статус `missed` и возвращает `{"status": "claimed", "escalation_id": "<id>", "dialog_id": "<id>"}`. После claim используются существующие endpoints чтения диалога/истории и отправки операторского сообщения. Остальные асинхронные команды требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`; accept возвращает `{"status": "accepted", "job_id": "<job-id>"}`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`. После завершения эскалации автоматические ответы возобновляются согласно настроенной политике проекта/диалога.
 
 Роли `user`, `assistant`, `operator`, `system` и статус `not_required` добавлены миграцией `20261207_dialog_message_roles`. Outbox ссылается на соответствующее исходящее сообщение через `chat_message_id`, что позволяет обновлять его delivery status после доставки.
 

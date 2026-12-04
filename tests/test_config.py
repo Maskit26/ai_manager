@@ -2,12 +2,48 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from ai_seller_core.core.config import Settings
+from ai_seller_core.scenarios.config import ResponseSettings
 
 DATABASE_URL = "postgresql+asyncpg://user:password@localhost:5432/ai_seller"
 
 
 def make_settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, database_url=DATABASE_URL, **overrides)
+
+
+def test_response_settings_defaults_operator_handoff_policy() -> None:
+    settings = ResponseSettings()
+
+    assert settings.operator_accept_timeout_seconds == 30
+    assert settings.operator_search_window_minutes == 5
+    assert settings.after_missed_action == "pause"
+
+
+def test_response_settings_accepts_per_agent_operator_timings() -> None:
+    settings = ResponseSettings(
+        operator_accept_timeout_seconds=45,
+        operator_search_window_minutes=8,
+        after_missed_action="resume_on_unmatched",
+    )
+
+    assert settings.operator_accept_timeout_seconds == 45
+    assert settings.operator_search_window_minutes == 8
+    assert settings.after_missed_action == "resume_on_unmatched"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"operator_accept_timeout_seconds": 0},
+        {"operator_accept_timeout_seconds": -1},
+        {"operator_search_window_minutes": 0},
+        {"operator_search_window_minutes": -1},
+        {"after_missed_action": "resume"},
+    ],
+)
+def test_response_settings_rejects_invalid_handoff_policy(values: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ResponseSettings.model_validate(values)
 
 
 def test_development_profile_allows_local_settings_without_external_secrets() -> None:

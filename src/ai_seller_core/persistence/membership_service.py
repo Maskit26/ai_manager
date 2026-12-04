@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 from sqlalchemy import delete, select, update
@@ -39,6 +40,18 @@ from ai_seller_core.persistence.models import (
     ProjectOperator,
     User,
 )
+
+
+@dataclass(frozen=True)
+class EscalationOfferTransition:
+    escalation: Escalation | None
+    dialog: DialogSession | None
+    next_generation: int | None = None
+    next_offer_at: datetime | None = None
+    notification: str | None = None
+    missed: bool = False
+    stale: bool = False
+
 
 PROVISIONING_SYSTEM_ACTOR = "identity_provisioning"
 
@@ -648,7 +661,7 @@ async def _lock_open_escalation(
             Escalation.account_id == account_id,
             Escalation.project_id == project_id,
             Escalation.session_id == session_id,
-            Escalation.status == "open",
+            Escalation.status.in_(("open", "searching")),
         )
         .with_for_update()
     )
@@ -927,7 +940,7 @@ async def claim_open_escalation(
     actor_user_id: str,
     escalation_id: str,
 ) -> Escalation:
-    """Atomically claim an open, unassigned escalation for an active roster operator."""
+    """Atomically claim an unassigned escalation for an active roster operator."""
     _require_transaction(session)
     await _lock_account(session, account_id)
     scope = (
@@ -960,8 +973,24 @@ async def claim_open_escalation(
     )
     if escalation is None:
         raise LookupError("Escalation not found")
-    if escalation.status != "open" or escalation.assignee_membership_id is not None:
+    if (
+        escalation.status not in ("open", "searching", "missed")
+        or escalation.assignee_membership_id is not None
+    ):
         raise MembershipError("Escalation is not open and unassigned")
+    if escalation.status == "missed":
+        active_escalation_id = await session.scalar(
+            select(Escalation.id)
+            .where(
+                Escalation.project_id == project_id,
+                Escalation.session_id == session_id,
+                Escalation.id != escalation.id,
+                Escalation.status.in_(("open", "searching")),
+            )
+            .with_for_update()
+        )
+        if active_escalation_id is not None:
+            raise MembershipError("Dialog has another active escalation")
 
     operator = await _require_active_operator(session, account_id=account_id, user_id=actor_user_id)
     await _require_active_project_operator(
@@ -1112,6 +1141,318 @@ async def assign_open_escalation_to_first_free_operator(
     return operator
 
 
+async def advance_escalation_offer(
+    session: AsyncSession,
+    *,
+    escalation_id: str,
+    expected_generation: int,
+    now: datetime,
+) -> EscalationOfferTransition:
+    if not session.in_transaction():
+        raise RuntimeError("Escalation offer routing requires an active transaction")
+
+    identity = (
+        await session.execute(
+            select(
+                Escalation.account_id,
+                Escalation.project_id,
+                Escalation.session_id,
+            ).where(Escalation.id == escalation_id)
+        )
+    ).one_or_none()
+    if identity is None:
+        return EscalationOfferTransition(None, None, stale=True)
+    account_id, project_id, session_id = identity
+
+    await _lock_account(session, account_id)
+    dialog = await _lock_dialog_session(
+        session,
+        account_id=account_id,
+        project_id=project_id,
+        session_id=session_id,
+    )
+    escalation = await session.scalar(
+        select(Escalation)
+        .where(
+            Escalation.id == escalation_id,
+            Escalation.account_id == account_id,
+            Escalation.project_id == project_id,
+            Escalation.session_id == session_id,
+            Escalation.status.in_(("open", "searching")),
+        )
+        .with_for_update()
+    )
+    if escalation is None or escalation.offer_generation != expected_generation:
+        return EscalationOfferTransition(escalation, dialog, stale=True)
+    if escalation.offer_accepted_at is not None:
+        return EscalationOfferTransition(escalation, dialog, stale=True)
+
+    async def release_current_offer() -> None:
+        if escalation.assignee_membership_id is None:
+            return
+        assignment = await session.scalar(
+            select(DialogOperatorAssignment)
+            .where(DialogOperatorAssignment.session_id == session_id)
+            .with_for_update()
+        )
+        if assignment is None or assignment.membership_id != escalation.assignee_membership_id:
+            raise RuntimeError("Escalation offer assignment is inconsistent")
+        membership = await session.get(AccountMembership, assignment.membership_id)
+        if membership is None:
+            raise RuntimeError("Escalation offer membership no longer exists")
+        await session.delete(assignment)
+        escalation.assignee_membership_id = None
+        escalation.offer_expires_at = None
+        dialog.version += 1
+        _audit(
+            session,
+            account_id=account_id,
+            project_id=project_id,
+            system_actor="dialog_escalation_router",
+            action="escalation.offer_expired",
+            entity_type="escalation",
+            entity_id=escalation.id,
+            diff={"user_id": membership.user_id},
+        )
+
+    notification: str | None = None
+    if escalation.sla_deadline <= now:
+        await release_current_offer()
+        escalation.status = "missed"
+        escalation.missed_at = now
+        dialog.automation_paused = escalation.after_missed_action == "pause"
+        _audit(
+            session,
+            account_id=account_id,
+            project_id=project_id,
+            system_actor="dialog_escalation_router",
+            action="escalation.missed",
+            entity_type="escalation",
+            entity_id=escalation.id,
+            diff={"status": "missed"},
+        )
+        await session.flush()
+        return EscalationOfferTransition(
+            escalation,
+            dialog,
+            notification="Все операторы заняты, обратитесь чуть позже",
+            missed=True,
+        )
+
+    if escalation.offer_expires_at is not None:
+        if escalation.offer_expires_at > now:
+            escalation.offer_generation += 1
+            await session.flush()
+            return EscalationOfferTransition(
+                escalation,
+                dialog,
+                next_generation=escalation.offer_generation,
+                next_offer_at=escalation.offer_expires_at,
+            )
+        await release_current_offer()
+
+    if escalation.offer_count >= 3 and escalation.search_notice_sent_at is None:
+        escalation.status = "searching"
+        escalation.search_notice_sent_at = now
+        notification = "Поиск свободного оператора"
+        _audit(
+            session,
+            account_id=account_id,
+            project_id=project_id,
+            system_actor="dialog_escalation_router",
+            action="escalation.searching",
+            entity_type="escalation",
+            entity_id=escalation.id,
+            diff={"status": "searching"},
+        )
+
+    active_membership_ids = tuple(
+        await session.scalars(
+            select(AccountMembership.id)
+            .join(ProjectOperator, ProjectOperator.membership_id == AccountMembership.id)
+            .where(
+                ProjectOperator.account_id == account_id,
+                ProjectOperator.project_id == project_id,
+                ProjectOperator.status == AccessStatus.ACTIVE.value,
+                AccountMembership.account_id == account_id,
+                AccountMembership.role == AccountRole.OPERATOR.value,
+                AccountMembership.status == AccessStatus.ACTIVE.value,
+            )
+            .order_by(ProjectOperator.created_at, AccountMembership.id)
+        )
+    )
+    offered_ids = set(escalation.offered_membership_ids or [])
+    if set(active_membership_ids).issubset(offered_ids):
+        offered_ids.clear()
+        escalation.offered_membership_ids = []
+
+    busy_assignment = (
+        select(DialogOperatorAssignment.session_id)
+        .where(DialogOperatorAssignment.membership_id == AccountMembership.id)
+        .exists()
+    )
+    candidate_query = (
+        select(AccountMembership)
+        .join(ProjectOperator, ProjectOperator.membership_id == AccountMembership.id)
+        .where(
+            ProjectOperator.account_id == account_id,
+            ProjectOperator.project_id == project_id,
+            ProjectOperator.status == AccessStatus.ACTIVE.value,
+            AccountMembership.account_id == account_id,
+            AccountMembership.role == AccountRole.OPERATOR.value,
+            AccountMembership.status == AccessStatus.ACTIVE.value,
+            ~busy_assignment,
+        )
+    )
+    if offered_ids:
+        candidate_query = candidate_query.where(~AccountMembership.id.in_(offered_ids))
+    operator = await session.scalar(
+        candidate_query.order_by(ProjectOperator.created_at, AccountMembership.id)
+        .limit(1)
+        .with_for_update()
+    )
+
+    if operator is None:
+        next_offer_at = min(
+            now + timedelta(seconds=escalation.offer_timeout_seconds),
+            escalation.sla_deadline,
+        )
+    else:
+        session.add(
+            DialogOperatorAssignment(
+                account_id=account_id,
+                project_id=project_id,
+                session_id=session_id,
+                membership_id=operator.id,
+            )
+        )
+        escalation.assignee_membership_id = operator.id
+        escalation.offer_count += 1
+        escalation.offer_expires_at = min(
+            now + timedelta(seconds=escalation.offer_timeout_seconds),
+            escalation.sla_deadline,
+        )
+        escalation.offered_membership_ids = [
+            *escalation.offered_membership_ids,
+            operator.id,
+        ]
+        dialog.version += 1
+        _audit(
+            session,
+            account_id=account_id,
+            project_id=project_id,
+            system_actor="dialog_escalation_router",
+            action="escalation.offer_made",
+            entity_type="escalation",
+            entity_id=escalation.id,
+            diff={"user_id": operator.user_id},
+        )
+        next_offer_at = escalation.offer_expires_at
+
+    escalation.offer_generation += 1
+    await session.flush()
+    return EscalationOfferTransition(
+        escalation,
+        dialog,
+        next_generation=escalation.offer_generation,
+        next_offer_at=next_offer_at,
+        notification=notification,
+    )
+
+
+async def accept_escalation_offer(
+    session: AsyncSession,
+    *,
+    account_id: str,
+    actor_user_id: str,
+    project_id: str,
+    session_id: str,
+    escalation_id: str,
+    now: datetime | None = None,
+) -> Escalation:
+    if not session.in_transaction():
+        raise RuntimeError("Escalation acceptance requires an active transaction")
+    await _lock_account(session, account_id)
+    dialog = await _lock_dialog_session(
+        session,
+        account_id=account_id,
+        project_id=project_id,
+        session_id=session_id,
+    )
+    if dialog.state != "active":
+        raise MembershipError("Cannot accept an escalation for a closed dialog")
+
+    membership = await session.scalar(
+        select(AccountMembership)
+        .where(
+            AccountMembership.account_id == account_id,
+            AccountMembership.user_id == actor_user_id,
+            AccountMembership.role == AccountRole.OPERATOR.value,
+            AccountMembership.status == AccessStatus.ACTIVE.value,
+        )
+        .with_for_update()
+    )
+    if membership is None:
+        raise AuthorizationError("Only active operators can accept escalation offers")
+    project_operator = await session.scalar(
+        select(ProjectOperator)
+        .where(
+            ProjectOperator.account_id == account_id,
+            ProjectOperator.project_id == project_id,
+            ProjectOperator.membership_id == membership.id,
+            ProjectOperator.status == AccessStatus.ACTIVE.value,
+        )
+        .with_for_update()
+    )
+    if project_operator is None:
+        raise AuthorizationError("Operator is not active on this project")
+
+    escalation = await session.scalar(
+        select(Escalation)
+        .where(
+            Escalation.id == escalation_id,
+            Escalation.account_id == account_id,
+            Escalation.project_id == project_id,
+            Escalation.session_id == session_id,
+            Escalation.status.in_(("open", "searching")),
+        )
+        .with_for_update()
+    )
+    if escalation is None:
+        raise LookupError("Open escalation not found")
+    if escalation.assignee_membership_id != membership.id:
+        raise MembershipError("Escalation offer is not assigned to this operator")
+    assignment = await session.scalar(
+        select(DialogOperatorAssignment)
+        .where(DialogOperatorAssignment.session_id == session_id)
+        .with_for_update()
+    )
+    if assignment is None or assignment.membership_id != membership.id:
+        raise MembershipError("Escalation offer assignment is inconsistent")
+    if escalation.offer_accepted_at is not None:
+        raise MembershipError("Escalation offer has already been accepted")
+    accepted_at = now or datetime.now(UTC)
+    if escalation.offer_expires_at is None or escalation.offer_expires_at <= accepted_at:
+        raise MembershipError("Escalation offer has expired")
+
+    escalation.offer_accepted_at = accepted_at
+    escalation.offer_expires_at = None
+    escalation.offer_generation += 1
+    dialog.version += 1
+    await session.flush()
+    _audit(
+        session,
+        account_id=account_id,
+        project_id=project_id,
+        actor_id=actor_user_id,
+        action="escalation.claimed",
+        entity_type="escalation",
+        entity_id=escalation.id,
+        diff={"user_id": actor_user_id},
+    )
+    return escalation
+
+
 async def resolve_open_escalation(
     session: AsyncSession,
     *,
@@ -1148,7 +1489,7 @@ async def resolve_open_escalation(
         )
         .with_for_update()
     )
-    if escalation is None or escalation.status != "open":
+    if escalation is None or escalation.status not in ("open", "searching", "missed"):
         raise MembershipError("Escalation is not open")
     operator = await _require_active_operator(session, account_id=account_id, user_id=actor_user_id)
     await _require_active_project_operator(

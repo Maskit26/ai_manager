@@ -19,6 +19,7 @@ from sqlalchemy import (
     inspect,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ai_seller_core.persistence.base import Base
@@ -47,6 +48,10 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "escalation.claimed": {"user_id"},
     "escalation.auto_assigned": {"user_id"},
     "escalation.resolved": {"user_id", "status"},
+    "escalation.offer_made": {"user_id"},
+    "escalation.offer_expired": {"user_id"},
+    "escalation.searching": {"status"},
+    "escalation.missed": {"status"},
     "project.deletion_requested": {"from_status", "to_status"},
     "project.created": {"to_status"},
     "project.updated": {"changed_fields"},
@@ -207,7 +212,18 @@ class Escalation(Base):
             "project_id",
             "session_id",
             unique=True,
-            postgresql_where=text("status = 'open'"),
+            postgresql_where=text("status IN ('open', 'searching')"),
+        ),
+        CheckConstraint(
+            "status IN ('open', 'searching', 'missed', 'resolved')",
+            name="ck_escalations_status",
+        ),
+        CheckConstraint("offer_count >= 0", name="ck_escalations_offer_count"),
+        CheckConstraint("offer_generation >= 0", name="ck_escalations_offer_generation"),
+        CheckConstraint("offer_timeout_seconds > 0", name="ck_escalations_offer_timeout"),
+        CheckConstraint(
+            "after_missed_action IN ('pause', 'resume_on_unmatched')",
+            name="ck_escalations_after_missed_action",
         ),
     )
 
@@ -220,6 +236,25 @@ class Escalation(Base):
     assignee_membership_id: Mapped[str | None] = mapped_column(String(36))
     sla_deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    offer_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    offer_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    offered_membership_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    offer_timeout_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=30, server_default="30"
+    )
+    offer_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    offer_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    search_notice_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    missed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    after_missed_action: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pause", server_default="pause"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

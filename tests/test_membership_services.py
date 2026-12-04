@@ -2,7 +2,7 @@ import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -34,7 +34,9 @@ from ai_seller_core.persistence.membership_service import (
     AccessStatus,
     AuthorizationError,
     MembershipError,
+    accept_escalation_offer,
     add_member,
+    advance_escalation_offer,
     assign_open_escalation_to_first_free_operator,
     assign_operator_to_dialog,
     assign_operator_to_project,
@@ -492,6 +494,130 @@ async def _add_open_escalation(
     return escalation
 
 
+def test_timed_escalation_offers_repeat_and_accept():
+    async def scenario(engine: AsyncEngine) -> None:
+        seed = await _seed_account(engine)
+        async with AsyncSession(engine) as session, session.begin():
+            project, dialog = await _add_dialog(session, seed.account_id)
+            membership = await session.scalar(
+                select(AccountMembership).where(
+                    AccountMembership.account_id == seed.account_id,
+                    AccountMembership.user_id == seed.operator_id,
+                )
+            )
+            assert membership is not None
+            session.add(
+                ProjectOperator(
+                    account_id=seed.account_id,
+                    project_id=project.id,
+                    membership_id=membership.id,
+                    status=AccessStatus.ACTIVE.value,
+                )
+            )
+            await session.flush()
+
+            now = datetime.now(UTC)
+            escalation = await _add_open_escalation(
+                session,
+                account_id=seed.account_id,
+                project_id=project.id,
+                session_id=dialog.id,
+            )
+            escalation.sla_deadline = now + timedelta(minutes=5)
+            escalation.offer_generation = 1
+
+            transition = await advance_escalation_offer(
+                session,
+                escalation_id=escalation.id,
+                expected_generation=1,
+                now=now,
+            )
+            assert escalation.offer_count == 1
+            assert escalation.assignee_membership_id == membership.id
+            assert transition.next_generation == 2
+
+            for generation, elapsed in ((2, 31), (3, 62)):
+                transition = await advance_escalation_offer(
+                    session,
+                    escalation_id=escalation.id,
+                    expected_generation=generation,
+                    now=now + timedelta(seconds=elapsed),
+                )
+                assert escalation.offer_count == generation
+                assert escalation.assignee_membership_id == membership.id
+
+            transition = await advance_escalation_offer(
+                session,
+                escalation_id=escalation.id,
+                expected_generation=4,
+                now=now + timedelta(seconds=93),
+            )
+            assert escalation.status == "searching"
+            assert escalation.offer_count == 4
+            assert transition.notification == "Поиск свободного оператора"
+            assert transition.next_generation == 5
+
+            transition = await advance_escalation_offer(
+                session,
+                escalation_id=escalation.id,
+                expected_generation=5,
+                now=now + timedelta(minutes=5),
+            )
+            assert transition.missed
+            assert escalation.status == "missed"
+            assert escalation.missed_at == now + timedelta(minutes=5)
+            assert dialog.automation_paused
+            assert transition.notification == "Все операторы заняты, обратитесь чуть позже"
+
+            second_dialog = DialogSession(
+                id=f"dialog-{uuid4().hex}",
+                project_id=project.id,
+                channel_id=dialog.channel_id,
+                customer_id=f"customer-{uuid4().hex}",
+                external_chat_id=f"chat-{uuid4().hex}",
+                release_id=dialog.release_id,
+                state="active",
+                version=0,
+            )
+            session.add(second_dialog)
+            await session.flush()
+            accepted_escalation = await _add_open_escalation(
+                session,
+                account_id=seed.account_id,
+                project_id=project.id,
+                session_id=second_dialog.id,
+            )
+            accepted_escalation.sla_deadline = now + timedelta(minutes=5)
+            accepted_escalation.offer_generation = 1
+            offer = await advance_escalation_offer(
+                session,
+                escalation_id=accepted_escalation.id,
+                expected_generation=1,
+                now=now,
+            )
+            accepted = await accept_escalation_offer(
+                session,
+                account_id=seed.account_id,
+                actor_user_id=seed.operator_id,
+                project_id=project.id,
+                session_id=second_dialog.id,
+                escalation_id=accepted_escalation.id,
+                now=now + timedelta(seconds=1),
+            )
+            assert accepted.offer_accepted_at == now + timedelta(seconds=1)
+            assert accepted.assignee_membership_id == membership.id
+            assert (
+                await advance_escalation_offer(
+                    session,
+                    escalation_id=accepted_escalation.id,
+                    expected_generation=offer.next_generation or 0,
+                    now=now + timedelta(seconds=31),
+                )
+            ).stale
+
+    _run_in_schema(scenario)
+
+
 def test_dialog_operator_access_and_assignment_are_account_scoped() -> None:
     async def scenario(engine: AsyncEngine) -> None:
         seed = await _seed_account(engine)
@@ -780,6 +906,7 @@ def test_open_escalation_route_claim_release_and_resolution() -> None:
                 actor_user_id=seed.operator_id,
                 escalation_id=second_escalation.id,
             )
+            third_escalation.status = "missed"
             claimed = await claim_open_escalation(
                 session,
                 account_id=seed.account_id,
@@ -787,6 +914,10 @@ def test_open_escalation_route_claim_release_and_resolution() -> None:
                 escalation_id=third_escalation.id,
             )
             assert claimed.assignee_membership_id == memberships[seed.operator_id].id
+            assert claimed.status == "missed"
+            assignment = await session.get(DialogOperatorAssignment, third_dialog.id)
+            assert assignment is not None
+            assert assignment.membership_id == memberships[seed.operator_id].id
             with pytest.raises(MembershipError, match="not open and unassigned"):
                 await claim_open_escalation(
                     session,

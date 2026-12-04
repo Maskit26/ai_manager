@@ -890,6 +890,14 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
         "viewport": {"x": 0, "y": 0, "zoom": 1},
     }
     config = {"prompt": "updated", "scenario_graph": _valid_scenario_graph()}
+    response_config = {
+        **config,
+        "response_settings": {
+            "operator_accept_timeout_seconds": 30,
+            "operator_search_window_minutes": 5,
+            "after_missed_action": "pause",
+        },
+    }
     draft = AgentDraft(
         project_id=project.id,
         agent_id=agent.id,
@@ -939,8 +947,9 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     preserved = _run(request({"config": config}, "layout-preserve"))
     assert preserved.status_code == 200
     assert preserved.json()["draft_layout"] == original_layout
-    assert preserved.json()["draft_config"] == config
+    assert preserved.json()["draft_config"] == response_config
     assert save_calls[0]["layout"] is None
+    assert save_calls[0]["config"] == config
     assert request_data[0]["layout"] is None
 
     cleared = _run(
@@ -948,8 +957,9 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     )
     assert cleared.status_code == 200
     assert cleared.json()["draft_layout"] == {}
-    assert cleared.json()["draft_config"] == config
+    assert cleared.json()["draft_config"] == response_config
     assert save_calls[1]["layout"] == {}
+    assert save_calls[1]["config"] == config
     assert request_data[1]["layout"] == {}
 
     async def load():
@@ -964,7 +974,7 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
 
     loaded = _run(load())
     assert loaded.status_code == 200
-    assert loaded.json()["draft_config"] == config
+    assert loaded.json()["draft_config"] == response_config
 
 
 def test_agent_draft_validate_route_checks_config_without_saving(

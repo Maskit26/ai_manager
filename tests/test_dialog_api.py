@@ -173,6 +173,15 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
             app.include_router(v1_router)
             assert "/api/v1/projects/{project_id}/dialogs" in app.openapi()["paths"]
             assert "/api/v1/dialogs/{dialog_id}/messages" in app.openapi()["paths"]
+            assert (
+                "/api/v1/dialogs/{dialog_id}/escalation/accept"
+                in app.openapi()["paths"]
+            )
+            assert (
+                "/api/v1/dialogs/{dialog_id}/escalations/{escalation_id}/claim"
+                in app.openapi()["paths"]
+            )
+            assert "/api/v1/projects/{project_id}/escalations" in app.openapi()["paths"]
 
             async def override_session():
                 async with session_factory() as session:

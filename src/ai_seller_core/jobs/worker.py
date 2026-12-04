@@ -11,12 +11,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_seller_core.core.config import Settings, get_settings
 from ai_seller_core.jobs.repository import claim_job
 from ai_seller_core.jobs.retry import retry_delay_seconds
+from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.base import SessionFactory
+from ai_seller_core.persistence.escalation_service import handoff_dialog_to_operator
 from ai_seller_core.persistence.models import (
+    AgentRelease,
     BackgroundJob,
     ChatMessage,
+    DialogSession,
+    InboxEvent,
     OutboxMessage,
+    Project,
 )
+from ai_seller_core.scenarios.config import ResponseSettings
 
 logger = logging.getLogger(__name__)
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
@@ -169,6 +176,13 @@ class Worker:
             job.lease_owner = None
             job.lease_until = None
             if job.attempts >= job.max_attempts:
+                if job.kind == "process_inbound_event":
+                    await self._escalate_dead_lettered_inbound_event(
+                        session,
+                        job=job,
+                        error_message=error_message,
+                        now=now,
+                    )
                 job.status = "dead_letter"
                 if job.kind == "deliver_outbox_message":
                     outbox_id = job.payload.get("outbox_id")
@@ -208,3 +222,111 @@ class Worker:
             else:
                 job.status = "retrying"
                 job.available_at = now + timedelta(seconds=retry_delay_seconds(job.attempts))
+
+    @staticmethod
+    async def _escalate_dead_lettered_inbound_event(
+        session: AsyncSession,
+        *,
+        job: BackgroundJob,
+        error_message: str,
+        now: datetime,
+    ) -> None:
+        event_id = job.payload.get("inbox_event_id")
+        if not isinstance(event_id, str):
+            logger.error(
+                "Dead-lettered inbound job has no inbox event id",
+                extra={"job_id": job.id},
+            )
+            return
+
+        event = await session.scalar(
+            select(InboxEvent)
+            .where(
+                InboxEvent.id == event_id,
+                InboxEvent.project_id == job.project_id,
+            )
+            .with_for_update()
+        )
+        if event is None or event.status in {"processed", "ignored"}:
+            logger.error(
+                "Dead-lettered inbound job has no pending inbox event",
+                extra={"job_id": job.id, "inbox_event_id": event_id},
+            )
+            return
+
+        event.status = "failed"
+        event.processed_at = now
+        event.last_error = error_message[:2000]
+        if event.session_id is None:
+            logger.warning(
+                "Dead-lettered inbound event has no dialog session to escalate",
+                extra={"job_id": job.id, "inbox_event_id": event.id},
+            )
+            return
+
+        dialog = await session.scalar(
+            select(DialogSession)
+            .where(
+                DialogSession.id == event.session_id,
+                DialogSession.project_id == job.project_id,
+            )
+            .with_for_update()
+        )
+        if dialog is None or dialog.state != "active":
+            logger.warning(
+                "Dead-lettered inbound event has no active dialog to escalate",
+                extra={"job_id": job.id, "inbox_event_id": event.id},
+            )
+            return
+
+        existing_escalation = await session.scalar(
+            select(Escalation)
+            .where(
+                Escalation.project_id == dialog.project_id,
+                Escalation.session_id == dialog.id,
+                Escalation.status.in_(("open", "searching", "missed")),
+            )
+            .with_for_update()
+        )
+        if existing_escalation is not None:
+            return
+
+        project = await session.get(Project, dialog.project_id)
+        release = await session.scalar(
+            select(AgentRelease).where(
+                AgentRelease.id == dialog.release_id,
+                AgentRelease.project_id == dialog.project_id,
+            )
+        )
+        if project is None or release is None:
+            logger.error(
+                "Could not load dialog configuration for terminal escalation",
+                extra={
+                    "job_id": job.id,
+                    "dialog_id": dialog.id,
+                    "project_found": project is not None,
+                    "release_found": release is not None,
+                },
+            )
+            return
+
+        response_settings = ResponseSettings.model_validate(
+            release.snapshot.get("response_settings") or {}
+        )
+        await handoff_dialog_to_operator(
+            session,
+            account_id=project.account_id,
+            project_id=dialog.project_id,
+            session_id=dialog.id,
+            reason="inbound_processing_failed",
+            summary="Inbound message processing exhausted all retry attempts.",
+            occurred_at=now,
+            operator_accept_timeout_seconds=(
+                response_settings.operator_accept_timeout_seconds
+            ),
+            operator_search_window_minutes=(
+                response_settings.operator_search_window_minutes
+            ),
+            after_missed_action=response_settings.after_missed_action,
+            correlation_id=event.correlation_id,
+        )

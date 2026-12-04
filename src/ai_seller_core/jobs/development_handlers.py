@@ -11,6 +11,10 @@ from ai_seller_core.jobs.delivery import (
     build_outbox_delivery_handler,
 )
 from ai_seller_core.jobs.dialog_write_handler import build_dialog_write_handler
+from ai_seller_core.jobs.escalation_offer_handler import (
+    build_escalation_accept_handler,
+    build_escalation_offer_handler,
+)
 from ai_seller_core.jobs.inbox_handler import (
     InboundCommand,
     build_inbound_event_handler,
@@ -112,9 +116,19 @@ def build_development_handlers(
         sender=outbox_sender,
         session_factory=session_factory,
     )
+    escalation_offer_handler = build_escalation_offer_handler(
+        worker_id=worker_id,
+        lease_seconds=lease_seconds,
+        session_factory=session_factory,
+    )
+    escalation_accept_handler = build_escalation_accept_handler(
+        session_factory=session_factory,
+    )
 
     return {
         "process_inbound_event": inbound_handler,
         "process_dialog_write": process_dialog_write,
+        "process_escalation_offer": escalation_offer_handler,
+        "process_escalation_accept": escalation_accept_handler,
         "deliver_outbox_message": outbox_delivery_handler,
     }

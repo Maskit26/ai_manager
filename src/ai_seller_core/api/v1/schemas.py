@@ -13,7 +13,12 @@ AGENT_CONFIG_JSON_V1_EXAMPLE: dict[str, Any] = {
     "model_settings": {"temperature": 0.2},
     "sales_rules": {},
     "functions": {},
-    "response_settings": {"unmatched_action": "handoff_to_operator"},
+    "response_settings": {
+        "unmatched_action": "handoff_to_operator",
+        "operator_accept_timeout_seconds": 30,
+        "operator_search_window_minutes": 5,
+        "after_missed_action": "pause",
+    },
     "scenario_graph": {
         "schema_version": 1,
         "groups": [{"id": "greetings", "name": "Greetings"}],
@@ -286,7 +291,10 @@ class AgentDraftUpdateRequest(BaseModel):
         description=(
             "Full agent configuration object. PATCH replaces the saved config; "
             "allowed keys are prompt, tone, model_settings, sales_rules, functions, "
-            "response_settings, and scenario_graph (JSON v1)."
+            "response_settings, and scenario_graph (JSON v1). "
+            "response_settings.operator_accept_timeout_seconds defaults to 30, "
+            "operator_search_window_minutes defaults to 5, and after_missed_action "
+            "defaults to pause."
         ),
         examples=[AGENT_CONFIG_JSON_V1_EXAMPLE],
     )
@@ -523,6 +531,33 @@ class DialogIngressAccepted(BaseModel):
 class DialogWriteAccepted(BaseModel):
     status: Literal["accepted"]
     job_id: str
+
+
+class EscalationClaimed(BaseModel):
+    status: Literal["claimed"]
+    escalation_id: str
+    dialog_id: str
+
+
+class EscalationRead(BaseModel):
+    id: str
+    dialog_id: str
+    project_id: str
+    reason: str
+    summary: str
+    assignee_membership_id: str | None
+    status: Literal["open", "searching", "missed", "resolved"]
+    sla_deadline: datetime | None
+    offer_count: int
+    offer_expires_at: datetime | None
+    missed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class EscalationListResponse(BaseModel):
+    items: list[EscalationRead]
+    next_cursor: str | None
 
     model_config = ConfigDict(
         extra="forbid",

@@ -665,6 +665,9 @@ class InboxEvent(Base):
     provider_event_id: Mapped[str] = mapped_column(String(200), nullable=False)
     event_type: Mapped[str] = mapped_column(String(80), nullable=False)
     normalized_event: Mapped[dict[str, Any]] = mapped_column(RedactedJSONB(), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(
+        String(100), ForeignKey("dialog_sessions.id", ondelete="SET NULL")
+    )
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="received")
     correlation_id: Mapped[str] = mapped_column(String(100), nullable=False)
     received_at: Mapped[datetime] = mapped_column(
@@ -811,6 +814,9 @@ class DialogSession(Base):
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_fence: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    automation_paused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

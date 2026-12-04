@@ -247,7 +247,16 @@ async def create_agent(db: AsyncSession, *, principal: Principal, project_id: st
     agent = Agent(project_id=project_id, status="draft")
     db.add(agent)
     await db.flush()
-    db.add(AgentDraft(project_id=project_id, agent_id=agent.id, config={}))
+    db.add(
+        AgentDraft(
+            project_id=project_id,
+            agent_id=agent.id,
+            config={
+                "response_settings": ResponseSettings()
+                .model_dump(exclude_none=True)
+            },
+        )
+    )
     await db.flush()
     return agent
 
@@ -347,7 +356,12 @@ async def publish_agent_release(
         project_id=project_id,
         agent_id=agent.id,
         version=(latest_version or 0) + 1,
-        snapshot=deepcopy(draft.config),
+        snapshot={
+            **deepcopy(draft.config),
+            "response_settings": ResponseSettings.model_validate(
+                draft.config.get("response_settings", {})
+            ).model_dump(exclude_none=True),
+        },
     )
     db.add(release)
     await db.flush()
