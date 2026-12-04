@@ -48,6 +48,8 @@ from ai_seller_core.persistence.models import (
     AgentDraft,
     AgentRelease,
     AgentSlot,
+    AgentTestMessage,
+    AgentTestSession,
     AuditLog,
     BackgroundJob,
     Channel,
@@ -71,6 +73,7 @@ from ai_seller_core.persistence.models import (
     User,
     UserIdentity,
 )
+from ai_seller_core.persistence.retention import purge_expired_test_sessions
 from ai_seller_core.persistence.scenario_template_service import (
     create_platform_template,
     create_platform_template_version,
@@ -1528,6 +1531,9 @@ def test_agent_release_lifecycle_postgresql() -> None:
             "response_settings": {
                 "format": "plain",
                 "unmatched_action": "handoff_to_operator",
+                "operator_accept_timeout_seconds": 30,
+                "operator_search_window_minutes": 5,
+                "after_missed_action": "pause",
             },
             "scenario_graph": {
                 "schema_version": 1,
@@ -1772,6 +1778,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert draft is not None
                     assert draft.layout == layout
+                    assert draft.revision == 2
                     await save_agent_draft(
                         db,
                         principal=principal,
@@ -1779,6 +1786,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         config=config_for(1),
                     )
                     assert draft.layout == layout
+                    assert draft.revision == 3
                     await save_agent_draft(
                         db,
                         principal=principal,
@@ -1787,6 +1795,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         layout={},
                     )
                     assert draft.layout == {}
+                    assert draft.revision == 4
                     await save_agent_draft(
                         db,
                         principal=principal,
@@ -1794,6 +1803,86 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         config=config_for(1),
                         layout=layout,
                     )
+                    assert draft.revision == 5
+
+                    retention_now = datetime.now(UTC)
+                    expired_test_session = AgentTestSession(
+                        id=str(uuid4()),
+                        project_id="agent-test-project",
+                        agent_id=agent.id,
+                        created_by_user_id=principal.user_id,
+                        current_run_id=str(uuid4()),
+                        last_activity_at=retention_now - timedelta(days=8),
+                    )
+                    db.add(expired_test_session)
+                    await db.flush()
+                    expired_test_message = AgentTestMessage(
+                        id=str(uuid4()),
+                        test_session_id=expired_test_session.id,
+                        run_id=expired_test_session.current_run_id,
+                        role="assistant",
+                        content="Test response",
+                        status="succeeded",
+                        draft_revision=draft.revision,
+                        created_at=retention_now - timedelta(days=8),
+                    )
+                    db.add(expired_test_message)
+                    await db.flush()
+                    assert (
+                        await purge_expired_test_sessions(db, now=retention_now) == 1
+                    )
+                    assert (
+                        await db.scalar(
+                            select(AgentTestSession.id).where(
+                                AgentTestSession.id == expired_test_session.id
+                            )
+                        )
+                        is None
+                    )
+                    assert (
+                        await db.scalar(
+                            select(AgentTestMessage.id).where(
+                                AgentTestMessage.id == expired_test_message.id
+                            )
+                        )
+                        is None
+                    )
+
+                    retained_test_session = AgentTestSession(
+                        id=str(uuid4()),
+                        project_id="agent-test-project",
+                        agent_id=agent.id,
+                        created_by_user_id=principal.user_id,
+                        current_run_id=str(uuid4()),
+                        last_activity_at=retention_now - timedelta(days=6),
+                    )
+                    db.add(retained_test_session)
+                    await db.flush()
+                    assert (
+                        await purge_expired_test_sessions(db, now=retention_now) == 0
+                    )
+                    assert (
+                        await db.scalar(
+                            select(AgentTestSession.id).where(
+                                AgentTestSession.id == retained_test_session.id
+                            )
+                        )
+                        == retained_test_session.id
+                    )
+
+                    with pytest.raises(IntegrityError):
+                        async with db.begin_nested():
+                            db.add(
+                                AgentTestSession(
+                                    id=str(uuid4()),
+                                    project_id="agent-test-project",
+                                    agent_id=agent.id,
+                                    created_by_user_id=principal.user_id,
+                                    current_run_id=str(uuid4()),
+                                )
+                            )
+                            await db.flush()
+
                     release_1 = await publish_agent_release(
                         db,
                         principal=principal,

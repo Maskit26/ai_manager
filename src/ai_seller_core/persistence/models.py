@@ -539,6 +539,7 @@ class AgentDraft(Base):
     __table_args__ = (
         CheckConstraint("jsonb_typeof(config) = 'object'", name="ck_agent_drafts_config_object"),
         CheckConstraint("jsonb_typeof(layout) = 'object'", name="ck_agent_drafts_layout_object"),
+        CheckConstraint("revision > 0", name="ck_agent_drafts_revision_positive"),
         ForeignKeyConstraint(
             ["project_id", "agent_id"],
             ["agents.project_id", "agents.id"],
@@ -549,6 +550,9 @@ class AgentDraft(Base):
 
     project_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     agent_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
     config: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     layout: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
@@ -558,6 +562,93 @@ class AgentDraft(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentTestSession(Base):
+    __tablename__ = "agent_test_sessions"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "agent_id",
+            "created_by_user_id",
+            name="uq_agent_test_sessions_project_agent_user",
+        ),
+        Index("ix_agent_test_sessions_last_activity_at", "last_activity_at"),
+        ForeignKeyConstraint(
+            ["project_id", "agent_id"],
+            ["agents.project_id", "agents.id"],
+            name="fk_agent_test_sessions_agent",
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_by_user_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("users.id", name="fk_agent_test_sessions_user", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    current_run_id: Mapped[str] = mapped_column(
+        String(36), nullable=False, default=new_id
+    )
+    is_paused: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    last_activity_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class AgentTestMessage(Base):
+    __tablename__ = "agent_test_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('user', 'assistant')",
+            name="ck_agent_test_messages_role",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'succeeded', 'failed')",
+            name="ck_agent_test_messages_status",
+        ),
+        CheckConstraint(
+            "(role = 'user' AND draft_revision IS NULL) OR "
+            "(role = 'assistant' AND draft_revision IS NOT NULL AND draft_revision > 0)",
+            name="ck_agent_test_messages_draft_revision",
+        ),
+        Index("ix_agent_test_messages_session_created", "test_session_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    test_session_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey(
+            "agent_test_sessions.id",
+            name="fk_agent_test_messages_session",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[str] = mapped_column(RedactedText, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default="pending"
+    )
+    draft_revision: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
 

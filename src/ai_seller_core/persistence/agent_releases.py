@@ -318,6 +318,7 @@ async def save_agent_draft(
         draft.config = deepcopy(config)
         if layout is not None:
             draft.layout = deepcopy(layout)
+        draft.revision += 1
     await db.flush()
     return draft
 

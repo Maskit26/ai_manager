@@ -6,12 +6,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence.catalog_models import CatalogImportError
 from ai_seller_core.persistence.models import (
+    AgentTestSession,
     AuditLog,
     DomainEvent,
     ProjectDeletionRequest,
 )
 
 RETENTION_LOCK_KEY = 0x41494D47524554
+TEST_SESSION_RETENTION_LOCK_KEY = RETENTION_LOCK_KEY + 1
+TEST_SESSION_RETENTION_DAYS = 7
 
 
 async def purge_expired_activity(
@@ -66,3 +69,24 @@ async def purge_expired_activity(
         audit_result.rowcount or 0,
         import_errors_result.rowcount or 0,
     )
+
+
+async def purge_expired_test_sessions(
+    session: AsyncSession,
+    *,
+    now: datetime | None = None,
+) -> int:
+    lock_acquired = await session.scalar(
+        text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
+        {"lock_key": TEST_SESSION_RETENTION_LOCK_KEY},
+    )
+    if not lock_acquired:
+        return 0
+
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=TEST_SESSION_RETENTION_DAYS)
+    result = await session.execute(
+        delete(AgentTestSession)
+        .where(AgentTestSession.last_activity_at < cutoff)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount or 0

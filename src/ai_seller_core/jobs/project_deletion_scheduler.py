@@ -14,7 +14,10 @@ from ai_seller_core.persistence.project_deletion import (
     QdrantProjectVectorStore,
     purge_due_project_deletions,
 )
-from ai_seller_core.persistence.retention import purge_expired_activity
+from ai_seller_core.persistence.retention import (
+    purge_expired_activity,
+    purge_expired_test_sessions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +53,15 @@ async def run_once() -> tuple[int, tuple[int, int, int]]:
                     )
                 async with session.begin():
                     expired_activity = await purge_expired_activity(session)
+                    expired_test_sessions = await purge_expired_test_sessions(session)
                     expired_idempotency = await purge_expired_idempotency_records(session)
                     logging.getLogger(__name__).info(
                         "Expired API idempotency records purged: %s",
                         expired_idempotency,
+                    )
+                    logging.getLogger(__name__).info(
+                        "Expired test sessions purged: %s",
+                        expired_test_sessions,
                     )
     logger.info(
         "Project deletion maintenance completed",
@@ -62,6 +70,7 @@ async def run_once() -> tuple[int, tuple[int, int, int]]:
             "domain_events_deleted": expired_activity[0],
             "audit_entries_deleted": expired_activity[1],
             "catalog_import_errors_deleted": expired_activity[2],
+            "test_sessions_deleted": expired_test_sessions,
         },
     )
     return purged_projects, expired_activity
