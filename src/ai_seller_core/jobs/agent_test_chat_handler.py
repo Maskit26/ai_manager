@@ -3,13 +3,14 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.runtime import InboundMessage
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.persistence.models import (
     AgentDraft,
+    AgentTestChatEvent,
     AgentTestMessage,
     AgentTestSession,
 )
@@ -18,6 +19,52 @@ logger = logging.getLogger(__name__)
 
 SessionFactory = Callable[[], AsyncSession]
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def build_agent_test_chat_control_handler(
+    *, session_factory: SessionFactory
+) -> JobHandler:
+    async def process_test_chat_control(payload: dict[str, Any]) -> None:
+        action = payload.get("action")
+        test_session_id = payload.get("test_session_id")
+        if action not in {"restart", "pause", "resume"}:
+            raise ValueError("Unsupported test-chat control operation")
+        if not isinstance(test_session_id, str):
+            raise ValueError("Missing test-session identifier")
+        async with session_factory() as session, session.begin():
+            test_session = await session.scalar(
+                select(AgentTestSession)
+                .where(AgentTestSession.id == test_session_id)
+                .with_for_update()
+            )
+            if test_session is None:
+                return
+
+            if action == "restart":
+                next_run_id = payload.get("next_run_id")
+                if not isinstance(next_run_id, str):
+                    raise ValueError("Missing next test-chat run identifier")
+                await session.execute(
+                    delete(AgentTestMessage).where(
+                        AgentTestMessage.test_session_id == test_session.id,
+                        AgentTestMessage.run_id == test_session.current_run_id,
+                    )
+                )
+                test_session.current_run_id = next_run_id
+            elif action == "pause":
+                test_session.is_paused = True
+            else:
+                test_session.is_paused = False
+
+            test_session.last_activity_at = func.now()
+            session.add(
+                AgentTestChatEvent(
+                    test_session_id=test_session.id,
+                    event_type="test.session.updated",
+                )
+            )
+
+    return process_test_chat_control
 
 
 def build_agent_test_chat_handler(
@@ -64,11 +111,23 @@ def build_agent_test_chat_handler(
             if draft is None:
                 user_message.status = "failed"
                 user_message.failure_code = "agent_draft_not_found"
+                session.add(
+                    AgentTestChatEvent(
+                        test_session_id=test_session.id,
+                        event_type="test.session.updated",
+                    )
+                )
                 return
             if draft.revision != expected_draft_revision:
                 user_message.status = "failed"
                 user_message.failure_code = "draft_revision_changed"
                 test_session.last_activity_at = func.now()
+                session.add(
+                    AgentTestChatEvent(
+                        test_session_id=test_session.id,
+                        event_type="test.session.updated",
+                    )
+                )
                 return
 
             previous_messages = (
@@ -110,21 +169,40 @@ def build_agent_test_chat_handler(
                 user_message.status = "failed"
                 user_message.failure_code = "scenario_runtime_failed"
                 test_session.last_activity_at = func.now()
+                session.add(
+                    AgentTestChatEvent(
+                        test_session_id=test_session.id,
+                        event_type="test.session.updated",
+                    )
+                )
                 return
 
             user_message.status = "succeeded"
             if result.outbound_texts or result.handoff_reason is not None:
+                assistant_message = AgentTestMessage(
+                    test_session_id=test_session.id,
+                    run_id=run_id,
+                    role="assistant",
+                    content="\n".join(result.outbound_texts),
+                    status="succeeded",
+                    draft_revision=draft.revision,
+                    handoff_preview_reason=result.handoff_reason,
+                )
+                session.add(assistant_message)
+                await session.flush()
                 session.add(
-                    AgentTestMessage(
+                    AgentTestChatEvent(
                         test_session_id=test_session.id,
-                        run_id=run_id,
-                        role="assistant",
-                        content="\n".join(result.outbound_texts),
-                        status="succeeded",
-                        draft_revision=draft.revision,
-                        handoff_preview_reason=result.handoff_reason,
+                        event_type="test.message.created",
+                        message_id=assistant_message.id,
                     )
                 )
             test_session.last_activity_at = func.now()
+            session.add(
+                AgentTestChatEvent(
+                    test_session_id=test_session.id,
+                    event_type="test.session.updated",
+                )
+            )
 
     return process_test_chat_message

@@ -255,15 +255,25 @@ Backend сам вычисляет scopes по актуальной роли пр
 
 ### Статус операции
 
-Предлагаемый endpoint:
+Endpoint статуса фоновой операции:
 
 ```http
 GET /api/v1/operations/{operation_id}
 ```
 
-Он синхронно возвращает публичный статус фоновой операции и безопасное для клиента описание ошибки. Внутренние job payload и stack traces не раскрываются.
+Endpoint требует Bearer JWT со scope `agents:read` и доступ к проекту операции (`ProjectPermission.READ`). Ответ:
 
-Предлагаемые публичные статусы: `queued`, `processing`, `succeeded`, `failed`. Их соответствие внутренним статусам `background_jobs` — TBD.
+```json
+{
+  "operation_id": "uuid",
+  "status": "queued",
+  "created_at": "2026-12-04T12:00:00Z",
+  "updated_at": "2026-12-04T12:00:00Z",
+  "error": null
+}
+```
+
+Публичные статусы маппятся из `background_jobs`: `pending`/`retrying` → `queued`, `processing` → `processing`, `completed` → `succeeded`, `dead_letter` → `failed`. Для `failed` возвращается безопасная ошибка `{ "code": "operation_failed", "message": "The operation failed." }`; внутренние job payload, `last_error` и stack traces не раскрываются. Неизвестный operation ID возвращает `404 operation_not_found`; неизвестный внутренний статус — `500 operation_status_unavailable`.
 
 ## 6. Диалоги, сообщения и входящие события
 
@@ -494,6 +504,8 @@ GET /api/v1/ws
 | `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/pause` | Приостановить тестовый прогон |
 | `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/resume` | Возобновить тестовый прогон |
 
+Чтение test-chat и статуса операций требует `agents:read` и проектного доступа `READ`; создание, отправка, редактирование, restart, pause и resume требуют `agents:write` и проектного доступа `MANAGE`. По текущей access policy эти права на проект доступны `owner`/`admin`. Все изменяющие операции требуют `Idempotency-Key` длиной 1–200 символов. Send/edit возвращают `{ "status": "accepted", "operation_id": "uuid", "message_id": "uuid" }`; restart/pause/resume возвращают `{ "status": "accepted", "operation_id": "uuid" }`.
+
 Для endpoints чтения требуется `agents:read`, для создания/изменения/управления чатом — `agents:write` и доступ к проекту. На пользователя, проект и агента допускается один текущий тестовый чат. `GET test-sessions/current` возвращает `200 OK` и данные текущего чата либо `404 test_session_not_found`, если чат ещё не создан или удалён по retention. `POST test-sessions` создаёт его и возвращает `201 Created` с `test_session_id`, `current_run_id`, `status`, `is_paused` и `last_activity_at`; если текущий чат уже существует, возвращается `409 test_session_exists`, после чего клиент получает его через `GET test-sessions/current`. `GET test-sessions/{id}` возвращает состояние чата, `current_run_id`, `is_paused` и `last_activity_at`.
 
 `GET .../messages` возвращает `{items, next_cursor}`. Элемент `items` содержит `message_id`, `run_id`, `role` (`user` или `assistant`), `content`, `created_at`, `status` и необязательный `failure_code`; ответ агента также содержит `draft_revision`, использованную для его генерации. Для ответа с handoff-preview элемент содержит `handoff_preview: {"reason": "<reason>"}`; это не создаёт запись в production `escalations`, назначение оператора или Outbox-сообщение. Ветки и архив редакций отсутствуют. На текущем этапе DTO не содержит фиктивных LLM-токенов, стоимости или retrieval-метаданных.
@@ -502,9 +514,11 @@ GET /api/v1/ws
 
 В Части 5 `ScenarioRuntime` получает предшествующую `history`, однако доступные детерминированные сценарии сопоставляют текущий текст и не обязаны формировать ответ с учётом истории. В Части 6 LLM runtime обязан использовать переданную history; при редактировании в неё входят только завершённые ходы до изменяемого сообщения, без удалённого сообщения и его прежнего ответа. Проверка должна подтвердить контекстно-зависимый ответ, который не ведёт себя как первый ход нового чата.
 
-`POST .../restart` («Новый чат») возвращает `202 Accepted` с `operation_id`; успешное завершение операции удаляет текущие сообщения и состояние контекста, создаёт пустой текущий прогон на актуальном draft и не архивирует предыдущий. Результат содержит новый `current_run_id`; операции старого прогона не могут дописать в него сообщения. Pause/resume также возвращают `202` с `operation_id`. Все изменяющие запросы требуют `Idempotency-Key`.
+`POST .../restart` («Новый чат»), `/pause` и `/resume` возвращают `202 Accepted` с `operation_id`; фактическое изменение текущего прогона или состояния выполняется durable job. Пока restart ожидает выполнения, новые send/edit отклоняются с `409 test_chat_operation_pending`; уже поставленные операции старого прогона не могут записать результат в новый прогон. Pause действует после обработки соответствующей job; пока pause ожидает выполнения, новые send/edit отклоняются с `409 test_session_paused`. Уже принятые до паузы сообщения могут завершиться. На паузе send/edit отклоняются без создания сообщения или фоновой задачи. Restart удаляет сообщения текущего прогона, создаёт новый пустой `current_run_id` на актуальном draft и не архивирует предыдущий; если чат был paused, он остаётся paused. Resume снимает паузу после выполнения job.
 
-Изменения тестового чата публикуются через tenant- и project-scoped WebSocket-события: `test.session.updated` (`test_session_id`, `current_run_id`, `status`, `is_paused`, `last_activity_at`), `test.message.created` (идентификатор и DTO сообщения, включая `draft_revision` для ответа агента) и `test.operation.updated` (`test_session_id`, `operation_id`, публичный статус и безопасная ошибка). Статусы операции: `queued`, `processing`, `succeeded`, `failed`. Подписка проверяет доступ к проекту и `agents:read`; тестовые события не публикуются как production-события диалогов.
+Изменения тестового чата публикуются через WebSocket как envelope `{ "type": "<event>", "event_id": "uuid", "occurred_at": "timestamp", "data": {...} }`: `test.session.updated` (`test_session_id`, `current_run_id`, `status`, `is_paused`, `last_activity_at`), `test.message.created` (`test_session_id`, `message` — DTO сообщения, включая `draft_revision` для ответа агента) и `test.operation.updated` (`test_session_id`, `operation_id`, публичный статус, безопасная ошибка). Статусы операции: `queued`, `processing`, `succeeded`, `failed`. События фиксируются в отдельном durable outbox, а poller доставляет их только активным `owner`/`admin` аккаунта с `agents:read` и доступом READ к проекту; получатели проверяются при каждой доставке. Ticket для WebSocket выдаётся через `POST /api/v1/realtime/tickets`, хранится в БД только как хэш и одноразово используется в течение 60 секунд. Test-chat события не публикуются как production-события диалогов; HTTP API остаётся источником актуального состояния.
+
+Ошибки test-chat: `404 test_session_not_found`, `404 test_message_not_found`, `404 operation_not_found`; `409 test_session_exists`, `409 test_session_paused`, `409 test_chat_operation_pending`, `409 test_message_not_editable`; `422 invalid_agent_config`; `500 operation_status_unavailable`. Ошибки возвращаются в общем формате `{ "error": { "code", "message", "request_id", "details?" } }`; внутренние ошибки worker и payload не раскрываются.
 
 Test sessions/messages изолированы от production `chat_sessions`, покупателей, лидов, каналов, `escalations` и Outbox. Сообщения и контекст текущего чата сохраняются в БД между перезагрузками, но удаляются при «Новом чате» или после 7 дней без пользовательской активности; чтение и polling не продлевают срок. Тестовые операции, включая текстовые payload фоновых задач, удаляются вместе с истёкшей тестовой сессией; глобальное 30-дневное хранение idempotency не должно сохранять текст переписки. Чтение сессии и сообщений синхронно; отправка/редактирование, restart, pause и resume фиксируются как durable jobs. Часть 5 поддерживает текстовые сообщения и текущие детерминированные узлы; API-поддержка media/voice добавляется в Части 9. Метаданные токенов/стоимости добавляются в Части 6, retrieval-метаданные — в Части 8; до этого API не возвращает фиктивные значения.
 

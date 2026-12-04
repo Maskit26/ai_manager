@@ -1,7 +1,7 @@
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -27,8 +27,10 @@ from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import (
     Agent,
     AgentDraft,
+    AgentTestChatEvent,
     AgentTestMessage,
     AgentTestSession,
+    BackgroundJob,
 )
 
 
@@ -74,6 +76,11 @@ class TestChatOperationAccepted(BaseModel):
     status: Literal["accepted"] = "accepted"
     operation_id: UUID
     message_id: UUID
+
+
+class TestChatControlOperationAccepted(BaseModel):
+    status: Literal["accepted"] = "accepted"
+    operation_id: UUID
 
 
 router = APIRouter(
@@ -192,9 +199,101 @@ async def _queue_message(
         idempotency_key=f"agent-test-chat:{message.id}",
         correlation_id=message.id,
     )
+    session.add(
+        AgentTestChatEvent(
+            test_session_id=test_session.id,
+            event_type="test.operation.updated",
+            operation_id=job.id,
+            status="queued",
+        )
+    )
     return TestChatOperationAccepted(
         operation_id=job.id,
         message_id=message.id,
+    )
+
+
+async def _queue_control_operation(
+    session: AsyncSession,
+    *,
+    test_session: AgentTestSession,
+    action: Literal["restart", "pause", "resume"],
+    next_run_id: str | None,
+) -> UUID:
+    payload: dict[str, str] = {
+        "test_session_id": test_session.id,
+        "action": action,
+        "current_run_id": test_session.current_run_id,
+    }
+    if next_run_id is not None:
+        payload["next_run_id"] = next_run_id
+    job = await enqueue_job(
+        session,
+        project_id=test_session.project_id,
+        queue="inbound_dialog",
+        kind="process_agent_test_chat_control",
+        payload=payload,
+        idempotency_key=f"agent-test-chat-control:{uuid4()}",
+        correlation_id=test_session.id,
+    )
+    session.add(
+        AgentTestChatEvent(
+            test_session_id=test_session.id,
+            event_type="test.operation.updated",
+            operation_id=job.id,
+            status="queued",
+        )
+    )
+    return UUID(job.id)
+
+
+async def _pending_control_actions(
+    session: AsyncSession,
+    *,
+    test_session: AgentTestSession,
+) -> set[str]:
+    jobs = (
+        await session.scalars(
+            select(BackgroundJob).where(
+                BackgroundJob.project_id == test_session.project_id,
+                BackgroundJob.kind == "process_agent_test_chat_control",
+                BackgroundJob.status.in_(("pending", "retrying", "processing")),
+            )
+        )
+    ).all()
+    actions: set[str] = set()
+    for job in jobs:
+        if job.payload.get("test_session_id") != test_session.id:
+            continue
+        action = job.payload.get("action")
+        if isinstance(action, str):
+            actions.add(action)
+    return actions
+
+
+def _record_session_updated(
+    session: AsyncSession,
+    test_session: AgentTestSession,
+) -> None:
+    session.add(
+        AgentTestChatEvent(
+            test_session_id=test_session.id,
+            event_type="test.session.updated",
+        )
+    )
+
+
+def _record_message_created(
+    session: AsyncSession,
+    test_session: AgentTestSession,
+    message: AgentTestMessage,
+) -> None:
+    session.add(
+        AgentTestChatEvent(
+            test_session_id=test_session.id,
+            event_type="test.message.created",
+            message_id=message.id,
+        )
     )
 
 
@@ -273,6 +372,7 @@ async def create_test_chat(
         )
         session.add(test_session)
         await session.flush()
+        _record_session_updated(session, test_session)
         return _session_response(test_session)
 
     response_data = await _execute_test_chat_write(
@@ -419,6 +519,22 @@ async def send_test_chat_message(
                 code="test_session_paused",
                 message="The test chat is paused",
             )
+        pending_actions = await _pending_control_actions(
+            session,
+            test_session=test_session,
+        )
+        if "pause" in pending_actions:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_session_paused",
+                message="The test chat is pausing",
+            )
+        if "restart" in pending_actions:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_chat_operation_pending",
+                message="A test-chat operation is already pending",
+            )
         latest_message = await session.scalar(
             select(AgentTestMessage)
             .where(AgentTestMessage.test_session_id == test_session.id)
@@ -451,6 +567,8 @@ async def send_test_chat_message(
         session.add(message)
         await session.flush()
         test_session.last_activity_at = func.now()
+        _record_message_created(session, test_session, message)
+        _record_session_updated(session, test_session)
         accepted = await _queue_message(
             session,
             test_session=test_session,
@@ -507,6 +625,22 @@ async def edit_last_test_chat_message(
                 status_code=409,
                 code="test_session_paused",
                 message="The test chat is paused",
+            )
+        pending_actions = await _pending_control_actions(
+            session,
+            test_session=test_session,
+        )
+        if "pause" in pending_actions:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_session_paused",
+                message="The test chat is pausing",
+            )
+        if "restart" in pending_actions:
+            raise AgentTestChatApiError(
+                status_code=409,
+                code="test_chat_operation_pending",
+                message="A test-chat operation is already pending",
             )
         draft = await _validate_current_draft(
             session,
@@ -581,6 +715,8 @@ async def edit_last_test_chat_message(
         session.add(replacement)
         await session.flush()
         test_session.last_activity_at = func.now()
+        _record_message_created(session, test_session, replacement)
+        _record_session_updated(session, test_session)
         accepted = await _queue_message(
             session,
             test_session=test_session,
@@ -603,3 +739,120 @@ async def edit_last_test_chat_message(
         action=action,
     )
     return TestChatOperationAccepted.model_validate(response_data)
+
+
+async def _control_test_chat(
+    *,
+    project_id: UUID,
+    test_session_id: UUID,
+    action_name: Literal["restart", "pause", "resume"],
+    principal: AgentWriter,
+    session: AsyncSession,
+    idempotency_key: str,
+) -> TestChatControlOperationAccepted:
+    async def action() -> dict[str, Any]:
+        await _require_project_manager(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+        test_session = await _load_test_session(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            test_session_id=str(test_session_id),
+            for_update=True,
+        )
+        next_run_id = str(uuid4()) if action_name == "restart" else None
+        operation_id = await _queue_control_operation(
+            session,
+            test_session=test_session,
+            action=action_name,
+            next_run_id=next_run_id,
+        )
+        return TestChatControlOperationAccepted(
+            operation_id=operation_id,
+        ).model_dump(mode="json")
+
+    response_data = await _execute_test_chat_write(
+        session,
+        principal=principal,
+        operation=f"agents.test_chat.{action_name}:{test_session_id}",
+        idempotency_key=idempotency_key,
+        request_data={
+            "project_id": str(project_id),
+            "test_session_id": str(test_session_id),
+            "action": action_name,
+        },
+        action=action,
+    )
+    return TestChatControlOperationAccepted.model_validate(response_data)
+
+
+@router.post(
+    "/{test_session_id}/restart",
+    response_model=TestChatControlOperationAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Start a new isolated test chat",
+)
+async def restart_test_chat(
+    project_id: UUID,
+    test_session_id: UUID,
+    principal: AgentWriter,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> TestChatControlOperationAccepted:
+    return await _control_test_chat(
+        project_id=project_id,
+        test_session_id=test_session_id,
+        action_name="restart",
+        principal=principal,
+        session=session,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post(
+    "/{test_session_id}/pause",
+    response_model=TestChatControlOperationAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Pause the isolated test chat",
+)
+async def pause_test_chat(
+    project_id: UUID,
+    test_session_id: UUID,
+    principal: AgentWriter,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> TestChatControlOperationAccepted:
+    return await _control_test_chat(
+        project_id=project_id,
+        test_session_id=test_session_id,
+        action_name="pause",
+        principal=principal,
+        session=session,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post(
+    "/{test_session_id}/resume",
+    response_model=TestChatControlOperationAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Resume the isolated test chat",
+)
+async def resume_test_chat(
+    project_id: UUID,
+    test_session_id: UUID,
+    principal: AgentWriter,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> TestChatControlOperationAccepted:
+    return await _control_test_chat(
+        project_id=project_id,
+        test_session_id=test_session_id,
+        action_name="resume",
+        principal=principal,
+        session=session,
+        idempotency_key=idempotency_key,
+    )

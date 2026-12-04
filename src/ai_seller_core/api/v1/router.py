@@ -7,6 +7,7 @@ from ai_seller_core.api.v1.channels import router as channels_router
 from ai_seller_core.api.v1.dialogs import router as dialogs_router
 from ai_seller_core.api.v1.members import router as members_router
 from ai_seller_core.api.v1.onboarding import router as onboarding_router
+from ai_seller_core.api.v1.operations import router as operations_router
 from ai_seller_core.api.v1.projects import router as projects_router
 from ai_seller_core.api.v1.realtime import router as realtime_router
 from ai_seller_core.api.v1.scenario_templates import router as scenario_templates_router
@@ -25,6 +26,7 @@ router.include_router(onboarding_router)
 router.include_router(projects_router)
 router.include_router(agents_router)
 router.include_router(test_chats_router)
+router.include_router(operations_router)
 router.include_router(dialogs_router)
 router.include_router(realtime_router)
 router.include_router(billing_router)

@@ -733,6 +733,75 @@ class BackgroundJob(Base):
     )
 
 
+class AgentTestChatEvent(Base):
+    __tablename__ = "agent_test_chat_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN "
+            "('test.session.updated', 'test.message.created', "
+            "'test.operation.updated')",
+            name="ck_agent_test_chat_events_type",
+        ),
+        CheckConstraint(
+            "(event_type = 'test.session.updated' AND message_id IS NULL "
+            "AND operation_id IS NULL AND status IS NULL) OR "
+            "(event_type = 'test.message.created' AND message_id IS NOT NULL "
+            "AND operation_id IS NULL AND status IS NULL) OR "
+            "(event_type = 'test.operation.updated' AND message_id IS NULL "
+            "AND operation_id IS NOT NULL AND status IS NOT NULL)",
+            name="ck_agent_test_chat_events_payload",
+        ),
+        CheckConstraint(
+            "status IS NULL OR status IN "
+            "('queued', 'processing', 'succeeded', 'failed')",
+            name="ck_agent_test_chat_events_operation_status",
+        ),
+        Index(
+            "ix_agent_test_chat_events_created",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_agent_test_chat_events_session_created",
+            "test_session_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    test_session_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey(
+            "agent_test_sessions.id",
+            name="fk_agent_test_chat_events_session",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    message_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey(
+            "agent_test_messages.id",
+            name="fk_agent_test_chat_events_message",
+            ondelete="CASCADE",
+        ),
+    )
+    operation_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey(
+            "background_jobs.id",
+            name="fk_agent_test_chat_events_operation",
+            ondelete="CASCADE",
+        ),
+    )
+    status: Mapped[str | None] = mapped_column(String(24))
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class InboxEvent(Base):
     __tablename__ = "inbox"
     __table_args__ = (

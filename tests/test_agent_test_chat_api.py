@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -14,6 +15,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.error_handlers import register_exception_handlers
+from ai_seller_core.api.v1 import realtime as realtime_api
+from ai_seller_core.api.v1.realtime import RealtimeHub, RealtimePoller
 from ai_seller_core.api.v1.router import router as v1_router
 from ai_seller_core.core.config import Settings
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
@@ -23,8 +26,10 @@ from ai_seller_core.persistence.access_policy import AccountRole, Principal
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.models import (
     Account,
+    AccountMembership,
     Agent,
     AgentDraft,
+    AgentTestChatEvent,
     AgentTestMessage,
     BackgroundJob,
     ChatMessage,
@@ -33,6 +38,15 @@ from ai_seller_core.persistence.models import (
     Project,
     User,
 )
+
+
+class _MemoryWebSocket:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, object]] = []
+
+    async def send_json(self, message: dict[str, object]) -> None:
+        self.messages.append(message)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -117,6 +131,15 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 await session.execute(insert(Account).values(id=account_id, status="active"))
                 await session.execute(insert(User).values(id=user_id))
                 await session.execute(
+                    insert(AccountMembership).values(
+                        id=str(uuid4()),
+                        account_id=account_id,
+                        user_id=user_id,
+                        role="admin",
+                        status="active",
+                    )
+                )
+                await session.execute(
                     insert(Project).values(
                         id=project_id,
                         account_id=account_id,
@@ -159,7 +182,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 user_id=user_id,
                 account_id=account_id,
                 role=AccountRole.ADMIN,
-                scopes=frozenset({"agents:read", "agents:write"}),
+                scopes=frozenset({"agents:read", "agents:write", "dialogs:read"}),
             )
             app = FastAPI()
             register_exception_handlers(app)
@@ -171,6 +194,18 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
 
             app.dependency_overrides[get_session] = override_session
             app.dependency_overrides[get_current_principal] = lambda: principal
+            hub = RealtimeHub()
+            websocket = _MemoryWebSocket()
+            await hub.connect(str(account_id), str(user_id), websocket)
+            realtime_poller = RealtimePoller(
+                hub,
+                session_factory,
+                interval_seconds=0.01,
+            )
+            initial_event_cursor = datetime.now(UTC) - timedelta(days=1)
+            realtime_poller._event_cursor = initial_event_cursor
+            realtime_poller._outbox_cursor = initial_event_cursor
+            realtime_poller._test_chat_cursor = initial_event_cursor
 
             handlers = build_development_handlers(
                 worker_id="test-chat-worker",
@@ -226,6 +261,19 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 base_url="http://test",
             ) as client:
                 prefix = f"/api/v1/projects/{project_id}/agent/test-sessions"
+                ticket = await client.post("/api/v1/realtime/tickets")
+                assert ticket.status_code == 201
+                monkeypatch.setattr(
+                    realtime_api,
+                    "get_session_factory",
+                    lambda: session_factory,
+                )
+                identity = await realtime_api._consume_ticket(
+                    ticket.json()["ticket"]
+                )
+                assert identity == (str(account_id), str(user_id))
+                assert await realtime_api._has_realtime_access(*identity)
+
                 created = await client.post(
                     prefix,
                     headers={"Idempotency-Key": "create-test-chat"},
@@ -347,6 +395,99 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     "draft_revision_changed"
                 )
 
+                await realtime_poller.poll_once()
+
+                pause = await client.post(
+                    f"{prefix}/{test_session_id}/pause",
+                    headers={"Idempotency-Key": "pause-test-chat"},
+                )
+                assert pause.status_code == 202
+                pause_replay = await client.post(
+                    f"{prefix}/{test_session_id}/pause",
+                    headers={"Idempotency-Key": "pause-test-chat"},
+                )
+                assert pause_replay.status_code == 202
+                assert (
+                    pause_replay.json()["operation_id"]
+                    == pause.json()["operation_id"]
+                )
+                paused_send = await client.post(
+                    f"{prefix}/{test_session_id}/messages",
+                    json={"content": "blocked while paused"},
+                    headers={"Idempotency-Key": "send-while-paused"},
+                )
+                assert paused_send.status_code == 409
+                assert paused_send.json()["error"]["code"] == "test_session_paused"
+                await run_worker()
+                paused_state = await client.get(
+                    f"{prefix}/{test_session_id}"
+                )
+                assert paused_state.json()["is_paused"] is True
+                pause_operation = await client.get(
+                    f"/api/v1/operations/{pause.json()['operation_id']}"
+                )
+                assert pause_operation.status_code == 200
+                assert pause_operation.json()["status"] == "succeeded"
+
+                resume = await client.post(
+                    f"{prefix}/{test_session_id}/resume",
+                    headers={"Idempotency-Key": "resume-test-chat"},
+                )
+                assert resume.status_code == 202
+                await run_worker()
+                resumed_state = await client.get(
+                    f"{prefix}/{test_session_id}"
+                )
+                assert resumed_state.json()["is_paused"] is False
+                resume_operation = await client.get(
+                    f"/api/v1/operations/{resume.json()['operation_id']}"
+                )
+                assert resume_operation.json()["status"] == "succeeded"
+
+                pending_send = await client.post(
+                    f"{prefix}/{test_session_id}/messages",
+                    json={"content": "removed by new chat"},
+                    headers={"Idempotency-Key": "send-before-restart"},
+                )
+                assert pending_send.status_code == 202
+                old_run_id = resumed_state.json()["current_run_id"]
+                restart = await client.post(
+                    f"{prefix}/{test_session_id}/restart",
+                    headers={"Idempotency-Key": "restart-test-chat"},
+                )
+                assert restart.status_code == 202
+                blocked_during_restart = await client.post(
+                    f"{prefix}/{test_session_id}/messages",
+                    json={"content": "blocked during restart"},
+                    headers={"Idempotency-Key": "send-during-restart"},
+                )
+                assert blocked_during_restart.status_code == 409
+                assert blocked_during_restart.json()["error"]["code"] == (
+                    "test_chat_operation_pending"
+                )
+                await run_worker()
+                new_chat = await client.get(
+                    f"{prefix}/{test_session_id}/messages"
+                )
+                assert new_chat.json()["items"] == []
+                new_state = await client.get(f"{prefix}/{test_session_id}")
+                assert new_state.json()["current_run_id"] != old_run_id
+                restart_operation = await client.get(
+                    f"/api/v1/operations/{restart.json()['operation_id']}"
+                )
+                assert restart_operation.json()["status"] == "succeeded"
+
+                await realtime_poller.poll_once()
+                event_types = {event["type"] for event in websocket.messages}
+                assert "test.session.updated" in event_types
+                assert "test.message.created" in event_types
+                assert "test.operation.updated" in event_types
+                assert not any(
+                    event.get("data", {}).get("message", {}).get("content")
+                    == "removed by new chat"
+                    for event in websocket.messages
+                )
+
             async with session_factory() as session:
                 assert await session.scalar(
                     select(func.count()).select_from(DialogSession)
@@ -368,7 +509,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                         )
                     )
                 ).all()
-                assert len(job_payloads) == 6
+                assert len(job_payloads) == 7
                 assert all(
                     set(payload)
                     == {
@@ -386,13 +527,20 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     and                     "edited question" not in str(payload)
                     and "unmatched question" not in str(payload)
                     and "stale first question" not in str(payload)
+                    and "removed by new chat" not in str(payload)
                     for payload in job_payloads
                 )
                 assert (
                     await session.scalar(
                         select(func.count()).select_from(AgentTestMessage)
                     )
-                    == 7
+                    == 0
+                )
+                assert (
+                    await session.scalar(
+                        select(func.count()).select_from(AgentTestChatEvent)
+                    )
+                    > 0
                 )
         finally:
             await engine.dispose()

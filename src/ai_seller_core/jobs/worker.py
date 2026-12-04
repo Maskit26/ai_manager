@@ -16,6 +16,8 @@ from ai_seller_core.persistence.base import SessionFactory
 from ai_seller_core.persistence.escalation_service import handoff_dialog_to_operator
 from ai_seller_core.persistence.models import (
     AgentRelease,
+    AgentTestChatEvent,
+    AgentTestSession,
     BackgroundJob,
     ChatMessage,
     DialogSession,
@@ -79,12 +81,48 @@ class Worker:
 
     async def _claim(self) -> BackgroundJob | None:
         async with self.session_factory() as session, session.begin():
-            return await claim_job(
+            job = await claim_job(
                 session,
                 queue=self.queue,
                 worker_id=self.worker_id,
                 lease_seconds=self.settings.job_lease_seconds,
             )
+            if job is not None:
+                await self._record_test_chat_operation_event(
+                    session,
+                    job,
+                    status="processing",
+                )
+            return job
+
+    @staticmethod
+    async def _record_test_chat_operation_event(
+        session: AsyncSession,
+        job: BackgroundJob,
+        *,
+        status: str,
+    ) -> None:
+        if not job.kind.startswith("process_agent_test_chat_"):
+            return
+        test_session_id = job.payload.get("test_session_id")
+        if not isinstance(test_session_id, str):
+            return
+        session_exists = await session.scalar(
+            select(AgentTestSession.id).where(
+                AgentTestSession.id == test_session_id,
+            )
+        )
+        if session_exists is None:
+            return
+        session.add(
+            AgentTestChatEvent(
+                test_session_id=test_session_id,
+                event_type="test.operation.updated",
+                operation_id=job.id,
+                status=status,
+                error_code="operation_failed" if status == "failed" else None,
+            )
+        )
 
     async def _execute(self, job: BackgroundJob) -> None:
         handler = self.handlers.get(job.kind)
@@ -152,6 +190,11 @@ class Worker:
                 job.status = "completed"
                 job.lease_owner = None
                 job.lease_until = None
+                await self._record_test_chat_operation_event(
+                    session,
+                    job,
+                    status="succeeded",
+                )
 
     async def _fail(self, job_id: str, error_message: str) -> None:
         now = datetime.now(UTC)
@@ -184,6 +227,11 @@ class Worker:
                         now=now,
                     )
                 job.status = "dead_letter"
+                await self._record_test_chat_operation_event(
+                    session,
+                    job,
+                    status="failed",
+                )
                 if job.kind == "deliver_outbox_message":
                     outbox_id = job.payload.get("outbox_id")
                     if isinstance(outbox_id, str):
@@ -222,6 +270,11 @@ class Worker:
             else:
                 job.status = "retrying"
                 job.available_at = now + timedelta(seconds=retry_delay_seconds(job.attempts))
+                await self._record_test_chat_operation_event(
+                    session,
+                    job,
+                    status="queued",
+                )
 
     @staticmethod
     async def _escalate_dead_lettered_inbound_event(

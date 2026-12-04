@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.jobs.agent_test_chat_handler import (
+    build_agent_test_chat_control_handler,
     build_agent_test_chat_handler,
 )
 from ai_seller_core.jobs.delivery import build_outbox_delivery_handler
@@ -40,6 +41,9 @@ def build_production_handlers(
             lease_seconds=lease_seconds,
         ),
         "process_agent_test_chat_message": build_agent_test_chat_handler(
+            session_factory=session_factory,
+        ),
+        "process_agent_test_chat_control": build_agent_test_chat_control_handler(
             session_factory=session_factory,
         ),
         "process_dialog_write": build_dialog_write_handler(

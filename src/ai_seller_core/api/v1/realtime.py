@@ -21,10 +21,15 @@ from ai_seller_core.persistence.access_policy import AccountRole
 from ai_seller_core.persistence.base import get_session_factory
 from ai_seller_core.persistence.models import (
     AccountMembership,
+    AgentTestChatEvent,
+    AgentTestMessage,
+    AgentTestSession,
+    BackgroundJob,
     ChatMessage,
     DialogOperatorAssignment,
     DomainEvent,
     OutboxMessage,
+    Project,
     ProjectOperator,
     RealtimeTicket,
 )
@@ -53,8 +58,9 @@ def _token_hash(token: str) -> str:
     response_model=RealtimeTicketResponse,
     status_code=201,
     description=(
-        "Выдаёт оператору одноразовый ticket для WebSocket-подключения на 60 секунд. "
+        "Выдаёт одноразовый ticket для WebSocket-подключения на 60 секунд. "
         "Вход: Bearer JWT с правом чтения диалогов; тело и query-параметры не требуются. "
+        "Операторы с активным назначением и владельцы/администраторы аккаунта могут подключаться. "
         "Ответ 201: `ticket` и время его истечения `expires_at`; в БД хранится только хэш ticket."
     ),
 )
@@ -62,10 +68,14 @@ async def create_realtime_ticket(
     session: DatabaseSession,
     principal: DialogReader,
 ) -> RealtimeTicketResponse:
-    if principal.role != AccountRole.OPERATOR:
+    if principal.role not in {
+        AccountRole.OPERATOR,
+        AccountRole.OWNER,
+        AccountRole.ADMIN,
+    }:
         raise HTTPException(
             status_code=403,
-            detail="Realtime tickets are available to operators only",
+            detail="Realtime tickets are not available to this role",
         )
 
     now = datetime.now(UTC)
@@ -171,7 +181,13 @@ async def _consume_ticket(token: str) -> tuple[str, str] | None:
                 select(AccountMembership.id).where(
                     AccountMembership.account_id == ticket.account_id,
                     AccountMembership.user_id == ticket.user_id,
-                    AccountMembership.role == AccountRole.OPERATOR.value,
+                    AccountMembership.role.in_(
+                        (
+                            AccountRole.OPERATOR.value,
+                            AccountRole.OWNER.value,
+                            AccountRole.ADMIN.value,
+                        )
+                    ),
                     AccountMembership.status == "active",
                 )
             )
@@ -221,6 +237,23 @@ async def _has_active_assignment(account_id: str, user_id: str) -> bool:
     return assignment is not None
 
 
+async def _has_realtime_access(account_id: str, user_id: str) -> bool:
+    async with get_session_factory()() as session:
+        role = await session.scalar(
+            select(AccountMembership.role).where(
+                AccountMembership.account_id == account_id,
+                AccountMembership.user_id == user_id,
+                AccountMembership.status == "active",
+            )
+        )
+    if role in {AccountRole.OWNER.value, AccountRole.ADMIN.value}:
+        return True
+    return role == AccountRole.OPERATOR.value and await _has_active_assignment(
+        account_id,
+        user_id,
+    )
+
+
 def _realtime_event_id(event_type: str, source_id: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"ai-manager:realtime:{event_type}:{source_id}"))
 
@@ -265,8 +298,10 @@ class RealtimePoller:
         self._interval_seconds = interval_seconds
         self._event_cursor: datetime | None = None
         self._outbox_cursor: datetime | None = None
+        self._test_chat_cursor: datetime | None = None
         self._seen_events: dict[tuple[str, str, str], datetime] = {}
         self._seen_outbox_updates: dict[str, datetime] = {}
+        self._seen_test_chat_events: dict[tuple[str, str, str], datetime] = {}
 
     async def run(self) -> None:
         while True:
@@ -283,6 +318,7 @@ class RealtimePoller:
         initial_cursor = db_now - timedelta(seconds=EVENT_OVERLAP_SECONDS)
         self._event_cursor = initial_cursor
         self._outbox_cursor = initial_cursor
+        self._test_chat_cursor = initial_cursor
 
         while True:
             try:
@@ -296,8 +332,14 @@ class RealtimePoller:
         async with self._session_factory() as session:
             await self._poll_domain_events(session)
             await self._poll_outbox_updates(session)
+            await self._poll_test_chat_events(session)
         self._prune_seen(self._seen_events, now)
         self._prune_seen(self._seen_outbox_updates, now)
+        self._prune_seen(
+            self._seen_test_chat_events,
+            now,
+            retention=timedelta(days=8),
+        )
 
     async def _poll_domain_events(self, session: AsyncSession) -> None:
         if self._event_cursor is None:
@@ -489,12 +531,139 @@ class RealtimePoller:
                 },
             )
 
+    async def _poll_test_chat_events(self, session: AsyncSession) -> None:
+        if self._test_chat_cursor is None:
+            return
+        since = self._test_chat_cursor - timedelta(seconds=EVENT_OVERLAP_SECONDS)
+        rows = (
+            await session.execute(
+                select(
+                    AgentTestChatEvent,
+                    AgentTestSession,
+                    Project.account_id,
+                    AgentTestMessage,
+                    BackgroundJob,
+                )
+                .join(
+                    AgentTestSession,
+                    AgentTestSession.id == AgentTestChatEvent.test_session_id,
+                )
+                .join(Project, Project.id == AgentTestSession.project_id)
+                .outerjoin(
+                    AgentTestMessage,
+                    AgentTestMessage.id == AgentTestChatEvent.message_id,
+                )
+                .outerjoin(
+                    BackgroundJob,
+                    BackgroundJob.id == AgentTestChatEvent.operation_id,
+                )
+                .where(AgentTestChatEvent.created_at >= since)
+                .order_by(AgentTestChatEvent.created_at, AgentTestChatEvent.id)
+            )
+        ).all()
+        for event, test_session, account_id, test_message, operation in rows:
+            if self._test_chat_cursor < event.created_at:
+                self._test_chat_cursor = event.created_at
+            if event.event_type == "test.message.created" and test_message is None:
+                continue
+            if event.event_type == "test.operation.updated" and operation is None:
+                continue
+            memberships = (
+                await session.scalars(
+                    select(AccountMembership).where(
+                        AccountMembership.account_id == account_id,
+                        AccountMembership.role.in_(
+                            (AccountRole.OWNER.value, AccountRole.ADMIN.value)
+                        ),
+                        AccountMembership.status == "active",
+                    )
+                )
+            ).all()
+            message = self._test_chat_event_message(
+                event=event,
+                test_session=test_session,
+                test_message=test_message,
+            )
+            for membership in memberships:
+                key = (event.id, account_id, membership.user_id)
+                if key in self._seen_test_chat_events:
+                    continue
+                await self._hub.publish(
+                    account_id=account_id,
+                    user_id=membership.user_id,
+                    message=message,
+                    occurred_at=event.created_at,
+                )
+                self._seen_test_chat_events[key] = event.created_at
+
+    @staticmethod
+    def _test_chat_event_message(
+        *,
+        event: AgentTestChatEvent,
+        test_session: AgentTestSession,
+        test_message: AgentTestMessage | None,
+    ) -> dict[str, Any]:
+        occurred_at = event.created_at.isoformat()
+        if event.event_type == "test.session.updated":
+            data: dict[str, Any] = {
+                "test_session_id": test_session.id,
+                "current_run_id": test_session.current_run_id,
+                "status": "paused" if test_session.is_paused else "active",
+                "is_paused": test_session.is_paused,
+                "last_activity_at": test_session.last_activity_at.isoformat(),
+            }
+        elif event.event_type == "test.message.created":
+            if test_message is None:
+                raise ValueError("Test-chat message event has no message")
+            data = {
+                "test_session_id": test_session.id,
+                "message": {
+                    "message_id": test_message.id,
+                    "run_id": test_message.run_id,
+                    "role": test_message.role,
+                    "content": test_message.content,
+                    "created_at": test_message.created_at.isoformat(),
+                    "status": test_message.status,
+                    "draft_revision": test_message.draft_revision,
+                    "handoff_preview": (
+                        {"reason": test_message.handoff_preview_reason}
+                        if test_message.handoff_preview_reason is not None
+                        else None
+                    ),
+                    "failure_code": test_message.failure_code,
+                },
+            }
+        else:
+            data = {
+                "test_session_id": test_session.id,
+                "operation_id": event.operation_id,
+                "status": event.status,
+                "error": (
+                    {
+                        "code": event.error_code or "operation_failed",
+                        "message": "The operation failed.",
+                    }
+                    if event.status == "failed"
+                    else None
+                ),
+            }
+        return {
+            "type": event.event_type,
+            "event_id": _realtime_event_id(event.event_type, event.id),
+            "occurred_at": occurred_at,
+            "data": data,
+        }
+
     @staticmethod
     def _prune_seen(
         seen: dict[Hashable, datetime],
         now: datetime,
+        *,
+        retention: timedelta | None = None,
     ) -> None:
-        cutoff = now - timedelta(seconds=EVENT_DEDUPE_SECONDS)
+        cutoff = now - (
+            retention or timedelta(seconds=EVENT_DEDUPE_SECONDS)
+        )
         for key, occurred_at in tuple(seen.items()):
             if occurred_at < cutoff:
                 seen.pop(key, None)
@@ -530,18 +699,18 @@ async def _heartbeat_loop(
 
 @router.websocket("/ws")
 async def realtime_websocket(websocket: WebSocket) -> None:
-    """Realtime-события для диалогов, назначенных оператору.
+    """Realtime-события для доступных диалогов и изолированных тестовых чатов.
 
     Вход: query-параметр `ticket`, выданный через `/realtime/tickets`.
-    Выход: JSON-события `message.created`, `dialog.pool_updated`,
-    `message.delivery_updated` и `heartbeat`; на heartbeat клиент отвечает
-    `heartbeat_ack` с тем же `event_id`.
+    Операторы должны иметь активное назначение, владельцы/администраторы —
+    активное членство в аккаунте. Выход содержит production events, test-chat
+    events и `heartbeat`; на heartbeat клиент отвечает `heartbeat_ack`.
     """
     token = websocket.query_params.get("ticket", "")
     try:
         identity = await _consume_ticket(token)
-        if identity is not None and not await _has_active_assignment(*identity):
-            await websocket.close(code=4403, reason="no_active_dialog_assignment")
+        if identity is not None and not await _has_realtime_access(*identity):
+            await websocket.close(code=4403, reason="no_realtime_access")
             return
     except (RuntimeError, SQLAlchemyError):
         logger.exception("Could not validate realtime ticket")
