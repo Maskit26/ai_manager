@@ -457,6 +457,91 @@ class Project(Base):
     )
 
 
+class TenantSecret(Base):
+    __tablename__ = "tenant_secrets"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "provider", "name", name="uq_tenant_secrets_account_provider_name"
+        ),
+        CheckConstraint(
+            "value_format IN ('json', 'scalar')",
+            name="ck_tenant_secrets_value_format",
+        ),
+        Index("ix_tenant_secrets_account_provider", "account_id", "provider"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    account_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    encrypted_value: Mapped[str] = mapped_column(Text, nullable=False)
+    encryption_context: Mapped[str] = mapped_column(String(512), nullable=False)
+    value_format: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="json", server_default="json"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class DialogOperatorReadCursor(Base):
+    __tablename__ = "dialog_operator_read_cursors"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "account_id"],
+            ["projects.id", "projects.account_id"],
+            name="fk_dialog_operator_read_cursors_project_account",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "session_id"],
+            ["dialog_sessions.project_id", "dialog_sessions.id"],
+            name="fk_dialog_operator_read_cursors_dialog",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["membership_id", "account_id"],
+            ["account_memberships.id", "account_memberships.account_id"],
+            name="fk_dialog_operator_read_cursors_membership",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "membership_id",
+            "session_id",
+            name="uq_dialog_operator_read_cursors_membership_session",
+        ),
+        Index(
+            "ix_dialog_operator_read_cursors_project_dialog",
+            "project_id",
+            "session_id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    account_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    membership_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    last_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    last_read_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 class Channel(Base):
     __tablename__ = "channels"
     __table_args__ = (
@@ -472,6 +557,15 @@ class Channel(Base):
 
     project_id: Mapped[str] = mapped_column(String(100), nullable=False)
     channel_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    provider: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="max", server_default="max"
+    )
+    credential_secret_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("tenant_secrets.id", ondelete="SET NULL"), nullable=True
+    )
+    webhook_secret_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("tenant_secrets.id", ondelete="SET NULL"), nullable=True
+    )
     max_bot_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     max_bot_access_token_encrypted: Mapped[str | None] = mapped_column(
         Text,

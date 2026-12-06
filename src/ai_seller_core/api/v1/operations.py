@@ -6,14 +6,32 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from ai_seller_core.api.dependencies import AgentReader, DatabaseSession
+from ai_seller_core.api.dependencies import DatabaseSession, DialogReader
 from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
 from ai_seller_core.api.v1.test_chats import AgentTestChatApiError
-from ai_seller_core.persistence.access_policy import ProjectPermission
-from ai_seller_core.persistence.authorization_service import require_project_access
-from ai_seller_core.persistence.models import BackgroundJob
+from ai_seller_core.persistence.access_policy import (
+    AccountRole,
+    ProjectPermission,
+    can_access_project,
+)
+from ai_seller_core.persistence.authorization_service import (
+    has_assigned_dialog_access,
+    require_project_access,
+    require_project_belongs_to_account,
+)
+from ai_seller_core.persistence.membership_service import has_active_project_operator_access
+from ai_seller_core.persistence.models import BackgroundJob, OutboxMessage
 
 router = APIRouter(prefix="/operations", tags=["operations"], responses=COMMON_ERROR_RESPONSES)
+
+
+def _operation_not_found() -> AgentTestChatApiError:
+    return AgentTestChatApiError(
+        status_code=404,
+        code="operation_not_found",
+        message="Operation not found.",
+    )
+
 
 OperationStatus = Literal["queued", "processing", "succeeded", "failed"]
 
@@ -46,7 +64,7 @@ class OperationStatusRead(BaseModel):
 )
 async def get_operation_status(
     operation_id: UUID,
-    principal: AgentReader,
+    principal: DialogReader,
     session: DatabaseSession,
 ) -> OperationStatusRead:
     async with session.begin():
@@ -54,17 +72,57 @@ async def get_operation_status(
             select(BackgroundJob).where(BackgroundJob.id == str(operation_id))
         )
         if job is None:
-            raise AgentTestChatApiError(
-                status_code=404,
-                code="operation_not_found",
-                message="Operation not found.",
+            raise _operation_not_found()
+        if can_access_project(principal.role, ProjectPermission.READ):
+            await require_project_access(
+                session,
+                principal,
+                job.project_id,
+                permission=ProjectPermission.READ,
             )
-        await require_project_access(
-            session,
-            principal,
-            job.project_id,
-            permission=ProjectPermission.READ,
-        )
+        elif principal.role == AccountRole.OPERATOR:
+            payload = job.payload if isinstance(job.payload, dict) else {}
+            outbox_id = payload.get("outbox_id")
+            if job.kind != "deliver_outbox_message" or not isinstance(outbox_id, str):
+                raise _operation_not_found()
+            outbox_message = await session.scalar(
+                select(OutboxMessage).where(OutboxMessage.id == outbox_id)
+            )
+            if (
+                outbox_message is None
+                or outbox_message.session_id is None
+                or outbox_message.project_id != job.project_id
+            ):
+                raise _operation_not_found()
+            await require_project_belongs_to_account(
+                session,
+                account_id=principal.account_id,
+                project_id=outbox_message.project_id,
+            )
+            has_dialog_access = await has_assigned_dialog_access(
+                session,
+                account_id=principal.account_id,
+                project_id=outbox_message.project_id,
+                session_id=outbox_message.session_id,
+                user_id=principal.user_id,
+            )
+            requested_by_operator = (
+                payload.get("requested_by_user_id") == principal.user_id
+                and await has_active_project_operator_access(
+                    session,
+                    account_id=principal.account_id,
+                    project_id=outbox_message.project_id,
+                    user_id=principal.user_id,
+                )
+            )
+            if not has_dialog_access and not requested_by_operator:
+                raise _operation_not_found()
+        else:
+            raise AgentTestChatApiError(
+                status_code=403,
+                code="forbidden",
+                message="Project access denied.",
+            )
         public_status = _PUBLIC_OPERATION_STATUS.get(job.status)
         if public_status is None:
             raise AgentTestChatApiError(

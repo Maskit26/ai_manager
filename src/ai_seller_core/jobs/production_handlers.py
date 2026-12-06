@@ -10,7 +10,7 @@ from ai_seller_core.jobs.agent_test_chat_handler import (
     build_agent_test_chat_control_handler,
     build_agent_test_chat_handler,
 )
-from ai_seller_core.jobs.delivery import build_outbox_delivery_handler
+from ai_seller_core.jobs.delivery import ChannelSenderRegistry, build_outbox_delivery_handler
 from ai_seller_core.jobs.development_handlers import (
     ApiEventDecoder,
     IdentityMessageSanitizer,
@@ -60,9 +60,13 @@ def build_production_handlers(
             session_factory=session_factory,
         ),
         "deliver_outbox_message": build_outbox_delivery_handler(
-            sender=MaxChannelSender(
-                client=max_api_client,
-                session_factory=session_factory,
+            sender=ChannelSenderRegistry(
+                {
+                    "max": MaxChannelSender(
+                        client=max_api_client,
+                        session_factory=session_factory,
+                    )
+                }
             ),
             session_factory=session_factory,
         ),

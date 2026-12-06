@@ -12,6 +12,7 @@ from ai_seller_core.jobs.agent_test_chat_handler import (
 )
 from ai_seller_core.jobs.delivery import (
     ChannelSender,
+    ChannelSenderRegistry,
     build_outbox_delivery_handler,
 )
 from ai_seller_core.jobs.dialog_write_handler import build_dialog_write_handler
@@ -101,6 +102,8 @@ def build_development_handlers(
             client=max_api_client,
             session_factory=session_factory,
         )
+    if not isinstance(outbox_sender, ChannelSenderRegistry):
+        outbox_sender = ChannelSenderRegistry({"max": outbox_sender})
 
     inbound_handler = build_inbound_event_handler(
         worker_id=worker_id,

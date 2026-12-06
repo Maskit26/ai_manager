@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -22,6 +22,34 @@ class ChannelSender(Protocol):
         payload: dict[str, Any],
         idempotency_key: str,
     ) -> str: ...
+
+
+class ChannelSenderRegistry:
+    def __init__(self, senders: Mapping[str, ChannelSender]) -> None:
+        self._senders = dict(senders)
+
+    async def send(
+        self,
+        *,
+        project_id: str,
+        channel_id: str,
+        destination: str,
+        payload: dict[str, Any],
+        idempotency_key: str,
+    ) -> str:
+        provider, separator, _ = channel_id.partition(":")
+        sender = self._senders.get(provider) if separator else None
+        if sender is None:
+            raise DeliveryPermanentError(
+                f"No channel sender is registered for provider {provider!r}"
+            )
+        return await sender.send(
+            project_id=project_id,
+            channel_id=channel_id,
+            destination=destination,
+            payload=payload,
+            idempotency_key=idempotency_key,
+        )
 
 
 class DeliveryPolicy(Protocol):

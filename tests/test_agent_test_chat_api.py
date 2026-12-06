@@ -395,6 +395,20 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     "draft_revision_changed"
                 )
 
+                current_draft_message = await client.post(
+                    f"{prefix}/{test_session_id}/messages",
+                    json={"content": "second question"},
+                    headers={"Idempotency-Key": "send-current-draft"},
+                )
+                assert current_draft_message.status_code == 202
+                await run_worker()
+                transcript = await client.get(
+                    f"{prefix}/{test_session_id}/messages"
+                )
+                assert transcript.json()["items"][-1]["role"] == "assistant"
+                assert transcript.json()["items"][-1]["status"] == "succeeded"
+                assert transcript.json()["items"][-1]["draft_revision"] == 8
+
                 await realtime_poller.poll_once()
 
                 pause = await client.post(
@@ -509,7 +523,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                         )
                     )
                 ).all()
-                assert len(job_payloads) == 7
+                assert len(job_payloads) == 8
                 assert all(
                     set(payload)
                     == {
@@ -523,6 +537,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 )
                 assert all(
                     "first question" not in str(payload)
+                    and "second question" not in str(payload)
                     and "original question" not in str(payload)
                     and                     "edited question" not in str(payload)
                     and "unmatched question" not in str(payload)

@@ -300,12 +300,41 @@ def test_max_webhook_authentication_and_deduplication(
                     base_url="http://test",
                 ) as client:
                     connect_a_path = (
-                        f"/api/v1/projects/{project_a_id}/channels/max/connect"
+                        f"/api/v1/projects/{project_a_id}/channels/connect"
                     )
+                    saved_credentials = await client.put(
+                        f"/api/v1/projects/{project_a_id}/secrets",
+                        json={
+                            "provider": "max",
+                            "name": "max-primary",
+                            "values": {"bot_access_token": token_a},
+                        },
+                    )
+                    assert saved_credentials.status_code == 200
+                    credential_secret_id = saved_credentials.json()["id"]
+                    secret_metadata = await client.get(
+                        f"/api/v1/projects/{project_a_id}/secrets"
+                    )
+                    assert secret_metadata.status_code == 200
+                    metadata_items = secret_metadata.json()["items"]
+                    assert len(metadata_items) == 1
+                    assert {
+                        key: metadata_items[0][key]
+                        for key in ("id", "provider", "name")
+                    } == {
+                        "id": credential_secret_id,
+                        "provider": "max",
+                        "name": "max-primary",
+                    }
+                    assert "values" not in metadata_items[0]
+
                     failed_connect = await client.post(
                         connect_a_path,
                         headers={"Idempotency-Key": "connect-a-first"},
-                        json={"bot_access_token": token_a},
+                        json={
+                            "provider": "max",
+                            "credential_secret_id": credential_secret_id,
+                        },
                     )
                     assert failed_connect.status_code == 502
                     failed_secret = subscriptions[token_a]["secret"]
@@ -322,7 +351,10 @@ def test_max_webhook_authentication_and_deduplication(
                     response = await client.post(
                         connect_a_path,
                         headers={"Idempotency-Key": "connect-a-first"},
-                        json={"bot_access_token": token_a},
+                        json={
+                            "provider": "max",
+                            "credential_secret_id": credential_secret_id,
+                        },
                     )
                     assert response.status_code == 200
                     channel_a_id = response.json()["channel_id"]
@@ -340,7 +372,10 @@ def test_max_webhook_authentication_and_deduplication(
                     reconnect = await client.post(
                         connect_a_path,
                         headers={"Idempotency-Key": "connect-a-retry"},
-                        json={"bot_access_token": token_a},
+                        json={
+                            "provider": "max",
+                            "credential_secret_id": credential_secret_id,
+                        },
                     )
                     assert reconnect.status_code == 200
                     assert subscriptions[token_a]["secret"] == secret_a
@@ -349,7 +384,10 @@ def test_max_webhook_authentication_and_deduplication(
                     replayed_connect = await client.post(
                         connect_a_path,
                         headers={"Idempotency-Key": "connect-a-first"},
-                        json={"bot_access_token": token_a},
+                        json={
+                            "provider": "max",
+                            "credential_secret_id": credential_secret_id,
+                        },
                     )
                     assert replayed_connect.status_code == 200
                     assert len(subscription_calls) == calls_before_replay
@@ -371,6 +409,8 @@ def test_max_webhook_authentication_and_deduplication(
                         )
                     assert stored_channel is not None
                     assert stored_channel.max_bot_id == "99001"
+                    assert stored_channel.credential_secret_id == credential_secret_id
+                    assert stored_channel.webhook_secret_id is not None
                     assert stored_channel.max_webhook_registered_at is not None
                     assert stored_channel.max_bot_access_token_encrypted != token_a
                     assert decrypt_secret(

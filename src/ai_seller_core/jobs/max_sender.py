@@ -15,7 +15,8 @@ from ai_seller_core.jobs.delivery import (
     DeliveryRetryableError,
     DeliveryUnknownError,
 )
-from ai_seller_core.persistence.models import Channel
+from ai_seller_core.persistence.models import Channel, Project, TenantSecret
+from ai_seller_core.persistence.tenant_secret_service import decode_tenant_secret_values
 
 
 class MaxChannelSender:
@@ -49,20 +50,50 @@ class MaxChannelSender:
                     Channel.channel_id == channel_id,
                 )
             )
-        if channel is None or not channel.max_bot_access_token_encrypted:
+            secret = None
+            if channel is not None and channel.credential_secret_id is not None:
+                account_id = await session.scalar(
+                    select(Project.account_id).where(Project.id == project_id)
+                )
+                if account_id is not None:
+                    secret = await session.scalar(
+                        select(TenantSecret).where(
+                            TenantSecret.id == channel.credential_secret_id,
+                            TenantSecret.account_id == account_id,
+                            TenantSecret.provider == "max",
+                        )
+                    )
+        if channel is None or channel.provider != "max":
             raise DeliveryPermanentError("MAX channel credentials are missing")
 
-        try:
-            token = decrypt_secret(
-                channel.max_bot_access_token_encrypted,
-                context=(
-                    f"channel:{project_id}:{channel_id}:max-bot-access-token"
-                ),
-            )
-        except (SecretDecryptionError, SecretEncryptionNotConfigured) as error:
-            raise DeliveryPermanentError(
-                "MAX channel access token cannot be decrypted"
-            ) from error
+        if channel.credential_secret_id is not None:
+            if secret is None:
+                raise DeliveryPermanentError("MAX channel vault credentials are missing")
+            try:
+                credentials = decode_tenant_secret_values(secret)
+            except (
+                SecretDecryptionError,
+                SecretEncryptionNotConfigured,
+                ValueError,
+            ) as error:
+                raise DeliveryPermanentError(
+                    "MAX channel access token cannot be decrypted"
+                ) from error
+            token = credentials.get("bot_access_token") or credentials.get("value")
+        else:
+            if not channel.max_bot_access_token_encrypted:
+                raise DeliveryPermanentError("MAX channel credentials are missing")
+            try:
+                token = decrypt_secret(
+                    channel.max_bot_access_token_encrypted,
+                    context=(
+                        f"channel:{project_id}:{channel_id}:max-bot-access-token"
+                    ),
+                )
+            except (SecretDecryptionError, SecretEncryptionNotConfigured) as error:
+                raise DeliveryPermanentError(
+                    "MAX channel access token cannot be decrypted"
+                ) from error
         if not token:
             raise DeliveryPermanentError("MAX channel access token is empty")
 

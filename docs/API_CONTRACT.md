@@ -195,6 +195,44 @@ Backend сам вычисляет scopes по актуальной роли пр
 | `admin` | Все перечисленные scopes; управление membership ограничено созданием/изменением/удалением `operator` |
 | `operator` | `dialogs:read`, `dialogs:write`; в доступных диалогах доступны все действия по ведению диалога, кроме настройки диалога и LLM; доступ проверяется по назначению |
 
+### Матрица endpoint permissions — текущая реализация
+
+Пути в таблице указаны относительно `/api/v1`. Это снимок проверок уже реализованных API и сервисов, а не список новых endpoints для фронтенда и не утверждение, что продуктовая модель доступа окончательна. Фронтенд test-chat использует пользовательские маршруты из §8. Маршруты MAX webhook, internal onboarding, server-credential authorization и platform-admin предназначены для интеграций/внутреннего управления, не для пользовательского UI.
+
+| Endpoint | Scope / аутентификация | Роли и дополнительные проверки |
+|---|---|---|
+| `GET /account` | `account:read` | `owner`, `admin`; account берётся из principal |
+| `GET /account/members` | `members:read` | `owner`, `admin`; сервис проверяет доступ к membership |
+| `POST`, `PATCH`, `DELETE /account/members...` | `members:write` | `owner`, `admin`; сервис дополнительно проверяет допустимость управления ролью |
+| `GET /projects`, `GET /projects/{project_id}` | `projects:read` | `owner`, `admin`; ресурсы ограничены account из principal |
+| `POST /projects`, `PATCH /projects/{project_id}`, `POST /projects/{project_id}/archive`, `DELETE /projects/{project_id}`, `POST /projects/{project_id}/restore` | `projects:write` | `owner`, `admin`; операции проверяют принадлежность project account |
+| `GET /projects/{project_id}/agent`, `GET /scenario-templates...`, `GET /projects/{project_id}/scenario-templates...` | `agents:read` | `owner`, `admin`; project-scoped handlers передают principal в persistence-сервисы |
+| `POST /projects/{project_id}/agent`, `PATCH /projects/{project_id}/agent/draft`, `POST /projects/{project_id}/agent/draft/validate`, `/publish`, `/rollback`, а также мутации `/projects/{project_id}/scenario-templates...` | `agents:write` | `owner`, `admin`; validate дополнительно проверяет entitlement `configuration` |
+| `GET /projects/{project_id}/agent/test-sessions...` | `agents:read` | `owner`, `admin`; сессия ограничена создавшим её пользователем; чтение текущего агента делегируется persistence-сервису |
+| `POST /projects/{project_id}/agent/test-sessions...`, `PATCH /projects/{project_id}/agent/test-sessions/.../messages/{message_id}` | `agents:write` | `owner`, `admin`; явно требуется project `MANAGE`, для сессии проверяется создавший её пользователь |
+| `GET /operations/{operation_id}` | `dialogs:read` | `owner`, `admin` — операции доступных проектов; `operator` — только доставка из назначенного диалога или собственная доставка завершения эскалации |
+| `GET /projects/{project_id}/dialogs`, `GET /dialogs/{dialog_id}`, `GET /dialogs/{dialog_id}/messages` | `dialogs:read` | `owner`, `admin`; `operator` — только для доступных/назначенных диалогов |
+| `GET /projects/{project_id}/escalations` | `dialogs:read` | `owner`, `admin`; для `operator` требуется активный доступ к project |
+| `POST /dialogs/{dialog_id}/messages`, `/notes`, `/escalation/accept` | `dialogs:write` | `owner`, `admin`; `operator` — только для назначенного ему диалога |
+| `POST /projects/{project_id}/dialogs` | `dialogs:write` | `owner`, `admin`; требуется project `MANAGE` |
+| `POST /dialogs/{dialog_id}/escalations/{escalation_id}/claim` | `dialogs:write` | Требуется активное членство `operator` в project |
+| `GET /projects/{project_id}/channels` | `projects:read` | `owner`, `admin`; возвращаются только безопасные metadata каналов |
+| `GET`, `PUT /projects/{project_id}/secrets` | `projects:write` | `owner`, `admin`; секреты создаются/обновляются в account-scoped vault, GET возвращает только metadata |
+| `POST /projects/{project_id}/channels/connect` | `projects:write` | `owner`, `admin`; требуется project `MANAGE`; generic endpoint, сейчас поддерживается только `provider=max` |
+| `POST /projects/{project_id}/channels/max/connect` | `projects:write` | `owner`, `admin`; legacy MAX endpoint, оставлен для совместимости |
+| `GET /billing/plans`, `/subscription`, `/dancoin`, `/invoices`, `/usage`, `/models` | `billing:read` | `owner`, `admin`; account определяется principal |
+| `POST /billing/subscription/change`, `/checkout`, `/dancoin/purchase`, `/refund-requests` | `billing:write` | `owner`, `admin`; write дополнительно проверяется `require_billing_admin` |
+| `POST /realtime/tickets` | `dialogs:read` | `owner`, `admin`, `operator`; WebSocket далее авторизуется одноразовым ticket, доступ `operator` ограничен его назначенными диалогами |
+| `POST /platform/scenario-templates...` | `platform:scenario_templates:write` | Platform admin credential; это не account-role |
+| `POST /webhooks/max/{project_id}/{channel_id}` | JWT/scope не требуются | Проверяется `X-Max-Bot-Api-Secret` относительно секрета канала |
+| `POST /auth/authorization`, `POST /internal/onboarding/accounts` | JWT/scope не требуются | Server credential; правила заданы для соответствующих S2S маршрутов |
+| `POST /auth/refresh`, `POST /auth/switch-account` | JWT/scope не требуются | Используется refresh cookie и проверяется активное членство |
+| `WS /ws` | JWT/scope не требуются при подключении | Используется одноразовый ticket; membership и права realtime проверяются сервером |
+
+Список фиксирует фактические guards; при утверждении контракта нужно отдельно подтвердить, что эта матрица является целевой политикой, а не только текущей реализацией.
+
+Фоновые jobs, worker, выбор зафиксированной draft revision, runtime, Outbox и отправка в MAX остаются внутренними процессами backend. UI отправляет пользовательскую команду и получает `operation_id`; `GET /operations/{operation_id}` и WebSocket сообщают только безопасный статус, а не раскрывают job payload или выполнение внутренних шагов.
+
 ## 4. Ошибки
 
 Предлагаемый единый формат ошибок:
@@ -294,9 +332,11 @@ Content-Type: application/json
 {"bot_access_token": "<MAX bot access token>"}
 ```
 
-Backend проверяет токен через MAX `GET /me`, создаёт tenant-scoped канал `max:{bot_id}`, сохраняет токен и сгенерированный webhook secret зашифрованными и вызывает MAX `POST /subscriptions`. Callback URL строится из `PUBLIC_API_BASE_URL`; настройка обязательна и должна быть публично доступна по HTTPS/443. MAX подписывается на `message_created` и `message_callback`.
+Подключение выполняется через generic channel connect endpoint; в текущей реализации поддерживается только MAX. Backend проверяет токен через MAX `GET /me`, создаёт канал `max:{bot_id}` в tenant проекта, сохраняет credentials зашифрованными и регистрирует MAX-подписку. Legacy endpoint `POST /api/v1/projects/{project_id}/channels/max/connect` сохранён и также подключает MAX. `PUBLIC_API_BASE_URL` должен быть публично доступен MAX по HTTPS/443.
 
-При сетевой ошибке или отказе MAX канал остаётся созданным, а отметка успешной регистрации не устанавливается. Повторный вызов connect использует сохранённый webhook secret. MAX `POST /subscriptions` настраивает или обновляет подписку бота; повтор с тем же URL и secret безопасно восстанавливает регистрацию после потерянного ответа.
+`GET /api/v1/projects/{project_id}/secrets` возвращает только `id`, `provider`, `name`, `created_at` и `updated_at`; значения секретов никогда не возвращаются. `PUT /api/v1/projects/{project_id}/secrets` принимает `provider`, `name` и `values` (JSON map секретных значений), шифрует их и выполняет account-scoped upsert. MAX credentials могут включать `bot_access_token`; generic `POST /api/v1/projects/{project_id}/channels/connect` принимает `provider=max` и ссылку `credential_secret_id` (либо legacy-style token). Неизвестный/пока не реализованный provider отклоняется с `422 unsupported_provider`.
+
+При сетевой ошибке или отказе MAX канал может остаться созданным без успешной регистрации подписки. Повторное подключение использует сохранённые credentials. MAX `POST /subscriptions` настраивает или обновляет подписку бота; повтор с тем же URL и secret безопасно восстанавливает регистрацию после потерянного ответа.
 
 Входящий маршрут:
 
@@ -337,20 +377,20 @@ POST /api/v1/webhooks/max/{project_id}/{channel_id}
 | `GET` | `/api/v1/projects/{project_id}/escalations` | Ограниченные карточки активных и пропущенных эскалаций проекта | Синхронно |
 | `GET` | `/api/v1/dialogs/{dialog_id}` | Метаданные доступного диалога | Синхронно |
 | `GET` | `/api/v1/dialogs/{dialog_id}/messages` | История сообщений с cursor pagination | Синхронно |
+| `GET` | `/api/v1/dialogs/{dialog_id}/read-cursor` | Прочитать позицию прочтения текущего оператора | Синхронно |
 | `PUT` | `/api/v1/dialogs/{dialog_id}/read-cursor` | Подтвердить последнюю прочитанную позицию оператора | Синхронно |
 | `POST` | `/api/v1/projects/{project_id}/dialogs` | Принять сообщение через authenticated API; InboxEvent и job создаются в одной транзакции | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/messages` | Поставить операторское сообщение в worker/Outbox | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/notes` | Поставить внутреннюю системную заметку в worker | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/escalation/accept` | Принять адресованное оператору предложение эскалации | `202` |
 | `POST` | `/api/v1/dialogs/{dialog_id}/escalations/{escalation_id}/claim` | Забрать пропущенную эскалацию без назначенного оператора | `200` |
-| `POST` | `/api/v1/dialogs/{dialog_id}/escalation/resolve` | Завершить эскалацию | `202` |
-| `POST` | `/api/v1/dialogs/{dialog_id}/bot/resume` | Возобновить автоматические ответы бота согласно настройке проекта/диалога | `202` |
+| `POST` | `/api/v1/dialogs/{dialog_id}/escalation/resolve` | Атомарно завершить эскалацию и поставить финальное операторское сообщение в Outbox; возвращает `operation_id` | `202` |
 
 `POST /projects/{project_id}/dialogs` требует `dialogs:write` и project-manager права. Тело содержит `channel_id`, `customer_id`, `external_chat_id`, `text` и необязательный `external_message_id`. `Idempotency-Key` обязателен и используется как `provider_event_id`; HTTP idempotency и уникальность Inbox предотвращают повторное создание задания. Ответ `202` содержит `status`, `event_id` и признак `duplicate`. HTTP handler не создаёт `DialogSession`; его создаёт worker при обработке InboxEvent.
 
 `GET /projects/{project_id}/escalations` возвращает `{"items": [...], "next_cursor": ...}`; карточка содержит `id`, `dialog_id`, `project_id`, `reason`, `summary`, `assignee_membership_id`, `status`, `sla_deadline`, `offer_count`, `offer_expires_at`, `missed_at`, `created_at` и `updated_at`. Очередь включает `open`, `searching` и `missed` эскалации; cursor основан на `created_at` и `id`.
 
-Операторское сообщение, системная заметка и команды эскалации требуют `dialogs:write`; чтение очереди требует `dialogs:read`. Owner/admin видят данные своего account; активный operator проекта видит в общей очереди ограниченные карточки эскалаций проекта. Полная история и отправка сообщений доступны только после назначения оператора на диалог. Предложение принимается через durable job (`202`); missed-эскалация без другого активного handoff может быть захвачена активным оператором проекта через идемпотентную DB-операцию (`200`), которая создаёт `DialogOperatorAssignment`, сохраняет статус `missed` и возвращает `{"status": "claimed", "escalation_id": "<id>", "dialog_id": "<id>"}`. После claim используются существующие endpoints чтения диалога/истории и отправки операторского сообщения. Остальные асинхронные команды требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`; accept возвращает `{"status": "accepted", "job_id": "<job-id>"}`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`. После завершения эскалации автоматические ответы возобновляются согласно настроенной политике проекта/диалога.
+Операторское сообщение, системная заметка и команды эскалации требуют `dialogs:write`; чтение очереди требует `dialogs:read`. Owner/admin видят данные своего account; активный operator проекта видит в общей очереди ограниченные карточки эскалаций проекта. Полная история и отправка сообщений доступны только после назначения оператора на диалог. Предложение принимается через durable job (`202`); missed-эскалация без другого активного handoff может быть захвачена активным оператором проекта через идемпотентную DB-операцию (`200`), которая создаёт `DialogOperatorAssignment`, сохраняет статус `missed` и возвращает `{"status": "claimed", "escalation_id": "<id>", "dialog_id": "<id>"}`. После claim используются существующие endpoints чтения диалога/истории и отправки операторского сообщения. Остальные асинхронные команды требуют `Idempotency-Key`, фиксируются как durable job и возвращают `202` с `job_id`; accept возвращает `{"status": "accepted", "job_id": "<job-id>"}`. Worker сохраняет `operator` message и создаёт Outbox delivery; `system` note сохраняется внутри истории, не доставляется клиенту и имеет `delivery_status=not_required`. `POST /dialogs/{dialog_id}/escalation/resolve` разрешён назначенному оператору: в одной транзакции переводит эскалацию в `resolved`, удаляет назначение, снимает `automation_paused`, сохраняет финальное сообщение `Спасибо за обращение!` и Outbox delivery. Ответ `202` содержит `operation_id`; оператор может опрашивать статус этой доставки даже после снятия назначения, но другие операторы получают маскирующий `404`. `automation_paused` блокирует только inbound automation и не задерживает Outbox. Публичных `bot/resume` и `PATCH agent/status` нет.
 
 Роли `user`, `assistant`, `operator`, `system` и статус `not_required` добавлены миграцией `20261207_dialog_message_roles`. Outbox ссылается на соответствующее исходящее сообщение через `chat_message_id`, что позволяет обновлять его delivery status после доставки.
 
@@ -377,10 +417,10 @@ Provider webhooks без JWT, проверка подписей MAX/Telegram и 
 
 ## 7. WebSocket
 
-Предлагаемый endpoint:
+Подключение выполняется после получения одноразового ticket:
 
 ```http
-GET /api/v1/ws
+WS /api/v1/ws?ticket=<ticket>
 ```
 
 Соединение tenant-scoped. Подписка на dialog IDs проверяется backend-ом; клиент не может подписаться на чужой диалог.
@@ -410,7 +450,15 @@ GET /api/v1/ws
 
 Оператор подтверждает read position сообщением `dialog.read_cursor` с `dialog_id` и последним отображённым `message_id`; эквивалентный REST fallback — `PUT /api/v1/dialogs/{dialog_id}/read-cursor`.
 
-Для браузерного WebSocket используется одноразовый connection ticket, получаемый по обычному JWT через `POST /api/v1/realtime/tickets`; долгоживущий JWT не передаётся в query string. Ticket действует 60 секунд и расходуется при успешном подключении. Heartbeat — каждые 30 секунд. При reconnect клиент запрашивает новый ticket и передаёт cursor истории для восстановления событий. Live-fanout использует poller по `DomainEvent` и delivery status в общей БД с интервалом 1 секунда на процесс.
+Для браузерного WebSocket используется одноразовый connection ticket, получаемый по обычному JWT через `POST /api/v1/realtime/tickets` (`201 Created`, ответ `{ "ticket": "...", "expires_at": "..." }`). Долгоживущий JWT не передаётся в query string. Ticket действует 60 секунд и расходуется при успешном подключении. Heartbeat — каждые 30 секунд; клиент отвечает `heartbeat_ack` с тем же `event_id`. При reconnect клиент запрашивает новый ticket и сверяет состояние через REST API; WebSocket не предоставляет клиентский cursor для восстановления пропущенных test-chat событий. Live-fanout использует poller по `DomainEvent` и delivery status в общей БД с интервалом 1 секунда на процесс.
+
+Test-chat публикует отдельные события в общем envelope `{ "type": "<event>", "event_id": "uuid", "occurred_at": "timestamp", "data": {...} }`:
+
+- `test.session.updated`: `data` содержит `test_session_id`, `current_run_id`, `status` (`active`/`paused`), `is_paused`, `last_activity_at`.
+- `test.message.created`: `data` содержит `test_session_id` и `message` — DTO сообщения из §8, включая `draft_revision`, `handoff_preview` и `failure_code`.
+- `test.operation.updated`: `data` содержит `test_session_id`, `operation_id`, публичный `status` (`queued`/`processing`/`succeeded`/`failed`) и `error` (`{ "code", "message" }` при `failed`, иначе `null`).
+
+Test-chat события получают активные membership аккаунта с ролью `owner` или `admin`; возможность открыть WebSocket сама по себе не даёт оператору доступ к этим событиям. События служат уведомлениями об изменениях, а REST API — источником актуального состояния. Клиенту следует дедуплицировать события по `event_id` и перечитывать состояние после reconnect.
 
 ## 8. API управления
 
@@ -483,7 +531,7 @@ GET /api/v1/ws
 | `POST` | `/api/v1/projects/{project_id}/agent/draft/validate` | Валидация draft и scenario graph без публикации |
 | `POST` | `/api/v1/projects/{project_id}/agent/publish` | Публикация неизменяемого release snapshot |
 | `POST` | `/api/v1/projects/{project_id}/agent/rollback` | Переключение active release |
-| `PATCH` | `/api/v1/projects/{project_id}/agent/status` | Управление состоянием агента |
+| `GET` | `/api/v1/operations/{operation_id}` | Состояние фоновой операции: `queued`, `processing`, `succeeded` или `failed`; operator может читать только разрешённую delivery-операцию диалога |
 | `GET` | `/api/v1/scenario-templates` | Список опубликованных общих шаблонов, доступных всем tenant-ам |
 | `GET` | `/api/v1/scenario-templates/{template_id}` | Метаданные и опубликованные версии общего шаблона |
 | `POST` | `/api/v1/projects/{project_id}/agent/draft/scenario-template-installations` | Установка выбранной версии шаблона в draft агента как локальной копии |
@@ -504,21 +552,122 @@ GET /api/v1/ws
 | `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/pause` | Приостановить тестовый прогон |
 | `POST` | `/api/v1/projects/{project_id}/agent/test-sessions/{test_session_id}/resume` | Возобновить тестовый прогон |
 
-Чтение test-chat и статуса операций требует `agents:read` и проектного доступа `READ`; создание, отправка, редактирование, restart, pause и resume требуют `agents:write` и проектного доступа `MANAGE`. По текущей access policy эти права на проект доступны `owner`/`admin`. Все изменяющие операции требуют `Idempotency-Key` длиной 1–200 символов. Send/edit возвращают `{ "status": "accepted", "operation_id": "uuid", "message_id": "uuid" }`; restart/pause/resume возвращают `{ "status": "accepted", "operation_id": "uuid" }`.
+### Доступ и общие правила
 
-Для endpoints чтения требуется `agents:read`, для создания/изменения/управления чатом — `agents:write` и доступ к проекту. На пользователя, проект и агента допускается один текущий тестовый чат. `GET test-sessions/current` возвращает `200 OK` и данные текущего чата либо `404 test_session_not_found`, если чат ещё не создан или удалён по retention. `POST test-sessions` создаёт его и возвращает `201 Created` с `test_session_id`, `current_run_id`, `status`, `is_paused` и `last_activity_at`; если текущий чат уже существует, возвращается `409 test_session_exists`, после чего клиент получает его через `GET test-sessions/current`. `GET test-sessions/{id}` возвращает состояние чата, `current_run_id`, `is_paused` и `last_activity_at`.
+Все пути ниже имеют префикс `/api/v1`. Запросы передают `Authorization: Bearer <JWT>`. Чтение test-chat и операций требует `agents:read` и проектного доступа `READ`; создание, отправка, редактирование, restart, pause и resume требуют `agents:write` и проектного доступа `MANAGE`. По текущей access policy эти права доступны `owner`/`admin`.
 
-`GET .../messages` возвращает `{items, next_cursor}`. Элемент `items` содержит `message_id`, `run_id`, `role` (`user` или `assistant`), `content`, `created_at`, `status` и необязательный `failure_code`; ответ агента также содержит `draft_revision`, использованную для его генерации. Для ответа с handoff-preview элемент содержит `handoff_preview: {"reason": "<reason>"}`; это не создаёт запись в production `escalations`, назначение оператора или Outbox-сообщение. Ветки и архив редакций отсутствуют. На текущем этапе DTO не содержит фиктивных LLM-токенов, стоимости или retrieval-метаданных.
+Все изменяющие запросы требуют `Idempotency-Key` длиной 1–200 символов. Запрос создания чата и все контрольные операции выполняются без тела. Send/edit принимают только JSON `{ "content": "..." }`; длина — 1–10000 символов, дополнительные поля запрещены. На текущем этапе создаётся один текущий чат для пользователя, проекта и выбранного сервером текущего агента; `agent_id` клиент не передаёт.
 
-Создание сообщения и редактирование требуют `{content}` и возвращают `202 Accepted` с `operation_id`; результат доступен при чтении transcript по статусу сообщения. Job payload содержит только идентификаторы тестовой сессии, сообщения и прогона и принятую `draft_revision`, но не текст переписки. Ответ использует draft этой ревизии; если draft успел измениться до запуска job и версия уже недоступна, сообщение завершается `failed` с `failure_code="draft_revision_changed"` вместо запуска на другой конфигурации. Пока сообщение имеет статус `pending`/`processing`, отправка следующего сообщения отклоняется с `409 test_chat_operation_pending`; последнюю пользовательскую реплику можно отредактировать, чтобы заменить ожидающий запуск. `PATCH .../messages/{message_id}` разрешён только для последнего сообщения пользователя. Предыдущие сообщения и ответы сохраняются и передаются runtime как упорядоченная `history`; прежняя реплика и ответ на неё удаляются, новый результат генерируется заново. Для более раннего сообщения возвращается `409 test_message_not_editable`. Отправка или редактирование на паузе отклоняется с `409 test_session_paused`, без создания сообщения или фоновой задачи.
+### Получение или создание текущего чата
 
-В Части 5 `ScenarioRuntime` получает предшествующую `history`, однако доступные детерминированные сценарии сопоставляют текущий текст и не обязаны формировать ответ с учётом истории. В Части 6 LLM runtime обязан использовать переданную history; при редактировании в неё входят только завершённые ходы до изменяемого сообщения, без удалённого сообщения и его прежнего ответа. Проверка должна подтвердить контекстно-зависимый ответ, который не ведёт себя как первый ход нового чата.
+- `GET /projects/{project_id}/agent/test-sessions/current` возвращает `200 OK` и DTO чата. Если чат отсутствует или удалён по retention, возвращает `404 test_session_not_found`.
+- `POST /projects/{project_id}/agent/test-sessions` создаёт чат и возвращает `201 Created` с тем же DTO. Если чат уже существует, возвращает `409 test_session_exists`; после этого клиент запрашивает текущий чат через GET.
+- `GET /projects/{project_id}/agent/test-sessions/{test_session_id}` возвращает `200 OK` с DTO чата либо `404 test_session_not_found`.
 
-`POST .../restart` («Новый чат»), `/pause` и `/resume` возвращают `202 Accepted` с `operation_id`; фактическое изменение текущего прогона или состояния выполняется durable job. Пока restart ожидает выполнения, новые send/edit отклоняются с `409 test_chat_operation_pending`; уже поставленные операции старого прогона не могут записать результат в новый прогон. Pause действует после обработки соответствующей job; пока pause ожидает выполнения, новые send/edit отклоняются с `409 test_session_paused`. Уже принятые до паузы сообщения могут завершиться. На паузе send/edit отклоняются без создания сообщения или фоновой задачи. Restart удаляет сообщения текущего прогона, создаёт новый пустой `current_run_id` на актуальном draft и не архивирует предыдущий; если чат был paused, он остаётся paused. Resume снимает паузу после выполнения job.
+Ответ этих трёх endpoints:
 
-Изменения тестового чата публикуются через WebSocket как envelope `{ "type": "<event>", "event_id": "uuid", "occurred_at": "timestamp", "data": {...} }`: `test.session.updated` (`test_session_id`, `current_run_id`, `status`, `is_paused`, `last_activity_at`), `test.message.created` (`test_session_id`, `message` — DTO сообщения, включая `draft_revision` для ответа агента) и `test.operation.updated` (`test_session_id`, `operation_id`, публичный статус, безопасная ошибка). Статусы операции: `queued`, `processing`, `succeeded`, `failed`. События фиксируются в отдельном durable outbox, а poller доставляет их только активным `owner`/`admin` аккаунта с `agents:read` и доступом READ к проекту; получатели проверяются при каждой доставке. Ticket для WebSocket выдаётся через `POST /api/v1/realtime/tickets`, хранится в БД только как хэш и одноразово используется в течение 60 секунд. Test-chat события не публикуются как production-события диалогов; HTTP API остаётся источником актуального состояния.
+```json
+{
+  "test_session_id": "8d46e314-2c39-4fe1-9b76-05c3bd9be0d1",
+  "current_run_id": "a72e9b64-0ef6-48f0-ac5c-1b3d82edb7db",
+  "status": "active",
+  "is_paused": false,
+  "last_activity_at": "2026-12-21T12:00:00Z"
+}
+```
 
-Ошибки test-chat: `404 test_session_not_found`, `404 test_message_not_found`, `404 operation_not_found`; `409 test_session_exists`, `409 test_session_paused`, `409 test_chat_operation_pending`, `409 test_message_not_editable`; `422 invalid_agent_config`; `500 operation_status_unavailable`. Ошибки возвращаются в общем формате `{ "error": { "code", "message", "request_id", "details?" } }`; внутренние ошибки worker и payload не раскрываются.
+### Чтение истории
+
+`GET /projects/{project_id}/agent/test-sessions/{test_session_id}/messages` возвращает `200 OK`:
+
+```json
+{
+  "items": [
+    {
+      "message_id": "a1c26229-75b2-4c12-9511-677584d4dcc1",
+      "run_id": "a72e9b64-0ef6-48f0-ac5c-1b3d82edb7db",
+      "role": "assistant",
+      "content": "Здравствуйте! Чем могу помочь?",
+      "created_at": "2026-12-21T12:00:02Z",
+      "status": "succeeded",
+      "draft_revision": 8,
+      "handoff_preview": null,
+      "failure_code": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Поля сообщения: `message_id`, `run_id`, `role` (`user`/`assistant`), `content`, `created_at`, `status` (`pending`/`processing`/`succeeded`/`failed`), `draft_revision`, `handoff_preview` и `failure_code`. `draft_revision` и `failure_code` могут быть `null`; `handoff_preview` либо `null`, либо `{"reason": "<reason>"}`. Пагинации пока нет: `next_cursor` всегда `null`. Результат с `handoff_preview` — только preview; он не создаёт production escalation, назначение оператора, Dialog/ChatMessage или Outbox-запись. Ветки и архив редакций отсутствуют. DTO не содержит LLM-токенов, стоимости или retrieval-метаданных.
+
+### Отправка и редактирование
+
+- `POST /projects/{project_id}/agent/test-sessions/{test_session_id}/messages` создаёт пользовательское сообщение и ставит preview в очередь.
+- `PATCH /projects/{project_id}/agent/test-sessions/{test_session_id}/messages/{message_id}` редактирует только последнее сообщение пользователя.
+
+Оба запроса принимают `{"content": "..."}` и возвращают `202 Accepted`:
+
+```json
+{
+  "status": "accepted",
+  "operation_id": "a12c06cc-bca4-46f2-8b5a-e2b27a4c9d2b",
+  "message_id": "9e46f64d-05d4-417d-9e72-53d0cf992fbf"
+}
+```
+
+Редактирование заменяет последнее пользовательское сообщение, удаляет прежний ответ на него и повторно запускает только изменённый ход; предыдущие сообщения и ответы остаются контекстом. Для более раннего сообщения возвращается `409 test_message_not_editable`, для отсутствующего сообщения — `404 test_message_not_found`. Пока сообщение имеет статус `pending`/`processing`, отправка следующего сообщения отклоняется с `409 test_chat_operation_pending`; ожидающее последнее сообщение можно отредактировать. Отправка/edit при паузе или ожидающем pause отклоняется с `409 test_session_paused`; при ожидающем restart — с `409 test_chat_operation_pending`. При отклонении сообщение и job не создаются.
+
+Job хранит только идентификаторы сессии, сообщения и прогона и принятую `draft_revision`, но не текст переписки. Обработка использует именно эту ревизию draft. Если до выполнения job версия изменилась и исходная ревизия уже недоступна, сообщение получает `status="failed"` и `failure_code="draft_revision_changed"`; новая конфигурация молча не подставляется. Для проверки результата клиент читает transcript; статус фоновой операции сам по себе не заменяет состояние сообщения.
+
+В Части 5 `ScenarioRuntime` получает предшествующую `history`, однако доступные детерминированные сценарии сопоставляют текущий текст и не обязаны формировать ответ с учётом истории. В Части 6 LLM runtime обязан использовать переданную history; при редактировании в неё входят завершённые ходы до изменяемого сообщения, без удалённого сообщения и прежнего ответа.
+
+### «Новый чат», пауза и возобновление
+
+`POST /projects/{project_id}/agent/test-sessions/{test_session_id}/restart`, `/pause` и `/resume` не принимают body и возвращают `202 Accepted`:
+
+```json
+{
+  "status": "accepted",
+  "operation_id": "a12c06cc-bca4-46f2-8b5a-e2b27a4c9d2b"
+}
+```
+
+Фактическое изменение выполняется фоновой job. Restart очищает сообщения текущего прогона и создаёт новый пустой `current_run_id` на актуальном draft, не создавая ветку или архив; если чат был на паузе, он остаётся на паузе. Пока restart ожидает выполнения, новые send/edit отклоняются; job старого прогона не может записать ответ в новый прогон. Pause действует после обработки job; принятые до паузы сообщения могут завершиться. Resume снимает паузу после выполнения job. Отправка на паузе отклоняется без создания сообщения или job.
+
+### Статус фоновой операции
+
+`GET /api/v1/operations/{operation_id}` возвращает `200 OK`:
+
+```json
+{
+  "operation_id": "a12c06cc-bca4-46f2-8b5a-e2b27a4c9d2b",
+  "status": "processing",
+  "created_at": "2026-12-21T12:00:00Z",
+  "updated_at": "2026-12-21T12:00:01Z",
+  "error": null
+}
+```
+
+Публичные статусы: `queued`, `processing`, `succeeded`, `failed`. Внутренние `pending`/`retrying` отображаются как `queued`, `completed` как `succeeded`, `dead_letter` как `failed`. При ошибке `error` содержит только безопасные `code` и `message`, без stack trace или внутреннего payload. Неизвестная операция возвращает `404 operation_not_found`; неизвестный внутренний статус — `500 operation_status_unavailable`.
+
+### Ошибки и поведение интерфейса
+
+Ошибки возвращаются в общем формате `{ "error": { "code", "message", "request_id", "details?" } }`; внутренние ошибки worker и payload не раскрываются. Доменные ошибки test-chat:
+
+| HTTP | Код | Когда возникает |
+|---|---|---|
+| `404` | `test_session_not_found` | Текущая сессия отсутствует/истекла или указанный session ID не найден |
+| `404` | `test_message_not_found` | Сообщение для edit не найдено |
+| `404` | `operation_not_found` | Фоновая операция не найдена |
+| `409` | `test_session_exists` | Чат уже создан; перечитать `/current` |
+| `409` | `test_session_paused` | Чат на паузе или pause выполняется |
+| `409` | `test_chat_operation_pending` | Идёт restart либо уже обрабатывается сообщение |
+| `409` | `test_message_not_editable` | Целевое сообщение не последнее пользовательское |
+| `422` | `invalid_agent_config` | Текущий draft не прошёл валидацию при send/edit |
+| `500` | `operation_status_unavailable` | Невозможно безопасно представить статус операции |
+
+После перезагрузки панели клиент получает `/current`, затем историю; если `/current` вернул `404`, создаёт чат, а при гонке `409 test_session_exists` повторно читает `/current`. После каждого `202` UI показывает ожидание и получает статус через `GET /operations/{operation_id}` и/или `test.operation.updated`; после terminal status перечитывает чат и историю. UI не считает операцию завершённой только по HTTP `202`, не позволяет отправлять сообщения на паузе или во время блокирующей операции, редактирует только последнюю пользовательскую реплику и ждёт завершения restart/pause/resume перед сменой отображаемого состояния. `handoff_preview` показывается как preview, а не как реальная эскалация.
 
 Test sessions/messages изолированы от production `chat_sessions`, покупателей, лидов, каналов, `escalations` и Outbox. Сообщения и контекст текущего чата сохраняются в БД между перезагрузками, но удаляются при «Новом чате» или после 7 дней без пользовательской активности; чтение и polling не продлевают срок. Тестовые операции, включая текстовые payload фоновых задач, удаляются вместе с истёкшей тестовой сессией; глобальное 30-дневное хранение idempotency не должно сохранять текст переписки. Чтение сессии и сообщений синхронно; отправка/редактирование, restart, pause и resume фиксируются как durable jobs. Часть 5 поддерживает текстовые сообщения и текущие детерминированные узлы; API-поддержка media/voice добавляется в Части 9. Метаданные токенов/стоимости добавляются в Части 6, retrieval-метаданные — в Части 8; до этого API не возвращает фиктивные значения.
 
@@ -628,13 +777,14 @@ Test sessions/messages изолированы от production `chat_sessions`, �
 
 Модели и таблицы шаблонов реализованы; перечисленные маршруты зарегистрированы в API и описаны в OpenAPI со схемами запросов/ответов. Все изменяющие операции используют `Idempotency-Key`. Tenant-доступ проверяется через `agents:read`/`agents:write` и принадлежность к проекту; общим каталогом управляет только platform admin с отдельным `PLATFORM_ADMIN_API_KEY` (минимум 32 символа), который передаётся как Bearer credential. Если ключ не настроен, platform-admin API возвращает `503`; неверный или отсутствующий ключ — `401`.
 
-Планируемые API endpoints для фронтенда:
+API endpoints для подключения фронтенда:
 
 | Method | Path | Назначение |
 |---|---|---|
-| `GET`, `POST` | `/api/v1/projects/{project_id}/channels` | Список каналов проекта и создание подключения |
-| `GET`, `PATCH` | `/api/v1/channels/{channel_id}` | Чтение и изменение безопасных настроек/состояния канала |
-| `POST` | `/api/v1/channels/{channel_id}/test` | Проверка настройки/доступности канала |
+| `GET` | `/api/v1/projects/{project_id}/channels` | Список каналов проекта без credentials |
+| `GET`, `PUT` | `/api/v1/projects/{project_id}/secrets` | Просмотр metadata секретов и зашифрованная запись/обновление значений; plaintext не возвращается |
+| `POST` | `/api/v1/projects/{project_id}/channels/connect` | Подключение provider adapter; в текущей реализации поддерживается только MAX |
+| `POST` | `/api/v1/projects/{project_id}/channels/max/connect` | Legacy MAX connect, сохранён для совместимости |
 | `GET`, `PUT` | `/api/v1/projects/{project_id}/catalog/source` | Просмотр и настройка авторитетного источника/mapping |
 | `POST` | `/api/v1/projects/{project_id}/catalog/imports` | Загрузка и запуск асинхронного импорта |
 | `GET` | `/api/v1/projects/{project_id}/catalog/imports/{import_id}` | Статус, статистика и ошибки импорта |
@@ -728,20 +878,16 @@ Endpoints для leads и analytics фиксируются в соответст
 
 ## 11. TBD перед утверждением
 
-1. Request/response DTO и точные схемы для agent, channel, catalog, knowledge и test-chat endpoints; routes для leads и analytics.
-2. Матрица scopes × роли × endpoint.
-3. Cross-tenant ресурсы возвращают маскирующий `404`, как указано в общей таблице ошибок; `403` используется при недостатке scope или роли для доступного ресурса.
-4. Состав scopes и правила их формирования для ролей: определить при согласовании матрицы endpoint permissions.
-5. Idempotency-Key: формат, длина (текущая колонка — максимум 200 символов) и retention period.
-6. Лимиты количества вложений, файлов и частоты запросов; лимиты JSON body, текста и пагинации зафиксированы в разделе 9.
-7. Ротация и отзыв bootstrap-секрета `AUTH_EXCHANGE_SERVER_CREDENTIAL`; короткоживущие S2S JWT выдаются endpoint-ом exchange и истекают через 5 минут.
-8. Provider-specific MAX handshake/signature; Telegram fallback setup; максимальная длина event ID (текущая колонка — 200 символов).
-9. Семантика повторной доставки WebSocket событий и лимит соединений; ticket TTL 60 секунд, одноразовое подключение, heartbeat 30 секунд, восстановление по cursor и DB poller с интервалом 1 секунда определены.
-10. Публичные статусы операций и безопасное представление worker failures.
-11. Модель/миграция для `operator` и `system` message roles.
-12. Readiness contract: текущий `/ready` зависит от PostgreSQL и Qdrant; нужно определить, как показывать готовность core API при использовании fake Qdrant.
-13. Route paths/DTO для account capacity setting (Owner/Admin) и принятия/отклонения эскалации; поля preview общей очереди и точное правило подсчёта `pending_inbound_count`.
-13. Коммерческие billing значения и платёжные периоды остаются TBD; API не задаёт цены и grants.
+В списке оставлены только незакрытые вопросы. Маскирование cross-tenant ресурсов и различие `403`/`404` описаны в §4; Idempotency-Key и срок хранения — в §5; публичные статусы фоновых операций — в §5 и §8; роли `operator`/`system` — в §6. Цены и grants остаются вне области API.
+
+1. Catalog, knowledge, leads и analytics endpoints пока не реализованы. Отложить их DTO/routes до включения соответствующих модулей в работу.
+2. Утвердить как целевую политику либо изменить матрицу endpoint permissions из §3; таблица описывает текущие guards в коде.
+3. Определить численные лимиты вложений, файлов и частоты запросов при проектировании upload/rate-limit функций. Их endpoints и middleware сейчас не реализованы; базовые лимиты текущих API указаны в §9.
+4. Определить процедуру ротации и отзыва bootstrap-секрета `AUTH_EXCHANGE_SERVER_CREDENTIAL`. В §3 зафиксировано, что отдельный S2S JWT и дополнительный endpoint обмена не нужны; нужно утвердить операционную ротацию секрета.
+5. MAX webhook сейчас проверяет `X-Max-Bot-Api-Secret`. Открыты решения о дополнительной проверке provider signature, поддержке Telegram fallback и максимальной длине provider event ID. Не смешивать её с лимитом Idempotency-Key.
+6. Определить семантику повторной доставки WebSocket-событий и лимит соединений. Для test-chat клиент восстанавливает состояние через REST после reconnect; ticket TTL — 60 секунд, подключение одноразовое, heartbeat — 30 секунд, DB poller — 1 секунда. Пропущенные события по клиентскому cursor не восстанавливаются.
+7. Отложить readiness contract для fake Qdrant до реализации fake-Qdrant режима. Текущий `/ready` проверяет PostgreSQL и настроенный Qdrant; решения о состоянии readiness при fake Qdrant сейчас не к чему применять.
+8. Account capacity и правило подсчёта `pending_inbound_count` пока не реализованы. Вернуться к routes/DTO и подсчёту при проектировании capacity и общей очереди; endpoints принятия/отклонения эскалации уже описаны в §6.
 
 ## 12. Источники и связанные ограничения
 

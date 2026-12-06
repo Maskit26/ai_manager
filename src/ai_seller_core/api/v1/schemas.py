@@ -455,6 +455,31 @@ class DialogTextRequest(BaseModel):
     )
 
 
+class DialogReadCursorRequest(BaseModel):
+    last_message_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class DialogReadCursorResponse(BaseModel):
+    dialog_id: str
+    membership_id: str
+    last_message_id: str | None
+    last_read_at: datetime | None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class DialogEscalationFinishResponse(BaseModel):
+    dialog_id: str
+    escalation_id: str
+    status: Literal["resolved"]
+    operation_id: str
+    delivery_status: Literal["queued"]
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class DialogRead(BaseModel):
     id: str
     project_id: str
@@ -463,6 +488,7 @@ class DialogRead(BaseModel):
     external_chat_id: str
     release_id: str
     state: Literal["active", "closed"]
+    automation_paused: bool
     last_activity_at: datetime
     created_at: datetime
     updated_at: datetime

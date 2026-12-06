@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
-from ai_seller_core.persistence.models import OutboxMessage
+from ai_seller_core.persistence.models import BackgroundJob, OutboxMessage
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.persistence.session_lease import SessionLease, assert_current_fence
 
@@ -87,3 +87,42 @@ async def enqueue_outbound_message(
         correlation_id=correlation_id,
     )
     return message
+
+
+async def enqueue_outbound_message_with_job(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    channel_id: str,
+    session_id: str,
+    chat_message_id: str | None = None,
+    payload: dict[str, Any],
+    idempotency_key: str,
+    correlation_id: str,
+    deadline_at: datetime | None = None,
+    message_kind: str = "outbound_message",
+    lease: SessionLease,
+) -> tuple[OutboxMessage, str]:
+    message = await enqueue_outbound_message(
+        session,
+        project_id=project_id,
+        channel_id=channel_id,
+        session_id=session_id,
+        chat_message_id=chat_message_id,
+        payload=payload,
+        idempotency_key=idempotency_key,
+        correlation_id=correlation_id,
+        deadline_at=deadline_at,
+        message_kind=message_kind,
+        lease=lease,
+    )
+    job = await session.scalar(
+        select(BackgroundJob).where(
+            BackgroundJob.project_id == project_id,
+            BackgroundJob.kind == "deliver_outbox_message",
+            BackgroundJob.idempotency_key == f"outbox:{idempotency_key}",
+        )
+    )
+    if job is None:
+        raise RuntimeError("Outbox delivery job could not be loaded")
+    return message, job.id

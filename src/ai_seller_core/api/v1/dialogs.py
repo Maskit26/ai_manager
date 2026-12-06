@@ -7,7 +7,9 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, status
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.api.dependencies import (
     DatabaseSession,
@@ -17,22 +19,27 @@ from ai_seller_core.api.dependencies import (
 )
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
+    DialogEscalationFinishResponse,
     DialogIngressAccepted,
     DialogIngressRequest,
     DialogListResponse,
     DialogMessagePageResponse,
     DialogRead,
+    DialogReadCursorRequest,
+    DialogReadCursorResponse,
     DialogTextRequest,
     DialogWriteAccepted,
     EscalationClaimed,
     EscalationListResponse,
     EscalationRead,
 )
+from ai_seller_core.dialog.session_service import MessageInput, OutboundIntent, commit_turn
 from ai_seller_core.jobs.inbox import ingest_channel_event
 from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.access_policy import (
     AccountRole,
     AuthorizationError,
+    Principal,
     ProjectPermission,
     can_access_project,
     require_scopes,
@@ -48,15 +55,20 @@ from ai_seller_core.persistence.membership_service import (
     accept_escalation_offer,
     claim_open_escalation,
     has_active_project_operator_access,
+    resolve_open_escalation,
 )
 from ai_seller_core.persistence.models import (
     AccountMembership,
+    BackgroundJob,
     Channel,
     ChatMessage,
     DialogOperatorAssignment,
+    DialogOperatorReadCursor,
     DialogSession,
+    Project,
     ProjectOperator,
 )
+from ai_seller_core.persistence.session_lease import acquire_session_lease
 
 router = APIRouter(tags=["dialogs"], responses=COMMON_ERROR_RESPONSES)
 
@@ -504,6 +516,246 @@ async def accept_dialog_escalation(
             action=queue_acceptance,
         )
     return DialogWriteAccepted.model_validate(response_data)
+
+
+async def _read_cursor_identity(
+    session: AsyncSession,
+    *,
+    dialog: DialogSession,
+    principal: Principal,
+) -> tuple[str, str]:
+    account_id = await session.scalar(
+        select(Project.account_id).where(Project.id == dialog.project_id)
+    )
+    if account_id is None:
+        raise LookupError("Project not found")
+    membership_id = await session.scalar(
+        select(AccountMembership.id).where(
+            AccountMembership.account_id == account_id,
+            AccountMembership.user_id == principal.user_id,
+            AccountMembership.status == "active",
+        )
+    )
+    if membership_id is None:
+        raise AuthorizationError("An active account membership is required")
+    return account_id, membership_id
+
+
+@router.get(
+    "/dialogs/{dialog_id}/read-cursor",
+    response_model=DialogReadCursorResponse,
+    responses=COMMON_ERROR_RESPONSES,
+)
+async def get_dialog_read_cursor(
+    dialog_id: str,
+    session: DatabaseSession,
+    principal: DialogReader,
+) -> DialogReadCursorResponse:
+    async with session.begin():
+        dialog = await _get_dialog(
+            session,
+            principal=principal,
+            dialog_id=dialog_id,
+            required_scope="dialogs:read",
+        )
+        _, membership_id = await _read_cursor_identity(
+            session,
+            dialog=dialog,
+            principal=principal,
+        )
+        cursor = await session.scalar(
+            select(DialogOperatorReadCursor).where(
+                DialogOperatorReadCursor.session_id == dialog.id,
+                DialogOperatorReadCursor.membership_id == membership_id,
+            )
+        )
+        return DialogReadCursorResponse(
+            dialog_id=dialog.id,
+            membership_id=membership_id,
+            last_message_id=cursor.last_message_id if cursor is not None else None,
+            last_read_at=cursor.last_read_at if cursor is not None else None,
+        )
+
+
+@router.put(
+        "/dialogs/{dialog_id}/read-cursor",
+        response_model=DialogReadCursorResponse,
+        responses=COMMON_ERROR_RESPONSES,
+)
+async def update_dialog_read_cursor(
+        dialog_id: str,
+        body: DialogReadCursorRequest,
+        session: DatabaseSession,
+        principal: DialogReader,
+) -> DialogReadCursorResponse:
+        async with session.begin():
+            dialog = await _get_dialog(
+                session,
+                principal=principal,
+                dialog_id=dialog_id,
+                required_scope="dialogs:read",
+            )
+            account_id, membership_id = await _read_cursor_identity(
+                session,
+                dialog=dialog,
+                principal=principal,
+            )
+
+            if body.last_message_id is not None:
+                message_id = await session.scalar(
+                    select(ChatMessage.id).where(
+                        ChatMessage.id == body.last_message_id,
+                        ChatMessage.project_id == dialog.project_id,
+                        ChatMessage.session_id == dialog.id,
+                    )
+                )
+                if message_id is None:
+                    raise LookupError("Message does not belong to this dialog")
+
+            statement = (
+                pg_insert(DialogOperatorReadCursor)
+                .values(
+                    id=str(uuid4()),
+                    account_id=account_id,
+                    project_id=dialog.project_id,
+                    session_id=dialog.id,
+                    membership_id=membership_id,
+                    last_message_id=body.last_message_id,
+                    last_read_at=func.now(),
+                    updated_at=func.now(),
+                )
+                .on_conflict_do_update(
+                    constraint="uq_dialog_operator_read_cursors_membership_session",
+                    set_={
+                        "last_message_id": body.last_message_id,
+                        "last_read_at": func.now(),
+                        "updated_at": func.now(),
+                    },
+                )
+                .returning(DialogOperatorReadCursor)
+            )
+            cursor = await session.scalar(statement)
+            if cursor is None:
+                raise RuntimeError("Dialog read cursor could not be saved")
+
+            return DialogReadCursorResponse(
+                dialog_id=dialog.id,
+                membership_id=membership_id,
+                last_message_id=cursor.last_message_id,
+                last_read_at=cursor.last_read_at,
+            )
+
+
+@router.post(
+        "/dialogs/{dialog_id}/escalation/resolve",
+        response_model=DialogEscalationFinishResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        responses=COMMON_ERROR_RESPONSES,
+)
+async def finish_dialog_escalation(
+        dialog_id: str,
+        session: DatabaseSession,
+        principal: DialogWriter,
+        idempotency_key: IdempotencyKey,
+) -> DialogEscalationFinishResponse:
+        closing_text = "Спасибо за обращение!"
+
+        async with session.begin():
+            dialog = await _get_dialog(
+                session,
+                principal=principal,
+                dialog_id=dialog_id,
+                required_scope="dialogs:write",
+            )
+            if dialog.state != "active":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "dialog_not_active", "message": "Dialog is not active."},
+                )
+
+            async def finish() -> dict[str, str]:
+                escalation_id = await session.scalar(
+                    select(Escalation.id).where(
+                        Escalation.account_id == principal.account_id,
+                        Escalation.project_id == dialog.project_id,
+                        Escalation.session_id == dialog.id,
+                        Escalation.status.in_(("open", "searching", "missed")),
+                    )
+                )
+                if escalation_id is None:
+                    raise LookupError("No open escalation exists for this dialog")
+
+                escalation = await resolve_open_escalation(
+                    session,
+                    account_id=principal.account_id,
+                    actor_user_id=principal.user_id,
+                    escalation_id=escalation_id,
+                )
+                lease = await acquire_session_lease(
+                    session,
+                    project_id=dialog.project_id,
+                    session_id=dialog.id,
+                    owner=f"api:escalation-finish:{principal.user_id}:{uuid4()}",
+                    lease_seconds=30,
+                )
+                if lease is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "dialog_busy",
+                            "message": "Dialog is currently being processed.",
+                        },
+                    )
+
+                dialog.automation_paused = False
+                correlation_id = str(uuid4())
+                turn = await commit_turn(
+                    session,
+                    lease=lease,
+                    inbound=None,
+                    outbound=(
+                        MessageInput(
+                            role="operator",
+                            content={"text": closing_text, "author_id": principal.user_id},
+                        ),
+                    ),
+                    outbox=(
+                        OutboundIntent(
+                            payload={"text": closing_text},
+                            idempotency_key=f"operator-finish:{dialog.id}:{idempotency_key}",
+                            correlation_id=correlation_id,
+                        ),
+                    ),
+                    correlation_id=correlation_id,
+                )
+                if len(turn.operation_ids) != 1:
+                    raise RuntimeError("Dialog finish did not enqueue one delivery operation")
+                operation = await session.get(BackgroundJob, turn.operation_ids[0])
+                if operation is None:
+                    raise RuntimeError("Dialog finish delivery operation was not persisted")
+                if principal.role == AccountRole.OPERATOR:
+                    operation.payload = {
+                        **(operation.payload or {}),
+                        "requested_by_user_id": principal.user_id,
+                    }
+                return {
+                    "dialog_id": dialog.id,
+                    "escalation_id": escalation.id,
+                    "status": "resolved",
+                    "operation_id": turn.operation_ids[0],
+                    "delivery_status": "queued",
+                }
+
+            response_data, _ = await execute_idempotently(
+                session,
+                scope=f"account:{principal.account_id}",
+                operation=f"dialogs.escalation.finish:{dialog_id}",
+                key=idempotency_key,
+                request_data={"text": closing_text},
+                action=finish,
+            )
+
+        return DialogEscalationFinishResponse.model_validate(response_data)
 
 
 @router.post(

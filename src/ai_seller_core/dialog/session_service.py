@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_seller_core.jobs.outbox import enqueue_outbound_message
+from ai_seller_core.jobs.outbox import enqueue_outbound_message_with_job
 from ai_seller_core.persistence.models import Agent, ChatMessage, DialogSession, DomainEvent
 from ai_seller_core.persistence.session_lease import (
     SessionLease,
@@ -46,6 +46,7 @@ class TurnResult:
     outbound_messages: tuple[ChatMessage, ...]
     outbox_ids: tuple[str, ...]
     duplicate: bool = False
+    operation_ids: tuple[str, ...] = ()
 
 
 def _record_domain_event(
@@ -360,6 +361,7 @@ async def commit_turn(
 
     out_messages: list[ChatMessage] = []
     outbox_ids: list[str] = []
+    operation_ids: list[str] = []
     for message_input, intent in zip(outbound, outbox, strict=True):
         message = ChatMessage(
             id=message_input.id or str(uuid4()),
@@ -374,7 +376,7 @@ async def commit_turn(
         db.add(message)
         out_messages.append(message)
 
-        outbox_message = await enqueue_outbound_message(
+        outbox_message, operation_id = await enqueue_outbound_message_with_job(
             db,
             project_id=dialog.project_id,
             channel_id=dialog.channel_id,
@@ -387,6 +389,7 @@ async def commit_turn(
             lease=lease,
         )
         outbox_ids.append(outbox_message.id)
+        operation_ids.append(operation_id)
 
     committed_at = datetime.now(UTC)
     dialog.last_activity_at = committed_at
@@ -412,6 +415,7 @@ async def commit_turn(
         inbound_message=inbound_message,
         outbound_messages=tuple(out_messages),
         outbox_ids=tuple(outbox_ids),
+        operation_ids=tuple(operation_ids),
     )
 
 

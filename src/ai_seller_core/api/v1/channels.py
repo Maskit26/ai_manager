@@ -8,7 +8,15 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -17,7 +25,9 @@ from ai_seller_core.api.dependencies import (
     IdempotencyKey,
     MaxApiClient,
     ProjectManager,
+    ProjectReader,
 )
+from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.core.secret_store import (
     SecretDecryptionError,
@@ -35,20 +45,54 @@ from ai_seller_core.persistence.idempotency_service import (
     execute_idempotently,
     get_idempotent_response,
 )
-from ai_seller_core.persistence.models import Channel
+from ai_seller_core.persistence.models import Channel, TenantSecret
+from ai_seller_core.persistence.tenant_secret_service import (
+    decode_tenant_secret_values,
+    encode_secret_values,
+    upsert_tenant_secret,
+)
+
+class ChannelListItem(BaseModel):
+    project_id: str
+    channel_id: str
+    provider: str
+    provider_channel_id: str | None
+    connected: bool
+    webhook_registered_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
+
+class ChannelListResponse(BaseModel):
+    items: list[ChannelListItem]
+
+    model_config = ConfigDict(extra="forbid")
+
 
 router = APIRouter(tags=["channels"])
 
 
 class MaxChannelConnectRequest(BaseModel):
-    bot_access_token: SecretStr
+    provider: str = Field(default="max", pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")
+    credential_secret_id: str | None = Field(default=None, min_length=36, max_length=36)
+    bot_access_token: SecretStr | None = None
 
     @field_validator("bot_access_token")
     @classmethod
-    def validate_bot_access_token(cls, value: SecretStr) -> SecretStr:
-        if not value.get_secret_value().strip():
+    def validate_bot_access_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value().strip():
             raise ValueError("MAX bot access token must not be empty")
         return value
+
+    @model_validator(mode="after")
+    def validate_credentials(self) -> MaxChannelConnectRequest:
+        if (self.bot_access_token is None) == (self.credential_secret_id is None):
+            raise ValueError("Provide exactly one of bot_access_token or credential_secret_id")
+        return self
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class MaxBotInfo(BaseModel):
@@ -161,6 +205,13 @@ async def _register_max_webhook(
 
 
 @router.post(
+    "/projects/{project_id}/channels/connect",
+    response_model=MaxChannelConnectResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Connect a supported channel provider",
+    responses=COMMON_ERROR_RESPONSES,
+)
+@router.post(
     "/projects/{project_id}/channels/max/connect",
     response_model=MaxChannelConnectResponse,
     status_code=status.HTTP_200_OK,
@@ -182,15 +233,29 @@ async def connect_max_channel(
     idempotency_key: IdempotencyKey,
     max_api_client: MaxApiClient,
 ) -> MaxChannelConnectResponse:
-    access_token = body.bot_access_token.get_secret_value()
+    if body.provider != "max":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "unsupported_provider",
+                "message": f"No channel connector is registered for {body.provider!r}.",
+            },
+        )
+
     idempotency_scope = f"account:{principal.account_id}"
-    idempotency_operation = "channels.max.connect"
+    idempotency_operation = f"channels.{body.provider}.connect"
     request_data = {
         "project_id": project_id,
-        "bot_access_token_sha256": hashlib.sha256(
-            access_token.encode("utf-8")
-        ).hexdigest(),
+        "provider": body.provider,
     }
+    if body.credential_secret_id is not None:
+        request_data["credential_secret_id"] = body.credential_secret_id
+    elif body.bot_access_token is not None:
+        request_data["bot_access_token_sha256"] = hashlib.sha256(
+            body.bot_access_token.get_secret_value().encode("utf-8")
+        ).hexdigest()
+
+    access_token: str | None = None
     async with session.begin():
         await require_project_access(
             session,
@@ -206,8 +271,45 @@ async def connect_max_channel(
             key=idempotency_key,
             request_data=request_data,
         )
+        if cached_response is None:
+            if body.credential_secret_id is not None:
+                credential_secret = await session.scalar(
+                    select(TenantSecret).where(
+                        TenantSecret.id == body.credential_secret_id,
+                        TenantSecret.account_id == principal.account_id,
+                        TenantSecret.provider == body.provider,
+                    )
+                )
+                if credential_secret is None:
+                    raise LookupError("Provider credentials were not found")
+                try:
+                    credentials = decode_tenant_secret_values(credential_secret)
+                except (
+                    SecretDecryptionError,
+                    SecretEncryptionNotConfigured,
+                    ValueError,
+                ) as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Stored provider credentials cannot be decrypted.",
+                    ) from exc
+                access_token = credentials.get("bot_access_token") or credentials.get(
+                    "value"
+                )
+                if not access_token:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail={
+                            "code": "invalid_provider_credentials",
+                            "message": "MAX credentials must include bot_access_token.",
+                        },
+                    )
+            elif body.bot_access_token is not None:
+                access_token = body.bot_access_token.get_secret_value()
     if cached_response is not None:
         return MaxChannelConnectResponse.model_validate(cached_response)
+    if access_token is None:
+        raise RuntimeError("MAX credentials were not resolved")
 
     settings = getattr(request.app.state, "settings", None) or get_settings()
     if settings.public_api_base_url is None:
@@ -252,6 +354,8 @@ async def connect_max_channel(
         .values(
             project_id=project_id,
             channel_id=channel_id,
+            provider=body.provider,
+            credential_secret_id=body.credential_secret_id,
             max_bot_id=bot_id,
             max_bot_access_token_encrypted=encrypted_access_token,
             max_webhook_secret_encrypted=encrypted_new_webhook_secret,
@@ -288,7 +392,20 @@ async def connect_max_channel(
             )
 
         channel.max_bot_id = bot_id
+        channel.provider = body.provider
         channel.max_bot_access_token_encrypted = encrypted_access_token
+        if body.credential_secret_id is not None:
+            channel.credential_secret_id = body.credential_secret_id
+        else:
+            credential_secret = await upsert_tenant_secret(
+                session,
+                account_id=principal.account_id,
+                provider=body.provider,
+                name=f"channel:{project_id}:{channel_id}:credentials",
+                value=encode_secret_values({"bot_access_token": access_token}),
+                value_format="json",
+            )
+            channel.credential_secret_id = credential_secret.id
         channel.max_webhook_registered_at = None
         webhook_secret = new_webhook_secret
         if (
@@ -313,6 +430,14 @@ async def connect_max_channel(
             else:
                 channel.max_webhook_secret_encrypted = encrypted_new_webhook_secret
                 channel.webhook_secret_hash = hash_webhook_secret(new_webhook_secret)
+            webhook_secret_record = await upsert_tenant_secret(
+                session,
+                account_id=principal.account_id,
+                provider=body.provider,
+                name=f"channel:{project_id}:{channel_id}:webhook-secret",
+                value=webhook_secret,
+            )
+            channel.webhook_secret_id = webhook_secret_record.id
         else:
             channel.max_webhook_secret_encrypted = encrypted_new_webhook_secret
             channel.webhook_secret_hash = hash_webhook_secret(new_webhook_secret)
@@ -359,3 +484,45 @@ async def connect_max_channel(
         )
 
     return MaxChannelConnectResponse.model_validate(response_data)
+
+
+@router.get(
+    "/projects/{project_id}/channels",
+    response_model=ChannelListResponse,
+    responses=COMMON_ERROR_RESPONSES,
+)
+async def list_project_channels(
+    project_id: str,
+    session: DatabaseSession,
+    principal: ProjectReader,
+) -> ChannelListResponse:
+    async with session.begin():
+        await require_project_access(
+            session,
+            principal,
+            project_id,
+            permission=ProjectPermission.READ,
+            required_scopes=("projects:read",),
+        )
+        channels = (
+            await session.scalars(
+                select(Channel)
+                .where(Channel.project_id == project_id)
+                .order_by(Channel.provider, Channel.channel_id)
+            )
+        ).all()
+        return ChannelListResponse(
+            items=[
+                ChannelListItem(
+                    project_id=channel.project_id,
+                    channel_id=channel.channel_id,
+                    provider=channel.provider,
+                    provider_channel_id=channel.max_bot_id,
+                    connected=channel.max_webhook_registered_at is not None,
+                    webhook_registered_at=channel.max_webhook_registered_at,
+                    created_at=channel.created_at,
+                    updated_at=channel.updated_at,
+                )
+                for channel in channels
+            ]
+        )

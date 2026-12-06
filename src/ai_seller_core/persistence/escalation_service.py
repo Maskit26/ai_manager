@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.application_models import Escalation
+from ai_seller_core.persistence.models import DialogSession
 
 
 async def handoff_dialog_to_operator(
@@ -25,6 +26,18 @@ async def handoff_dialog_to_operator(
 ) -> Escalation:
     if not session.in_transaction():
         raise RuntimeError("Dialog handoff requires an active transaction")
+
+    dialog = await session.scalar(
+        select(DialogSession)
+        .where(
+            DialogSession.project_id == project_id,
+            DialogSession.id == session_id,
+        )
+        .with_for_update()
+    )
+    if dialog is None:
+        raise LookupError("Dialog not found")
+    dialog.automation_paused = True
 
     escalation = await session.scalar(
         select(Escalation)

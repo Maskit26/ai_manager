@@ -11,6 +11,7 @@ from ai_seller_core.api.v1.operations import router as operations_router
 from ai_seller_core.api.v1.projects import router as projects_router
 from ai_seller_core.api.v1.realtime import router as realtime_router
 from ai_seller_core.api.v1.scenario_templates import router as scenario_templates_router
+from ai_seller_core.api.v1.secrets import router as secrets_router
 from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
 from ai_seller_core.api.v1.test_chats import router as test_chats_router
 from ai_seller_core.api.v1.token_auth import router as token_auth_router
@@ -31,6 +32,7 @@ router.include_router(dialogs_router)
 router.include_router(realtime_router)
 router.include_router(billing_router)
 router.include_router(channels_router)
+router.include_router(secrets_router)
 router.include_router(scenario_templates_router)
 router.include_router(token_auth_router)
 router.include_router(webhooks_router)

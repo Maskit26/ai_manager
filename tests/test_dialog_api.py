@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,17 +24,23 @@ from ai_seller_core.jobs.development_handlers import build_development_handlers
 from ai_seller_core.jobs.worker import Worker
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
 from ai_seller_core.persistence.base import get_session
+from ai_seller_core.persistence.escalation_service import handoff_dialog_to_operator
 from ai_seller_core.persistence.models import (
     Account,
+    AccountMembership,
     Agent,
     AgentRelease,
     BackgroundJob,
     Channel,
     ChatMessage,
+    DialogOperatorAssignment,
     DialogSession,
+    Escalation,
     InboxEvent,
     OutboxMessage,
     Project,
+    ProjectOperator,
+    User,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,7 +95,7 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
             session_factory = async_sessionmaker(engine, expire_on_commit=False)
             account_id = str(uuid4())
             project_id = str(uuid4())
-            channel_id = "test-channel"
+            channel_id = "max:test-channel"
             async with session_factory() as session, session.begin():
                 await session.execute(insert(Account).values(id=account_id, status="active"))
                 await session.execute(
@@ -161,8 +168,9 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 agent.active_release_id = release.id
                 agent.status = "active"
 
+            principal_user_id = str(uuid4())
             principal = Principal(
-                user_id=str(uuid4()),
+                user_id=principal_user_id,
                 account_id=account_id,
                 role=AccountRole.ADMIN,
                 scopes=frozenset({"dialogs:read", "dialogs:write"}),
@@ -173,6 +181,11 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
             app.include_router(v1_router)
             assert "/api/v1/projects/{project_id}/dialogs" in app.openapi()["paths"]
             assert "/api/v1/dialogs/{dialog_id}/messages" in app.openapi()["paths"]
+            assert "/api/v1/dialogs/{dialog_id}/read-cursor" in app.openapi()["paths"]
+            assert (
+                "/api/v1/dialogs/{dialog_id}/escalation/resolve"
+                in app.openapi()["paths"]
+            )
             assert (
                 "/api/v1/dialogs/{dialog_id}/escalation/accept"
                 in app.openapi()["paths"]
@@ -199,7 +212,7 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 outbox_sender=outbox_sender,
             )
 
-            async def run_worker(queue: str) -> None:
+            async def run_worker(queue: str, operation_id: str | None = None) -> None:
                 worker = Worker(
                     queue=queue,
                     handlers=handlers,
@@ -214,11 +227,18 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 worker_task = asyncio.create_task(worker.run(stop_event))
                 while True:
                     async with session_factory() as session:
+                        statement = select(BackgroundJob.status).where(
+                            BackgroundJob.queue == queue
+                        )
+                        if operation_id is not None:
+                            statement = statement.where(BackgroundJob.id == operation_id)
                         states = (
-                            await session.scalars(
-                                select(BackgroundJob.status).where(BackgroundJob.queue == queue)
-                            )
+                            await session.scalars(statement)
                         ).all()
+                    if operation_id is not None and not states:
+                        stop_event.set()
+                        await worker_task
+                        raise AssertionError(f"Dialog worker did not find operation {operation_id}")
                     if "dead_letter" in states:
                         stop_event.set()
                         await worker_task
@@ -287,16 +307,51 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 await run_worker("inbound_dialog")
                 await run_worker("outbound_delivery")
 
-                async with session_factory() as session:
+                async with session_factory() as session, session.begin():
                     dialog = await session.scalar(
                         select(DialogSession).where(DialogSession.project_id == project_id)
                     )
                     assert dialog is not None
                     dialog_id = dialog.id
+                    session.add(User(id=principal_user_id))
+                    await session.flush()
+                    session.add(
+                        AccountMembership(
+                            id=str(uuid4()),
+                            account_id=account_id,
+                            user_id=principal_user_id,
+                            role="admin",
+                            status="active",
+                        )
+                    )
 
                 listed = await client.get(f"/api/v1/projects/{project_id}/dialogs?state=active")
                 assert listed.status_code == 200
                 assert [item["id"] for item in listed.json()["items"]] == [dialog_id]
+
+                async with session_factory() as session:
+                    first_message_id = await session.scalar(
+                        select(ChatMessage.id)
+                        .where(ChatMessage.session_id == dialog_id)
+                        .limit(1)
+                    )
+                assert first_message_id is not None
+                saved_cursor = await client.put(
+                    f"/api/v1/dialogs/{dialog_id}/read-cursor",
+                    json={"last_message_id": first_message_id},
+                )
+                assert saved_cursor.status_code == 200
+                assert saved_cursor.json()["last_message_id"] == first_message_id
+                loaded_cursor = await client.get(
+                    f"/api/v1/dialogs/{dialog_id}/read-cursor"
+                )
+                assert loaded_cursor.status_code == 200
+                assert loaded_cursor.json()["last_message_id"] == first_message_id
+                invalid_cursor_message = await client.put(
+                    f"/api/v1/dialogs/{dialog_id}/read-cursor",
+                    json={"last_message_id": str(uuid4())},
+                )
+                assert invalid_cursor_message.status_code == 404
 
                 operator_message = await client.post(
                     f"/api/v1/dialogs/{dialog_id}/messages",
@@ -462,6 +517,126 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                             )
                         )
                     ) == "failed"
+            operator_user_id = str(uuid4())
+            operator_membership_id = str(uuid4())
+            async with session_factory() as session, session.begin():
+                session.add(User(id=operator_user_id))
+                await session.flush()
+                session.add(
+                    AccountMembership(
+                        id=operator_membership_id,
+                        account_id=account_id,
+                        user_id=operator_user_id,
+                        role="operator",
+                        status="active",
+                    )
+                )
+                await session.flush()
+                session.add(
+                    ProjectOperator(
+                        id=str(uuid4()),
+                        account_id=account_id,
+                        project_id=project_id,
+                        membership_id=operator_membership_id,
+                        status="active",
+                    )
+                )
+                dialog = await session.scalar(
+                    select(DialogSession).where(DialogSession.id == dialog_id)
+                )
+                assert dialog is not None
+                escalation = await handoff_dialog_to_operator(
+                    session,
+                    account_id=account_id,
+                    project_id=project_id,
+                    session_id=dialog_id,
+                    reason="operator_requested",
+                    summary="The customer requested an operator.",
+                    occurred_at=datetime.now(UTC),
+                )
+                assert dialog.automation_paused
+                escalation.assignee_membership_id = operator_membership_id
+                escalation.offer_accepted_at = datetime.now(UTC)
+                session.add(
+                    DialogOperatorAssignment(
+                        session_id=dialog_id,
+                        account_id=account_id,
+                        project_id=project_id,
+                        membership_id=operator_membership_id,
+                    )
+                )
+
+            current_principal[0] = Principal(
+                user_id=operator_user_id,
+                account_id=account_id,
+                role=AccountRole.OPERATOR,
+                scopes=frozenset({"dialogs:read", "dialogs:write"}),
+            )
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as finish_client:
+                finished = await finish_client.post(
+                    f"/api/v1/dialogs/{dialog_id}/escalation/resolve",
+                    headers={"Idempotency-Key": "escalation-finish-1"},
+                )
+            assert finished.status_code == 202
+            operation_id = finished.json()["operation_id"]
+            await run_worker("outbound_delivery", operation_id=operation_id)
+            async with session_factory() as session:
+                dialog = await session.scalar(
+                    select(DialogSession).where(DialogSession.id == dialog_id)
+                )
+                escalation = await session.scalar(
+                    select(Escalation).where(Escalation.session_id == dialog_id)
+                )
+                assignment = await session.scalar(
+                    select(DialogOperatorAssignment).where(
+                        DialogOperatorAssignment.session_id == dialog_id
+                    )
+                )
+                final_message = await session.scalar(
+                    select(ChatMessage).where(
+                        ChatMessage.session_id == dialog_id,
+                        ChatMessage.role == "operator",
+                        ChatMessage.content["text"].astext == "Спасибо за обращение!",
+                    )
+                )
+                operation = await session.get(BackgroundJob, operation_id)
+                final_outbox = (
+                    await session.scalars(
+                        select(OutboxMessage).where(
+                            OutboxMessage.chat_message_id == final_message.id
+                        )
+                    )
+                ).one_or_none() if final_message is not None else None
+                assert dialog is not None and not dialog.automation_paused
+                assert escalation is not None and escalation.status == "resolved"
+                assert escalation.assignee_membership_id is None
+                assert assignment is None
+                assert final_message is not None
+                assert final_outbox is not None and final_outbox.status == "delivered"
+                assert operation is not None and operation.status == "completed"
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as status_client:
+                operation_status = await status_client.get(
+                    f"/api/v1/operations/{operation_id}"
+                )
+                assert operation_status.status_code == 200
+                assert operation_status.json()["status"] == "succeeded"
+                current_principal[0] = Principal(
+                    user_id=str(uuid4()),
+                    account_id=account_id,
+                    role=AccountRole.OPERATOR,
+                    scopes=frozenset({"dialogs:read"}),
+                )
+                unauthorized_operation_status = await status_client.get(
+                    f"/api/v1/operations/{operation_id}"
+                )
+                assert unauthorized_operation_status.status_code == 404
+            current_principal[0] = principal
         finally:
             await engine.dispose()
             async with admin_engine.begin() as connection:
