@@ -52,6 +52,13 @@ class TenantSecretListResponse(BaseModel):
 @router.get(
     "/projects/{project_id}/secrets",
     response_model=TenantSecretListResponse,
+    summary="Получить список секретов проекта",
+    description=(
+        "Возвращает метаданные секретов каналов проекта без их значений. "
+        "Вход: `project_id` в пути, Bearer JWT со scope `projects:write` "
+        "и правом `MANAGE`; тело не требуется. Ответ HTTP 200 содержит `items` "
+        "с полями `id`, `provider`, `name`, `created_at` и `updated_at`."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 async def list_tenant_secrets(
@@ -96,6 +103,14 @@ async def list_tenant_secrets(
 @router.put(
     "/projects/{project_id}/secrets",
     response_model=TenantSecretMetadata,
+    summary="Создать или обновить секрет проекта",
+    description=(
+        "Создаёт или обновляет зашифрованный секрет канала проекта. Вход: "
+        "`project_id` в пути, Bearer JWT со scope `projects:write` и правом "
+        "`MANAGE`, JSON с `provider`, `name` и непустым объектом `values`. "
+        "Возвращает HTTP 200 только с метаданными секрета (`id`, `provider`, "
+        "`name`, `created_at`, `updated_at`); значения секрета не возвращаются."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 async def upsert_tenant_secret_endpoint(

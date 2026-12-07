@@ -327,6 +327,14 @@ async def _validate_current_draft(
     response_model=TestChatSessionRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create the current isolated test chat",
+    description=(
+        "Создаёт текущую изолированную тестовую сессию агента проекта. Вход: "
+        "`project_id` в пути, Bearer JWT с правом `MANAGE` и заголовок "
+        "`Idempotency-Key`; тело не требуется. Возвращает HTTP 201 с "
+        "`test_session_id`, `current_run_id` и состоянием сессии. Возвращает "
+        "409, если сессия уже существует, 404, если агент не найден, и 422, "
+        "если конфигурация draft невалидна."
+    ),
 )
 async def create_test_chat(
     project_id: UUID,
@@ -390,6 +398,12 @@ async def create_test_chat(
     "/current",
     response_model=TestChatSessionRead,
     summary="Get the current isolated test chat",
+    description=(
+        "Возвращает текущую изолированную тестовую сессию агента проекта для "
+        "пользователя, которому она принадлежит. Вход: `project_id` в пути "
+        "и Bearer JWT; тело не требуется. Ответ HTTP 200 содержит данные "
+        "сессии. Если сессия отсутствует или недоступна, возвращается 404."
+    ),
 )
 async def get_current_test_chat(
     project_id: UUID,
@@ -423,6 +437,13 @@ async def get_current_test_chat(
     "/{test_session_id}",
     response_model=TestChatSessionRead,
     summary="Get an isolated test chat",
+    description=(
+        "Возвращает изолированную тестовую сессию по идентификатору. Вход: "
+        "`project_id` и `test_session_id` (UUID) в пути, Bearer JWT; тело "
+        "не требуется. Доступна только создавшему её пользователю. Ответ "
+        "HTTP 200 содержит данные сессии; если сессия отсутствует или "
+        "недоступна, возвращается 404."
+    ),
 )
 async def get_test_chat(
     project_id: UUID,
@@ -450,6 +471,12 @@ async def get_test_chat(
     "/{test_session_id}/messages",
     response_model=TestChatMessagesRead,
     summary="Get the current test-chat transcript",
+    description=(
+        "Возвращает сообщения текущего прогона изолированного тест-чата. "
+        "Вход: `project_id` и `test_session_id` в пути, Bearer JWT; тело "
+        "не требуется. Ответ HTTP 200 содержит `items` и `next_cursor` "
+        "(сейчас всегда `null`); если сессия недоступна, возвращается 404."
+    ),
 )
 async def get_test_chat_messages(
     project_id: UUID,
@@ -491,6 +518,15 @@ async def get_test_chat_messages(
     response_model=TestChatOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Send a message to the isolated test chat",
+    description=(
+        "Принимает пользовательское сообщение и ставит его обработку в очередь "
+        "изолированного тест-чата. Вход: `project_id` и `test_session_id` "
+        "в пути, JSON с `content` длиной 1-10000 символов, Bearer JWT с правом "
+        "`MANAGE` и заголовок `Idempotency-Key`. Возвращает HTTP 202 с "
+        "`status: accepted`, `operation_id` и `message_id`. Возвращает 409, "
+        "если сессия на паузе или уже обрабатывает операцию, и 422, если draft "
+        "невалиден."
+    ),
 )
 async def send_test_chat_message(
     project_id: UUID,
@@ -597,6 +633,15 @@ async def send_test_chat_message(
     response_model=TestChatOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Edit the last user message in the isolated test chat",
+    description=(
+        "Заменяет последнее пользовательское сообщение в изолированном тест-чате "
+        "и ставит его повторную обработку в очередь с сохранением предшествующего "
+        "контекста. Вход: `project_id`, `test_session_id` и `message_id` (UUID) "
+        "в пути, JSON с `content` длиной 1-10000 символов, Bearer JWT с правом "
+        "`MANAGE` и заголовок `Idempotency-Key`. Возвращает HTTP 202 с "
+        "`status: accepted`, `operation_id` и `message_id`. Редактировать можно "
+        "только последнее сообщение пользователя; иначе возвращается 409."
+    ),
 )
 async def edit_last_test_chat_message(
     project_id: UUID,
@@ -794,6 +839,13 @@ async def _control_test_chat(
     response_model=TestChatControlOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Start a new isolated test chat",
+    description=(
+        "Запускает новый прогон изолированного тест-чата с новым `run_id`. "
+        "Вход: `project_id` и `test_session_id` в пути, Bearer JWT с правом "
+        "`MANAGE` и заголовок `Idempotency-Key`; тело не требуется. Возвращает "
+        "HTTP 202 с `status: accepted` и `operation_id`. Операция отклоняется "
+        "с 409, если сессия на паузе или уже выполняется другая операция."
+    ),
 )
 async def restart_test_chat(
     project_id: UUID,
@@ -817,6 +869,13 @@ async def restart_test_chat(
     response_model=TestChatControlOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Pause the isolated test chat",
+    description=(
+        "Ставит изолированный тест-чат на паузу через фоновую операцию. Вход: "
+        "`project_id` и `test_session_id` в пути, Bearer JWT с правом `MANAGE` "
+        "и заголовок `Idempotency-Key`; тело не требуется. Возвращает HTTP 202 "
+        "с `status: accepted` и `operation_id`; итог операции можно проверить "
+        "через API статуса операций."
+    ),
 )
 async def pause_test_chat(
     project_id: UUID,
@@ -840,6 +899,13 @@ async def pause_test_chat(
     response_model=TestChatControlOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Resume the isolated test chat",
+    description=(
+        "Снимает паузу с изолированного тест-чата через фоновую операцию. "
+        "Вход: `project_id` и `test_session_id` в пути, Bearer JWT с правом "
+        "`MANAGE` и заголовок `Idempotency-Key`; тело не требуется. Возвращает "
+        "HTTP 202 с `status: accepted` и `operation_id`; итог операции можно "
+        "проверить через API статуса операций."
+    ),
 )
 async def resume_test_chat(
     project_id: UUID,

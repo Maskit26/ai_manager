@@ -209,6 +209,16 @@ async def _register_max_webhook(
     response_model=MaxChannelConnectResponse,
     status_code=status.HTTP_200_OK,
     summary="Connect a supported channel provider",
+    description=(
+        "Подключает поддерживаемый канал к проекту; сейчас реализован только MAX. "
+        "Вход: `project_id` в пути, JSON с `provider` и одним из полей "
+        "`bot_access_token` или `credential_secret_id`, Bearer JWT со scope "
+        "`projects:write` и правом `MANAGE`, заголовок `Idempotency-Key`. "
+        "При успехе возвращает HTTP 200 с `project_id`, `channel_id`, данными бота "
+        "и `webhook_url`. Возвращает 422 для неподдерживаемого провайдера или "
+        "невалидных credentials, 404 если секрет не найден, 409 если бот или "
+        "канал уже подключён, 502 если MAX недоступен."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 @router.post(
@@ -489,6 +499,15 @@ async def connect_max_channel(
 @router.get(
     "/projects/{project_id}/channels",
     response_model=ChannelListResponse,
+    summary="Получить список каналов проекта",
+    description=(
+        "Возвращает каналы проекта без секретных данных провайдера. Вход: "
+        "`project_id` в пути и Bearer JWT со scope `projects:read` и правом "
+        "чтения проекта; параметры запроса и тело не требуются. Ответ HTTP 200 "
+        "содержит `items` с `project_id`, `channel_id`, `provider`, "
+        "`provider_channel_id`, `connected`, `webhook_registered_at`, "
+        "`created_at` и `updated_at`."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 async def list_project_channels(

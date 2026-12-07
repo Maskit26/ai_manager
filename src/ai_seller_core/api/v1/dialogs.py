@@ -446,6 +446,14 @@ async def _submit_dialog_write(
     "/dialogs/{dialog_id}/escalation/accept",
     response_model=DialogWriteAccepted,
     status_code=status.HTTP_202_ACCEPTED,
+    summary="Принять эскалацию диалога",
+    description=(
+        "Принимает открытую эскалацию активного диалога и передаёт действие "
+        "фоновой задаче. Вход: `dialog_id` в пути, Bearer JWT со scope "
+        "`dialogs:write` и заголовок `Idempotency-Key`; тело не требуется. "
+        "Возвращает HTTP 202 с `status: accepted` и `job_id`. Возвращает 404, "
+        "если открытая эскалация не найдена, и 409, если диалог неактивен."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 async def accept_dialog_escalation(
@@ -544,6 +552,14 @@ async def _read_cursor_identity(
 @router.get(
     "/dialogs/{dialog_id}/read-cursor",
     response_model=DialogReadCursorResponse,
+    summary="Получить курсор прочтения диалога",
+    description=(
+        "Возвращает сохранённую позицию прочтения диалога для текущего оператора. "
+        "Вход: `dialog_id` в пути и Bearer JWT со scope `dialogs:read`; тело "
+        "не требуется. Ответ HTTP 200 содержит `dialog_id`, `membership_id`, "
+        "`last_message_id` и `last_read_at`; значения курсора отсутствуют "
+        "(равны `null`), если оператор ещё не сохранял позицию."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 async def get_dialog_read_cursor(
@@ -578,9 +594,18 @@ async def get_dialog_read_cursor(
 
 
 @router.put(
-        "/dialogs/{dialog_id}/read-cursor",
-        response_model=DialogReadCursorResponse,
-        responses=COMMON_ERROR_RESPONSES,
+    "/dialogs/{dialog_id}/read-cursor",
+    response_model=DialogReadCursorResponse,
+    summary="Обновить курсор прочтения диалога",
+    description=(
+        "Создаёт или обновляет позицию прочтения диалога для текущего оператора. "
+        "Вход: `dialog_id` в пути, Bearer JWT со scope `dialogs:read` и JSON "
+        "с необязательным `last_message_id`; переданное сообщение должно "
+        "принадлежать этому диалогу. Возвращает HTTP 200 с актуальными "
+        "`dialog_id`, `membership_id`, `last_message_id` и `last_read_at`. "
+        "Возвращает 404, если диалог или указанное сообщение не найдено."
+    ),
+    responses=COMMON_ERROR_RESPONSES,
 )
 async def update_dialog_read_cursor(
         dialog_id: str,
@@ -647,10 +672,21 @@ async def update_dialog_read_cursor(
 
 
 @router.post(
-        "/dialogs/{dialog_id}/escalation/resolve",
-        response_model=DialogEscalationFinishResponse,
-        status_code=status.HTTP_202_ACCEPTED,
-        responses=COMMON_ERROR_RESPONSES,
+    "/dialogs/{dialog_id}/escalation/resolve",
+    response_model=DialogEscalationFinishResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Завершить эскалацию диалога",
+    description=(
+        "Завершает открытую эскалацию активного диалога, снимает назначение "
+        "оператора и паузу автоматизации, затем ставит финальное сообщение "
+        "оператора в Outbox. Вход: `dialog_id` в пути, Bearer JWT со scope "
+        "`dialogs:write` и заголовок `Idempotency-Key`; тело не требуется. "
+        "Возвращает HTTP 202 с `status: resolved`, `operation_id` и "
+        "`delivery_status: queued`; доставку можно отслеживать через API операций. "
+        "Возвращает 404, если открытая эскалация не найдена, и 409, если диалог "
+        "неактивен или занят."
+    ),
+    responses=COMMON_ERROR_RESPONSES,
 )
 async def finish_dialog_escalation(
         dialog_id: str,
@@ -761,6 +797,16 @@ async def finish_dialog_escalation(
 @router.post(
     "/dialogs/{dialog_id}/escalations/{escalation_id}/claim",
     response_model=EscalationClaimed,
+    summary="Взять пропущенную эскалацию в работу",
+    description=(
+        "Назначает текущего оператора на пропущенную эскалацию диалога. "
+        "Вход: `dialog_id` и `escalation_id` в пути, Bearer JWT со scope "
+        "`dialogs:write`, активное членство оператора в проекте и "
+        "`Idempotency-Key`; тело не требуется. Возвращает HTTP 200 с "
+        "`status: claimed`, `escalation_id` и `dialog_id`. Возвращает 404, "
+        "если диалог или пропущенная эскалация не найдены, и 409, если диалог "
+        "неактивен."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 async def claim_missed_dialog_escalation(
@@ -838,6 +884,14 @@ async def claim_missed_dialog_escalation(
 @router.get(
     "/projects/{project_id}/escalations",
     response_model=EscalationListResponse,
+    summary="Получить эскалации проекта",
+    description=(
+        "Возвращает список эскалаций проекта с курсорной пагинацией. Вход: "
+        "`project_id` в пути, параметры `limit` (1-100, по умолчанию 50) "
+        "и `cursor`, Bearer JWT со scope `dialogs:read`; для оператора требуется "
+        "активный доступ к проекту. Ответ HTTP 200 содержит `items` и "
+        "`next_cursor`."
+    ),
     responses=COMMON_ERROR_RESPONSES,
 )
 async def list_project_escalations(

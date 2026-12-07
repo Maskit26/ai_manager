@@ -61,6 +61,16 @@ class OperationStatusRead(BaseModel):
     "/{operation_id}",
     response_model=OperationStatusRead,
     summary="Get the status of an asynchronous operation",
+    description=(
+        "Возвращает статус фоновой операции по `operation_id` (UUID). Требуется "
+        "Bearer JWT со scope `dialogs:read`: владелец или администратор видит "
+        "операции доступных ему проектов, оператор — только доставки из "
+        "назначенных диалогов или собственные доставки завершения эскалации. "
+        "Ответ HTTP 200 содержит `operation_id`, `status` (`queued`, "
+        "`processing`, `succeeded` или `failed`), `created_at`, `updated_at` "
+        "и `error` при неудаче. Если операция отсутствует или недоступна, "
+        "возвращается 404."
+    ),
 )
 async def get_operation_status(
     operation_id: UUID,
