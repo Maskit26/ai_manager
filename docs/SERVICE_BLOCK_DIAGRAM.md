@@ -164,7 +164,8 @@ flowchart TD
     Stop --> PersistStop["PostgreSQL: зафиксировать событие"]
     Policy -->|"Да"| Context["Сформировать очищенный контекст<br/>и передать MAX capabilities"]
     Context --> LLM["Один LLM provider через внутренний интерфейс"]
-    LLM --> ModelResult{"Ответ или tool call?"}
+    LLM --> ExtractValidate["Проверить extracted_values<br/>по extraction_schema узла и политике данных"]
+    ExtractValidate --> ModelResult{"Ответ или tool call?"}
     ModelResult -->|"Ответ"| Compose["Response Composer"]
     ModelResult -->|"search_products"| ProductTool["Tool Executor: search_products"]
     ModelResult -->|"search_knowledge"| KBTool["Tool Executor: search_knowledge"]
@@ -172,13 +173,13 @@ flowchart TD
     Catalog --> ToolResult["Вернуть проверенные данные модели"]
     KBTool --> Knowledge["Найти фрагменты базы знаний<br/>с фильтром project_id"]
     Knowledge --> KBResult["Вернуть релевантные фрагменты модели"]
-    ToolResult --> LLM
+    ToolResult -->|"Результат конкретного поиска;<br/>domain tool ведёт zero/multiple-result state"| LLM
     KBResult --> LLM
     LLM --> Compose
 
     Compose --> Validate["Проверить коммерческие данные,<br/>формат MAX и актуальность ответа"]
 
-        Validate --> CommitTurn["commit_turn: короткая транзакция под блокировкой сессии;<br/>проверка fence + история + состояние + Outbox"]
+        Validate --> CommitTurn["commit_turn: короткая транзакция под блокировкой сессии;<br/>проверка fence + история + extracted dialog_variables + состояние + Outbox"]
         CommitTurn --> Outbox["worker-delivery забирает Outbox job"]
     Outbox --> Preflight["Непосредственно перед отправкой проверить:<br/>актуальность диалога, эскалацию,<br/>operator pause и deadline"]
     Preflight --> CanSend{"Отправка разрешена?"}
