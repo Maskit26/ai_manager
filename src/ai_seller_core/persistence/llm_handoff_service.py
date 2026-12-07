@@ -23,6 +23,10 @@ class LLMProviderCallError(Exception):
     pass
 
 
+class LLMProviderAmbiguousError(Exception):
+    """The provider may have processed the call; its reservation must be retained."""
+
+
 @dataclass(frozen=True)
 class LLMProviderResult[ResponseT]:
     response: ResponseT

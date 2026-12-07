@@ -28,6 +28,8 @@ class ToolCall:
 class ModelTurn:
     text: str | None
     tool_calls: tuple[ToolCall, ...] = ()
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 class LLMProvider(Protocol):
