@@ -7,6 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.validation import ValidationIssue, format_field_path
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
+from ai_seller_core.persistence.agent_release_projection_service import (
+    prepare_release_runtime_projection,
+)
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease, Project
@@ -14,6 +17,10 @@ from ai_seller_core.scenarios.config import (
     ResponseSettings,
     ScenarioGraphValidationError,
     validate_scenario_graph,
+)
+from ai_seller_core.scenarios.migration import (
+    ScenarioGraphMigrationError,
+    migrate_scenario_graph,
 )
 
 
@@ -76,6 +83,19 @@ EXCLUDED_CONFIG_KEYS = frozenset(
 def _require_transaction(db: AsyncSession) -> None:
     if not db.in_transaction():
         raise RuntimeError("Agent release operations require an active transaction")
+
+
+def _canonicalize_config(config: dict[str, Any]) -> dict[str, Any]:
+    canonical = deepcopy(config)
+    graph = canonical.get("scenario_graph")
+    if graph is None:
+        return canonical
+    try:
+        canonical_graph, _ = migrate_scenario_graph(graph)
+    except ScenarioGraphMigrationError as exc:
+        raise AgentConfigValidationError(str(exc)) from exc
+    canonical["scenario_graph"] = canonical_graph
+    return canonical
 
 
 async def validate_agent_draft_config(
@@ -150,8 +170,7 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
             settings = ResponseSettings.model_validate(response_settings)
         except ValidationError as exc:
             raise AgentConfigValidationError(
-                "Invalid response_settings; unmatched_action must be "
-                "'handoff_to_operator'",
+                "Invalid response_settings; unmatched_action must be 'handoff_to_operator'",
                 details=[
                     ValidationIssue(
                         field=format_field_path(
@@ -251,10 +270,7 @@ async def create_agent(db: AsyncSession, *, principal: Principal, project_id: st
         AgentDraft(
             project_id=project_id,
             agent_id=agent.id,
-            config={
-                "response_settings": ResponseSettings()
-                .model_dump(exclude_none=True)
-            },
+            config={"response_settings": ResponseSettings().model_dump(exclude_none=True)},
         )
     )
     await db.flush()
@@ -293,7 +309,8 @@ async def save_agent_draft(
 ) -> AgentDraft:
     _require_transaction(db)
     await _require_configuration_access(db, principal=principal, project_id=project_id)
-    _validate_config(config)
+    canonical_config = _canonicalize_config(config)
+    _validate_config(canonical_config)
     agent = await db.scalar(select(Agent).where(Agent.project_id == project_id).with_for_update())
     if agent is None:
         raise LookupError(f"No agent exists for project {project_id!r}")
@@ -310,12 +327,12 @@ async def save_agent_draft(
         draft = AgentDraft(
             project_id=project_id,
             agent_id=agent.id,
-            config=deepcopy(config),
+            config=canonical_config,
             layout=deepcopy(layout) if layout is not None else {},
         )
         db.add(draft)
     else:
-        draft.config = deepcopy(config)
+        draft.config = canonical_config
         if layout is not None:
             draft.layout = deepcopy(layout)
         draft.revision += 1
@@ -348,7 +365,9 @@ async def publish_agent_release(
     )
     if draft is None:
         raise LookupError(f"No draft exists for agent {agent.id!r}")
-    _validate_config(draft.config, published=True)
+    canonical_config = _canonicalize_config(draft.config)
+    _validate_config(canonical_config, published=True)
+    draft.config = canonical_config
 
     latest_version = await db.scalar(
         select(func.max(AgentRelease.version)).where(AgentRelease.agent_id == agent.id)
@@ -358,14 +377,15 @@ async def publish_agent_release(
         agent_id=agent.id,
         version=(latest_version or 0) + 1,
         snapshot={
-            **deepcopy(draft.config),
+            **deepcopy(canonical_config),
             "response_settings": ResponseSettings.model_validate(
-                draft.config.get("response_settings", {})
+                canonical_config.get("response_settings", {})
             ).model_dump(exclude_none=True),
         },
     )
     db.add(release)
     await db.flush()
+    await prepare_release_runtime_projection(db, release)
 
     agent.active_release_id = release.id
     if agent.status == "draft":

@@ -19,6 +19,9 @@ from ai_seller_core.dialog.session_service import (
     commit_turn,
     open_or_resume_session,
 )
+from ai_seller_core.persistence.agent_release_projection_service import (
+    get_verified_release_runtime_snapshot,
+)
 from ai_seller_core.persistence.base import SessionFactory
 from ai_seller_core.persistence.escalation_service import (
     handoff_dialog_to_operator,
@@ -55,9 +58,7 @@ class EventDecoder(Protocol):
 
 
 class DialogRuntime(Protocol):
-    async def respond(
-        self, message: InboundMessage
-    ) -> str | DialogRuntimeResult: ...
+    async def respond(self, message: InboundMessage) -> str | DialogRuntimeResult: ...
 
 
 RuntimeFactory = Callable[
@@ -161,7 +162,7 @@ def build_inbound_event_handler(
             )
             if release is None:
                 raise RuntimeError("Active agent release could not be loaded")
-            release_snapshot = release.snapshot
+            release_snapshot = await get_verified_release_runtime_snapshot(db, release)
             response_settings = ResponseSettings.model_validate(
                 release_snapshot.get("response_settings") or {}
             )

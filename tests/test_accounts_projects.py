@@ -24,6 +24,9 @@ from ai_seller_core.persistence.access_policy import (
     PlatformPrincipal,
     Principal,
 )
+from ai_seller_core.persistence.agent_release_projection_service import (
+    prepare_release_runtime_projection,
+)
 from ai_seller_core.persistence.idempotency_service import (
     IdempotencyConflictError,
     execute_idempotently,
@@ -1499,6 +1502,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
     from ai_seller_core.persistence.entitlements_service import EntitlementAccessError
     from ai_seller_core.persistence.models import (
         AgentRelease,
+        AgentReleaseRuntimeProjection,
         ChatMessage,
         DialogSession,
         DomainEvent,
@@ -1506,6 +1510,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
     )
     from ai_seller_core.persistence.project_service import create_project, update_project
     from ai_seller_core.persistence.session_lease import acquire_session_lease
+    from ai_seller_core.scenarios.migration import migrate_agent_snapshot
 
     test_database_url = os.environ.pop("DATABASE_URL", None)
     try:
@@ -1888,7 +1893,49 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         principal=principal,
                         project_id="agent-test-project",
                     )
-                    assert release_1.snapshot == config_for(1)
+                    expected_release_1, _ = migrate_agent_snapshot(config_for(1))
+                    assert release_1.snapshot == expected_release_1
+                    release_1_projection = await db.scalar(
+                        select(AgentReleaseRuntimeProjection).where(
+                            AgentReleaseRuntimeProjection.release_id == release_1.id,
+                            AgentReleaseRuntimeProjection.target_schema_version == 2,
+                        )
+                    )
+                    assert release_1_projection is not None
+                    assert release_1_projection.status == "valid"
+                    assert release_1_projection.source_snapshot_hash
+                    assert release_1_projection.projection == release_1.snapshot
+                    with pytest.raises(DBAPIError):
+                        async with db.begin_nested():
+                            await db.execute(
+                                update(AgentReleaseRuntimeProjection)
+                                .where(
+                                    AgentReleaseRuntimeProjection.release_id
+                                    == release_1.id,
+                                    AgentReleaseRuntimeProjection.target_schema_version
+                                    == 2,
+                                )
+                                .values(status="failed")
+                            )
+
+                    legacy_release = AgentRelease(
+                        id=str(uuid4()),
+                        project_id=release_1.project_id,
+                        agent_id=release_1.agent_id,
+                        version=100,
+                        snapshot=config_for(1),
+                    )
+                    db.add(legacy_release)
+                    await db.flush()
+                    legacy_projection = await prepare_release_runtime_projection(
+                        db, legacy_release
+                    )
+                    assert legacy_release.snapshot == config_for(1)
+                    assert legacy_projection.status == "valid"
+                    assert legacy_projection.migration_chain == ["v1->v2"]
+                    assert legacy_projection.projection == migrate_agent_snapshot(
+                        legacy_release.snapshot
+                    )[0]
                     release_1_id = release_1.id
 
             async with AsyncSession(engine) as db:
@@ -2009,8 +2056,8 @@ def test_agent_release_lifecycle_postgresql() -> None:
                 async with db.begin():
                     await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
                     for release_id, expected_snapshot in (
-                        (release_1_id, config_for(1)),
-                        (release_2_id, config_for(2)),
+                        (release_1_id, expected_release_1),
+                        (release_2_id, migrate_agent_snapshot(config_for(2))[0]),
                     ):
                         release = await db.scalar(
                             select(AgentRelease).where(AgentRelease.id == release_id)

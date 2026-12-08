@@ -685,9 +685,7 @@ class AgentTestSession(Base):
         ForeignKey("users.id", name="fk_agent_test_sessions_user", ondelete="RESTRICT"),
         nullable=False,
     )
-    current_run_id: Mapped[str] = mapped_column(
-        String(36), nullable=False, default=new_id
-    )
+    current_run_id: Mapped[str] = mapped_column(String(36), nullable=False, default=new_id)
     is_paused: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
@@ -782,6 +780,55 @@ class AgentRelease(Base):
     )
 
 
+class AgentReleaseRuntimeProjection(Base):
+    __tablename__ = "agent_release_runtime_projections"
+    __table_args__ = (
+        Index(
+            "ix_agent_release_runtime_projections_project_status",
+            "project_id",
+            "status",
+        ),
+        CheckConstraint(
+            "status IN ('valid', 'failed')",
+            name="ck_agent_release_runtime_projections_status",
+        ),
+        CheckConstraint(
+            "target_schema_version > 0",
+            name="ck_agent_release_runtime_projections_version_positive",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(projection) = 'object' OR projection IS NULL",
+            name="ck_agent_release_runtime_projections_projection_object",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "agent_id", "release_id"],
+            ["agent_releases.project_id", "agent_releases.agent_id", "agent_releases.id"],
+            name="fk_agent_release_runtime_projections_release",
+            ondelete="CASCADE",
+        ),
+    )
+
+    release_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    target_schema_version: Mapped[int] = mapped_column(Integer, primary_key=True, nullable=False)
+    source_snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    projection: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    migration_chain: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    diagnostic_code: Mapped[str | None] = mapped_column(String(100))
+    diagnostic_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 class BackgroundJob(Base):
     __tablename__ = "background_jobs"
     __table_args__ = (
@@ -846,8 +893,7 @@ class AgentTestChatEvent(Base):
             name="ck_agent_test_chat_events_payload",
         ),
         CheckConstraint(
-            "status IS NULL OR status IN "
-            "('queued', 'processing', 'succeeded', 'failed')",
+            "status IS NULL OR status IN ('queued', 'processing', 'succeeded', 'failed')",
             name="ck_agent_test_chat_events_operation_status",
         ),
         Index(

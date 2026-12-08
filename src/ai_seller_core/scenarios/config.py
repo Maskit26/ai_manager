@@ -90,8 +90,60 @@ class EndNode(_StrictModel):
     type: Literal["end"]
 
 
+class LlmOutcome(_StrictModel):
+    id: NonEmptyString
+    description: NonEmptyString
+
+    @field_validator("id", "description")
+    @classmethod
+    def reject_blank_values(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("LLM outcome fields must not be blank")
+        return value
+
+
+class ExtractionField(_StrictModel):
+    key: NonEmptyString
+    type: Literal["string", "integer", "decimal", "boolean"]
+    description: NonEmptyString
+    required: bool
+
+    @field_validator("key", "description")
+    @classmethod
+    def reject_blank_values(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Extraction fields must not be blank")
+        return value
+
+
+class LlmNode(_StrictModel):
+    id: NonEmptyString
+    type: Literal["llm"]
+    goal: NonEmptyString
+    completion_condition: NonEmptyString
+    outcomes: Annotated[list[LlmOutcome], Field(min_length=1)]
+    allowed_tools: list[NonEmptyString] = Field(default_factory=list)
+    extraction_schema: list[ExtractionField] = Field(default_factory=list)
+
+    @field_validator("goal", "completion_condition")
+    @classmethod
+    def reject_blank_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("LLM node text fields must not be blank")
+        return value
+
+    @field_validator("allowed_tools")
+    @classmethod
+    def validate_allowed_tools(cls, values: list[str]) -> list[str]:
+        if any(not value.strip() for value in values):
+            raise ValueError("Allowed tool IDs must not be blank")
+        if len(values) != len(set(values)):
+            raise ValueError("Allowed tool IDs must be unique")
+        return values
+
+
 ScenarioNode = Annotated[
-    TriggerNode | ConditionNode | ActionNode | EndNode,
+    TriggerNode | ConditionNode | ActionNode | EndNode | LlmNode,
     Field(discriminator="type"),
 ]
 
@@ -99,7 +151,7 @@ ScenarioNode = Annotated[
 class ScenarioEdge(_StrictModel):
     source: NonEmptyString
     target: NonEmptyString
-    branch: Literal["true", "false"] | None = None
+    branch: NonEmptyString | None = None
 
 
 class Scenario(_StrictModel):
@@ -113,7 +165,7 @@ class Scenario(_StrictModel):
 
 
 class ScenarioGraph(_StrictModel):
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
     groups: list[ScenarioGroup]
     scenarios: list[Scenario]
 
@@ -176,21 +228,28 @@ def validate_scenario_graph(value: object) -> ScenarioGraph:
                     )
                 ],
             )
-        _validate_scenario(scenario, scenario_index)
+        _validate_scenario(
+            scenario,
+            scenario_index,
+            schema_version=graph.schema_version,
+        )
 
     return graph
 
 
-def _validate_scenario(scenario: Scenario, scenario_index: int) -> None:
+def _validate_scenario(
+    scenario: Scenario,
+    scenario_index: int,
+    *,
+    schema_version: int,
+) -> None:
     scenario_path = ("scenarios", scenario_index)
     if len(scenario.nodes) > MAX_SCENARIO_NODES:
         raise ScenarioGraphValidationError(
             f"Scenario {scenario.id!r} exceeds the {MAX_SCENARIO_NODES}-node limit",
             details=[
                 ValidationIssue(
-                    field=format_field_path(
-                        "scenario_graph", (*scenario_path, "nodes")
-                    ),
+                    field=format_field_path("scenario_graph", (*scenario_path, "nodes")),
                     reason=f"Scenario exceeds the {MAX_SCENARIO_NODES}-node limit",
                 )
             ],
@@ -202,9 +261,7 @@ def _validate_scenario(scenario: Scenario, scenario_index: int) -> None:
             f"Scenario {scenario.id!r} has duplicate node IDs",
             details=[
                 ValidationIssue(
-                    field=format_field_path(
-                        "scenario_graph", (*scenario_path, "nodes")
-                    ),
+                    field=format_field_path("scenario_graph", (*scenario_path, "nodes")),
                     reason="Node IDs must be unique within a scenario",
                 )
             ],
@@ -217,17 +274,27 @@ def _validate_scenario(scenario: Scenario, scenario_index: int) -> None:
             f"Scenario {scenario.id!r} must have one trigger as its entry node",
             details=[
                 ValidationIssue(
-                    field=format_field_path(
-                        "scenario_graph", (*scenario_path, "entry_node_id")
-                    ),
+                    field=format_field_path("scenario_graph", (*scenario_path, "entry_node_id")),
                     reason="The entry node must be the scenario's only trigger node",
                 )
             ],
         )
 
-    outgoing: dict[str, list[ScenarioEdge]] = {
-        node_id: [] for node_id in node_by_id
-    }
+    if schema_version == 1 and any(isinstance(node, LlmNode) for node in scenario.nodes):
+        raise ScenarioGraphValidationError(
+            "LLM nodes require scenario_graph schema version 2",
+            details=[
+                ValidationIssue(
+                    field=format_field_path(
+                        "scenario_graph",
+                        ("schema_version",),
+                    ),
+                    reason="LLM nodes are supported only by scenario_graph v2",
+                )
+            ],
+        )
+
+    outgoing: dict[str, list[ScenarioEdge]] = {node_id: [] for node_id in node_by_id}
     for edge_index, edge in enumerate(scenario.edges):
         if edge.source not in node_by_id:
             raise ScenarioGraphValidationError(
@@ -256,30 +323,30 @@ def _validate_scenario(scenario: Scenario, scenario_index: int) -> None:
                 ],
             )
         source = node_by_id[edge.source]
-        if isinstance(source, ConditionNode):
+        if isinstance(source, ConditionNode | LlmNode):
             if edge.branch is None:
                 raise ScenarioGraphValidationError(
-                    f"Condition node {source.id!r} requires true/false branches",
+                    f"Branched node {source.id!r} requires a branch",
                     details=[
                         ValidationIssue(
                             field=format_field_path(
                                 "scenario_graph",
                                 (*scenario_path, "edges", edge_index, "branch"),
                             ),
-                            reason="Condition edges require a true or false branch",
+                            reason="Branched node edges require a branch",
                         )
                     ],
                 )
         elif edge.branch is not None:
             raise ScenarioGraphValidationError(
-                "Only condition nodes may have branched edges",
+                "Only condition and LLM nodes may have branched edges",
                 details=[
                     ValidationIssue(
                         field=format_field_path(
                             "scenario_graph",
                             (*scenario_path, "edges", edge_index, "branch"),
                         ),
-                        reason="Only condition nodes may have branched edges",
+                        reason="Only condition and LLM nodes may have branched edges",
                     )
                 ],
             )
@@ -308,6 +375,44 @@ def _validate_scenario(scenario: Scenario, scenario_index: int) -> None:
                         ValidationIssue(
                             field=format_field_path("scenario_graph", node_path),
                             reason="Condition nodes require one true and one false edge",
+                        )
+                    ],
+                )
+        elif isinstance(node, LlmNode):
+            outcome_ids = [outcome.id for outcome in node.outcomes]
+            if len(outcome_ids) != len(set(outcome_ids)):
+                raise ScenarioGraphValidationError(
+                    f"LLM node {node.id!r} has duplicate outcome IDs",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path("scenario_graph", node_path),
+                            reason="LLM outcome IDs must be unique within a node",
+                        )
+                    ],
+                )
+            extraction_keys = [field.key for field in node.extraction_schema]
+            if len(extraction_keys) != len(set(extraction_keys)):
+                raise ScenarioGraphValidationError(
+                    f"LLM node {node.id!r} has duplicate extraction keys",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path(
+                                "scenario_graph",
+                                (*scenario_path, "nodes", node_index_by_id[node.id], "id"),
+                            ),
+                            reason="Extraction schema keys must be unique within a node",
+                        )
+                    ],
+                )
+            if len(edges) != len(outcome_ids) or {edge.branch for edge in edges} != set(
+                outcome_ids
+            ):
+                raise ScenarioGraphValidationError(
+                    f"LLM node {node.id!r} requires one edge per outcome",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path("scenario_graph", node_path),
+                            reason="Every LLM outcome requires exactly one outgoing edge",
                         )
                     ],
                 )
@@ -359,9 +464,7 @@ def _validate_scenario(scenario: Scenario, scenario_index: int) -> None:
             f"Scenario {scenario.id!r} contains unreachable nodes",
             details=[
                 ValidationIssue(
-                    field=format_field_path(
-                        "scenario_graph", (*scenario_path, "nodes")
-                    ),
+                    field=format_field_path("scenario_graph", (*scenario_path, "nodes")),
                     reason=f"Unreachable node IDs: {unreachable}",
                 )
             ],

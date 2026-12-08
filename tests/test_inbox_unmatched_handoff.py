@@ -85,6 +85,11 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
             ),
             patch.object(
                 inbox_handler,
+                "get_verified_release_runtime_snapshot",
+                new=AsyncMock(return_value={}),
+            ),
+            patch.object(
+                inbox_handler,
                 "_load_history",
                 new=AsyncMock(return_value=()),
             ),

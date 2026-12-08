@@ -22,6 +22,7 @@ from ai_seller_core.persistence.models import (
     ScenarioTemplateVersion,
 )
 from ai_seller_core.scenarios.config import validate_scenario_graph
+from ai_seller_core.scenarios.migration import migrate_scenario_graph
 
 _PLATFORM_TEMPLATE_WRITE = "platform:scenario_templates:write"
 _PROJECT_TEMPLATE_READ = ("agents:read",)
@@ -53,7 +54,8 @@ def _validate_kind(kind: str) -> None:
 
 
 def _normalized_graph(value: object) -> dict[str, Any]:
-    return validate_scenario_graph(value).model_dump(mode="json")
+    migrated, _ = migrate_scenario_graph(value)
+    return validate_scenario_graph(migrated).model_dump(mode="json")
 
 
 async def _get_template_version(
