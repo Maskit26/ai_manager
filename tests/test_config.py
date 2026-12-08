@@ -11,6 +11,14 @@ def make_settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, database_url=DATABASE_URL, **overrides)
 
 
+def test_empty_beget_api_key_is_treated_as_unset(monkeypatch) -> None:
+    monkeypatch.setenv("BEGET_API_KEY", "")
+
+    settings = make_settings()
+
+    assert settings.beget_api_key is None
+
+
 def test_response_settings_defaults_operator_handoff_policy() -> None:
     settings = ResponseSettings()
 
