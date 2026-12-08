@@ -113,11 +113,12 @@ def _usage_matches(
     cost: Decimal,
     period_start: datetime,
     period_end: datetime | None,
+    metric: str,
 ) -> bool:
     return (
         record.account_id == account_id
         and record.project_id == project_id
-        and record.metric == "llm_calls"
+        and record.metric == metric
         and record.quantity == _ONE_CALL
         and record.unit == "call"
         and record.input_tokens == input_tokens
@@ -142,6 +143,7 @@ async def record_llm_usage_and_settle(
     price_version: int,
     period_start: datetime,
     period_end: datetime | None = None,
+    metric: str = "llm_calls",
 ) -> tuple[UsageRecord, DancoinTransaction | None]:
     if not db.in_transaction():
         raise RuntimeError("Usage recording and settlement require an active database transaction")
@@ -150,6 +152,8 @@ async def record_llm_usage_and_settle(
     operation_id = _validate_operation_id(operation_id)
     if not model_id or not model_id.strip():
         raise ValueError("model_id must not be empty")
+    if metric not in {"llm_calls", "embedding_calls"}:
+        raise ValueError(f"Unsupported provider usage metric {metric!r}")
     if isinstance(price_version, bool) or not isinstance(price_version, int) or price_version <= 0:
         raise ValueError("price_version must be a positive integer")
     _validate_token_count(input_tokens, "input_tokens")
@@ -195,6 +199,7 @@ async def record_llm_usage_and_settle(
                 cost=cost,
                 period_start=period_start,
                 period_end=period_end,
+                metric=metric,
             ):
                 raise IdempotencyConflictError(
                     "Usage operation ID was reused with different consumption data"
@@ -231,7 +236,7 @@ async def record_llm_usage_and_settle(
             id=str(uuid4()),
             account_id=account_id,
             project_id=project_id,
-            metric="llm_calls",
+            metric=metric,
             quantity=_ONE_CALL,
             unit="call",
             input_tokens=input_tokens,
@@ -251,7 +256,7 @@ async def record_llm_usage_and_settle(
             account_id=account_id,
             project_id=project_id,
             period_start=period_start,
-            metric="llm_calls",
+            metric=metric,
             value=_ONE_CALL,
         )
         await db.execute(

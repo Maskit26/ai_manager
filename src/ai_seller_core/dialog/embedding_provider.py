@@ -23,6 +23,9 @@ class EmbeddingResult:
 
 
 class EmbeddingProvider(Protocol):
+    @property
+    def model_id(self) -> str: ...
+
     async def embed(self, *, texts: list[str]) -> EmbeddingResult: ...
 
 
@@ -45,6 +48,10 @@ class BegetEmbeddingProvider:
         self._api_key = api_key
         self._model_id = model_id.strip()
         self._timeout_seconds = timeout_seconds
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
 
     @classmethod
     def from_settings(

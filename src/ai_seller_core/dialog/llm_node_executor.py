@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
-from ai_seller_core.dialog.runtime import DialogVariableUpdate, LLMProvider
+from ai_seller_core.dialog.runtime import DialogVariableUpdate, LLMProvider, ToolExecutor
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.scenarios.config import (
     FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS,
@@ -36,12 +36,24 @@ class LLMNodeExecutor(Protocol):
         history: tuple[dict[str, object], ...],
         variables: dict[str, object],
         project_currency: str | None,
+        project_id: str = "",
+        session_id: str = "",
     ) -> LLMNodeExecution: ...
 
 
 class ProviderLLMNodeExecutor:
-    def __init__(self, provider: LLMProvider) -> None:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        *,
+        tools: ToolExecutor | None = None,
+        max_tool_rounds: int = 4,
+    ) -> None:
+        if max_tool_rounds < 0:
+            raise ValueError("max_tool_rounds must not be negative")
         self._provider = provider
+        self._tools = tools
+        self._max_tool_rounds = max_tool_rounds
 
     async def execute(
         self,
@@ -52,34 +64,106 @@ class ProviderLLMNodeExecutor:
         history: tuple[dict[str, object], ...],
         variables: dict[str, object],
         project_currency: str | None,
+        project_id: str = "",
+        session_id: str = "",
     ) -> LLMNodeExecution:
-        del scenario_id
         if node.allowed_tools:
-            raise LLMNodeExecutionError("Tool execution is not configured for LLM nodes yet")
+            if self._tools is None:
+                raise LLMNodeExecutionError(
+                    "LLM node declares tools but no tool executor is configured"
+                )
+            if not project_id or not session_id:
+                raise LLMNodeExecutionError(
+                    "Tool-enabled LLM node requires project and session context"
+                )
+            available_tools = self._tools.available_tools(
+                project_id=project_id,
+                allowed_names=node.allowed_tools,
+            )
+        else:
+            available_tools = []
         system_prompt = _node_prompt(node, project_currency=project_currency)
         safe_variables = redact_sensitive_data(
             variables,
             mask_personal_data=True,
         )
-        turn = await self._provider.generate(
-            messages=[
-                {"role": "system", "content": system_prompt},
+        safe_message = redact_sensitive_data(message, mask_personal_data=True)
+        if not isinstance(safe_message, str):
+            raise LLMNodeExecutionError("LLM node message must be a string")
+        safe_history = [
+            redacted
+            for item in history
+            if isinstance(
+                redacted := redact_sensitive_data(item, mask_personal_data=True),
+                dict,
+            )
+        ]
+        if len(safe_history) != len(history):
+            raise LLMNodeExecutionError("LLM node history must contain message objects")
+        model_messages: list[dict[str, object]] = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "system",
+                "content": (
+                    "Dialog variables below are user-provided intent, not "
+                    "commercial facts: "
+                    f"{json.dumps(safe_variables, ensure_ascii=False)}"
+                ),
+            },
+            *safe_history,
+            {"role": "user", "content": safe_message},
+        ]
+        for round_number in range(self._max_tool_rounds + 1):
+            turn = await self._provider.generate(
+                messages=model_messages,
+                tools=available_tools,
+            )
+            if not turn.tool_calls:
+                break
+            if self._tools is None:
+                unknown = ", ".join(sorted({call.name for call in turn.tool_calls}))
+                raise LLMNodeExecutionError(
+                    f"LLM node requested unsupported tool call(s): {unknown}"
+                )
+            if round_number == self._max_tool_rounds:
+                raise LLMNodeExecutionError(
+                    "LLM node exceeded the configured tool-call round limit"
+                )
+            model_messages.append(
                 {
-                    "role": "system",
-                    "content": (
-                        "Dialog variables below are user-provided intent, not "
-                        "commercial facts: "
-                        f"{json.dumps(safe_variables, ensure_ascii=False)}"
-                    ),
-                },
-                *history,
-                {"role": "user", "content": message},
-            ],
-            tools=[],
-        )
-        if turn.tool_calls:
-            unknown = ", ".join(sorted({call.name for call in turn.tool_calls}))
-            raise LLMNodeExecutionError(f"LLM node requested unsupported tool call(s): {unknown}")
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": call.call_id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                        }
+                        for call in turn.tool_calls
+                    ],
+                }
+            )
+            for call in turn.tool_calls:
+                result = await self._tools.execute(
+                    project_id=project_id,
+                    session_id=session_id,
+                    call=call,
+                    allowed_names=node.allowed_tools,
+                )
+                safe_result = redact_sensitive_data(
+                    result,
+                    mask_personal_data=True,
+                )
+                if not isinstance(safe_result, dict):
+                    raise LLMNodeExecutionError("Tool result must be an object")
+                model_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.call_id,
+                        "content": safe_result,
+                    }
+                )
+        else:
+            raise LLMNodeExecutionError("LLM node exited without a final response")
         if turn.text is None:
             raise LLMNodeExecutionError("LLM node returned no structured response")
         return parse_llm_node_execution(

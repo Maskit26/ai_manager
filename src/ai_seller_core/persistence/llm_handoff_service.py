@@ -64,6 +64,7 @@ async def run_llm_handoff[ResponseT](
     price_version: int,
     period_start: datetime,
     period_end: datetime | None = None,
+    usage_metric: str = "llm_calls",
 ) -> LLMHandoffResult[ResponseT]:
     """Reserve funds, call the provider outside a transaction, and settle usage."""
     async with session_factory() as db:
@@ -118,6 +119,7 @@ async def run_llm_handoff[ResponseT](
                 price_version=price_version,
                 period_start=period_start,
                 period_end=period_end,
+                metric=usage_metric,
             )
 
     return LLMHandoffResult(

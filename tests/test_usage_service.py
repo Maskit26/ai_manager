@@ -29,6 +29,7 @@ from ai_seller_core.persistence.billing_service import (
     InsufficientDancoinError,
     ReservationAlreadyClaimedError,
     grant_dancoin,
+    reconcile_expired_reservations,
     reserve_dancoin,
     timeout_reservation,
 )
@@ -389,13 +390,22 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
 
             expired_at = datetime.now(UTC) - timedelta(seconds=1)
             await reserve("llm-call-late", Decimal("1.00"), expires_at=expired_at)
-            await in_transaction(
-                lambda db: timeout_reservation(
-                    db,
-                    account_id=account_id,
-                    operation_id="llm-call-late",
-                    now=datetime.now(UTC),
+            assert (
+                await in_transaction(
+                    lambda db: reconcile_expired_reservations(
+                        db,
+                        now=datetime.now(UTC),
+                    )
                 )
+                == 1
+            )
+            assert (
+                await read_one(
+                    select(DancoinReservation.status).where(
+                        DancoinReservation.operation_id == "llm-call-late"
+                    )
+                )
+                == "timeout_charged"
             )
             late_record, correction = await record("llm-call-late", 101, 10)
             assert late_record.dancoin_cost == Decimal("0.24")
@@ -540,9 +550,7 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
             async def repeated_provider_call() -> LLMProviderResult[str]:
                 nonlocal repeated_provider_calls
                 repeated_provider_calls += 1
-                raise AssertionError(
-                    "provider must not run for an already completed operation"
-                )
+                raise AssertionError("provider must not run for an already completed operation")
 
             with pytest.raises(LLMOperationAlreadyCompletedError):
                 await run_llm_handoff(

@@ -12,6 +12,7 @@ from pydantic import SecretStr
 
 from ai_seller_core.dialog.embedding_provider import BegetEmbeddingProvider
 from ai_seller_core.dialog.model_contract import (
+    EmbeddingTokenCounterRegistry,
     ModelSettingsError,
     TokenCounterConfigurationError,
     TokenCounterRegistry,
@@ -24,6 +25,8 @@ from ai_seller_core.dialog.provider_errors import (
 )
 from ai_seller_core.dialog.provider_service import (
     ProviderConfigurationError,
+    _redact_provider_messages,
+    prepare_embedding_call,
     prepare_llm_call,
     run_billed_llm_call,
 )
@@ -90,6 +93,15 @@ class _Counter:
     ) -> int:
         assert messages
         assert tools == []
+        return self.value
+
+
+class _EmbeddingCounter:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def count_texts(self, *, texts: list[str]) -> int:
+        assert texts
         return self.value
 
 
@@ -302,3 +314,46 @@ async def test_beget_embedding_provider_parses_vectors_and_usage() -> None:
 
     assert result.vectors == ((0.1, 0.2), (0.3, 0.4))
     assert result.input_tokens == 7
+
+
+@pytest.mark.anyio
+async def test_embedding_preflight_redacts_and_calculates_maximum_cost() -> None:
+    model = SimpleNamespace(
+        is_active=True,
+        input_price_per_1k=Decimal("0.50"),
+        output_price_per_1k=Decimal("0.00"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+        capabilities={"embeddings": True},
+    )
+    counters = EmbeddingTokenCounterRegistry()
+    counters.register("beget/embedding", _EmbeddingCounter(100))
+
+    safe_texts, prepared = await prepare_embedding_call(
+        _session_factory(model),
+        counters,
+        model_id="beget/embedding",
+        price_version=1,
+        texts=["Contact buyer@example.com"],
+    )
+
+    assert safe_texts == ["Contact [REDACTED_EMAIL]"]
+    assert prepared.input_tokens == 100
+    assert prepared.maximum_cost == Decimal("0.05")
+
+
+def test_provider_messages_are_redacted_before_dispatch() -> None:
+    messages = _redact_provider_messages(
+        [
+            {"role": "user", "content": "Email buyer@example.com, token=secret"},
+            {
+                "role": "tool",
+                "content": {"phone": "+7 999 123-45-67"},
+                "tool_call_id": "call-1",
+            },
+        ]
+    )
+
+    assert messages[0]["content"] == "Email [REDACTED_EMAIL], token=[REDACTED]"
+    assert messages[1]["content"] == {"phone": "[REDACTED]"}

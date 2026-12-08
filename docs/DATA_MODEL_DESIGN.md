@@ -280,6 +280,18 @@ Preview handoff сохраняется в `agent_test_messages.handoff_preview_r
 - Переменные считаются user-provided intent, а не authoritative commercial facts. В prompt LLM они явно маркируются как не являющиеся источником цен, остатков, SKU или условий доставки. Такие значения могут быть подтверждены только отдельным authoritative backend tool/domain; общая extraction table не становится каталогом фактов.
 - Счётчики/лимиты проекта и резервирование аккаунтного баланса изменяются атомарно при конкурентном доступе.
 
+#### Семантический выбор, tools и защита данных — шаг 5 Части 6
+
+Condition поддерживает `exact`, `partial` и `semantic`. Для `semantic` embeddings рассчитываются только по incoming `event.text` и значениям `conditions[].value`; остальные поля ноды, goal, outcomes и extraction schema не участвуют в сравнении. Каждый score вычисляется как `max(0, cosine) * 100`; условие проходит, если максимальный score по `value[]` не ниже `threshold`. Threshold задаётся на конкретном condition и по умолчанию равен `70`. Графы `exact`/`partial` сохраняют прежнее поведение. Semantic graph без настроенного embedding provider не получает mock/fallback и завершается явной runtime-ошибкой конфигурации.
+
+Для embeddings добавлены отдельный `EmbeddingTokenCounter`, capability `embeddings` и usage metric `embedding_calls`. Billed embedding path использует тот же entitlement/reservation/provider-claim/settlement lifecycle, идемпотентность по `operation_id` и сверку provider usage с точным preflight count. Production-вызов остаётся заблокированным, пока для выбранной Beget embedding-модели не настроены model ID, price version, точный counter и активная запись цены.
+
+`allowed_tools` исполняется только через backend `ToolRegistry`/`RegisteredToolExecutor`: provider schema пересекается с node allowlist, аргументы валидируются strict Pydantic model с запретом неизвестных полей, handler ограничен таймаутом, arguments/result ограничены размером, каждая попытка записывается в `tool_executions`. Tool catalog React Flow формируется из зарегистрированных backend definitions. Реальных catalog/knowledge-base/application бизнес-инструментов в этой части ещё нет; registry может законно быть пустым. Неизвестный tool ID не вызывается.
+
+До provider-вызова user message, history, persisted variables, embedding texts и tool results проходят platform redaction credentials и явных ПДн. Исходные секреты конфигурации/API credentials не включаются в messages, tools или variables. `ToolExecution` хранит arguments/result через redacted persistence type. Maintenance scheduler теперь обходит истёкшие `reserved` reservations; неоднозначный provider outcome удерживает резерв до reconciliation, после которого работают существующие timeout charge и поздняя компенсация по фактическому usage.
+
+Для этих изменений новых миграций не требуется: используются существующие `tool_executions`, `llm_models`, `usage_records`, reservations и usage counters.
+
 ## 6. Текущее состояние реализации
 
 Модели и миграции persistence покрывают аккаунты и проекты, canonical пользователей (`users`, `user_identities`) и membership, refresh token sessions, каналы, конфигурации агентов и релизы, диалоги, каталог, клиентов и базу знаний, Inbox/Jobs/Outbox, прикладные сущности, события, аудит с FK на пользователя или отдельным системным actor, вызовы LLM, счётчики использования и запросы удаления проектов. Проектные связи и ограничения изоляции задаются внешними ключами, включая составные связи с каналом и сессией. Реализация проверок lease/fence, атомарной фиксации хода, идемпотентности и безопасного удаления описана в соответствующих разделах ниже. Наличие persistence-модели не означает, что для каждой сущности уже реализованы публичные API и внешний runtime.

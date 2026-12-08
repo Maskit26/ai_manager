@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import random
+from math import isfinite, sqrt
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.llm_node_executor import (
     LLMNodeExecutionError,
     LLMNodeExecutor,
@@ -40,6 +42,8 @@ class _ScenarioState(TypedDict, total=False):
     active_node_id: str
     variable_updates: tuple[DialogVariableUpdate, ...]
     project_currency: str | None
+    project_id: str
+    session_id: str
 
 
 class ScenarioRuntime:
@@ -48,6 +52,7 @@ class ScenarioRuntime:
         release_snapshot: dict[str, object],
         *,
         llm_node_executor: LLMNodeExecutor | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
     ) -> None:
         scenario_graph = release_snapshot.get("scenario_graph")
         graph = validate_scenario_graph(scenario_graph)
@@ -61,6 +66,7 @@ class ScenarioRuntime:
                 scenario,
                 _compile_scenario(
                     scenario,
+                    embedding_provider=embedding_provider,
                     llm_node_executor=llm_node_executor,
                 ),
             )
@@ -70,6 +76,7 @@ class ScenarioRuntime:
             )
         )
         self._llm_node_executor = llm_node_executor
+        self._embedding_provider = embedding_provider
 
     async def respond(self, message: InboundMessage) -> DialogRuntimeResult:
         if (message.active_scenario_id is None) != (message.active_node_id is None):
@@ -112,6 +119,8 @@ class ScenarioRuntime:
                     "active_scenario_id": "",
                     "active_node_id": "",
                     "project_currency": message.project_currency,
+                    "project_id": message.project_id,
+                    "session_id": message.session_id,
                 },
                 config={"recursion_limit": 66},
             )
@@ -156,6 +165,7 @@ class ScenarioRuntime:
                     scenario,
                     entry_node_id=node_id,
                     llm_node_executor=self._llm_node_executor,
+                    embedding_provider=self._embedding_provider,
                 ),
             )
         return None
@@ -166,6 +176,7 @@ def _compile_scenario(
     *,
     entry_node_id: str | None = None,
     llm_node_executor: LLMNodeExecutor | None = None,
+    embedding_provider: EmbeddingProvider | None = None,
 ):
     node_names = {node.id: f"node_{index}" for index, node in enumerate(scenario.nodes)}
     graph = StateGraph(_ScenarioState)
@@ -176,6 +187,7 @@ def _compile_scenario(
                 node,
                 scenario_id=scenario.id,
                 llm_node_executor=llm_node_executor,
+                embedding_provider=embedding_provider,
             ),
         )
     graph.add_edge(START, node_names[entry_node_id or scenario.entry_node_id])
@@ -215,13 +227,15 @@ def _build_node(
     *,
     scenario_id: str,
     llm_node_executor: LLMNodeExecutor | None,
+    embedding_provider: EmbeddingProvider | None,
 ):
     async def execute(state: _ScenarioState) -> dict[str, object]:
         if isinstance(node, ConditionNode):
             return {
-                "condition_matched": _matches_conditions(
+                "condition_matched": await _matches_conditions(
                     state.get("event_text", ""),
                     node,
+                    embedding_provider,
                 )
             }
         if isinstance(node, ActionNode):
@@ -242,6 +256,8 @@ def _build_node(
                 history=state.get("history", ()),
                 variables=state.get("variables", {}),
                 project_currency=state.get("project_currency"),
+                project_id=state.get("project_id", ""),
+                session_id=state.get("session_id", ""),
             )
             if execution.stage_complete:
                 declared_outcomes = {outcome.id for outcome in node.outcomes}
@@ -284,12 +300,22 @@ def _route_llm(state: _ScenarioState) -> str:
     return state.get("llm_outcome", "__resume__")
 
 
-def _matches_conditions(text: str, node: ConditionNode) -> bool:
+async def _matches_conditions(
+    text: str,
+    node: ConditionNode,
+    embedding_provider: EmbeddingProvider | None,
+) -> bool:
     normalized_text = text.casefold()
-    matches = [
-        _text_matches(normalized_text, condition.match_type, condition.value)
-        for condition in node.conditions
-    ]
+    matches: list[bool] = []
+    for condition in node.conditions:
+        if condition.match_type == "semantic":
+            if embedding_provider is None:
+                raise RuntimeError("Semantic scenario matching requires an embedding provider")
+            embedding = await embedding_provider.embed(texts=[text, *condition.value])
+            scores = _semantic_scores(embedding.vectors)
+            matches.append(max(scores, default=0.0) >= condition.threshold)
+        else:
+            matches.append(_text_matches(normalized_text, condition.match_type, condition.value))
     return all(matches) if node.match_mode == "all" else any(matches)
 
 
@@ -298,3 +324,36 @@ def _text_matches(text: str, match_type: str, values: list[str]) -> bool:
     if match_type == "exact":
         return text in normalized_values
     return any(value in text for value in normalized_values)
+
+
+def _semantic_scores(
+    vectors: tuple[tuple[float, ...], ...],
+) -> tuple[float, ...]:
+    if len(vectors) < 2:
+        raise RuntimeError("Embedding provider returned too few vectors")
+    query = vectors[0]
+    if not query:
+        raise RuntimeError("Embedding provider returned an empty vector")
+    query_norm = _vector_norm(query)
+    if query_norm == 0:
+        raise RuntimeError("Embedding provider returned a zero query vector")
+
+    scores: list[float] = []
+    for candidate in vectors[1:]:
+        if len(candidate) != len(query):
+            raise RuntimeError("Embedding provider returned inconsistent dimensions")
+        candidate_norm = _vector_norm(candidate)
+        if candidate_norm == 0:
+            raise RuntimeError("Embedding provider returned a zero candidate vector")
+        cosine = sum(
+            query_value * candidate_value
+            for query_value, candidate_value in zip(query, candidate, strict=True)
+        ) / (query_norm * candidate_norm)
+        scores.append(max(0.0, cosine) * 100)
+    return tuple(scores)
+
+
+def _vector_norm(vector: tuple[float, ...]) -> float:
+    if not all(isfinite(value) for value in vector):
+        raise RuntimeError("Embedding provider returned a non-finite vector")
+    return sqrt(sum(value * value for value in vector))

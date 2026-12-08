@@ -6,6 +6,7 @@ import httpx
 
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence.base import SessionFactory, database_lifespan
+from ai_seller_core.persistence.billing_service import reconcile_expired_reservations
 from ai_seller_core.persistence.idempotency_service import (
     purge_expired_idempotency_records,
 )
@@ -52,12 +53,17 @@ async def run_once() -> tuple[int, tuple[int, int, int]]:
                         vector_store,
                     )
                 async with session.begin():
+                    expired_reservations = await reconcile_expired_reservations(session)
                     expired_activity = await purge_expired_activity(session)
                     expired_test_sessions = await purge_expired_test_sessions(session)
                     expired_idempotency = await purge_expired_idempotency_records(session)
                     logging.getLogger(__name__).info(
                         "Expired API idempotency records purged: %s",
                         expired_idempotency,
+                    )
+                    logging.getLogger(__name__).info(
+                        "Expired provider reservations reconciled: %s",
+                        expired_reservations,
                     )
                     logging.getLogger(__name__).info(
                         "Expired test sessions purged: %s",
@@ -71,6 +77,7 @@ async def run_once() -> tuple[int, tuple[int, int, int]]:
             "audit_entries_deleted": expired_activity[1],
             "catalog_import_errors_deleted": expired_activity[2],
             "test_sessions_deleted": expired_test_sessions,
+            "provider_reservations_timed_out": expired_reservations,
         },
     )
     return purged_projects, expired_activity

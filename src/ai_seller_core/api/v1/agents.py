@@ -43,9 +43,10 @@ router = APIRouter(
 
 def _state_response(agent: Agent, draft: AgentDraft) -> dict[str, Any]:
     draft_config = deepcopy(draft.config)
-    draft_config["response_settings"] = ResponseSettings.model_validate(
-        draft_config.get("response_settings") or {}
-    ).model_dump(exclude_none=True)
+    if "response_settings" in draft_config:
+        draft_config["response_settings"] = ResponseSettings.model_validate(
+            draft_config["response_settings"] or {}
+        ).model_dump(exclude_none=True)
     return AgentStateRead(
         id=agent.id,
         project_id=agent.project_id,
@@ -240,7 +241,7 @@ async def update_agent_draft(
     description=(
         "Проверяет переданный полный JSON-объект `config` без его сохранения и публикации. "
         "Требуются Bearer JWT, право `agents:write`, доступ к проекту и entitlement "
-        "`configuration`. При успехе возвращает `{\"valid\": true}`; ошибки "
+        '`configuration`. При успехе возвращает `{"valid": true}`; ошибки '
         "конфигурации возвращаются с HTTP 422, кодом `invalid_agent_config` и "
         "`error.details` с путями к полям или узлам. Idempotency-Key не требуется."
     ),

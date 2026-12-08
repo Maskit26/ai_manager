@@ -801,6 +801,41 @@ async def timeout_reservation(
     return transaction
 
 
+async def reconcile_expired_reservations(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+    limit: int = 100,
+) -> int:
+    if not db.in_transaction():
+        raise RuntimeError("Reservation reconciliation requires an active database transaction")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
+    reconciled_at = now or datetime.now(UTC)
+    if reconciled_at.tzinfo is None or reconciled_at.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    reservations = (
+        await db.scalars(
+            select(DancoinReservation)
+            .where(
+                DancoinReservation.status == "reserved",
+                DancoinReservation.expires_at.is_not(None),
+                DancoinReservation.expires_at <= reconciled_at,
+            )
+            .order_by(DancoinReservation.expires_at, DancoinReservation.id)
+            .limit(limit)
+        )
+    ).all()
+    for reservation in reservations:
+        await timeout_reservation(
+            db,
+            account_id=reservation.account_id,
+            operation_id=reservation.operation_id,
+            now=reconciled_at,
+        )
+    return len(reservations)
+
+
 async def compensate_timeout_charge(
     db: AsyncSession,
     *,

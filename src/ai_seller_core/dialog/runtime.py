@@ -1,5 +1,8 @@
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Protocol
+
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 
 @dataclass(frozen=True)
@@ -59,10 +62,20 @@ class LLMProvider(Protocol):
 
 
 class ToolExecutor(Protocol):
-    def available_tools(self, *, project_id: str) -> list[dict[str, object]]: ...
+    def available_tools(
+        self,
+        *,
+        project_id: str,
+        allowed_names: Collection[str] | None = None,
+    ) -> list[dict[str, object]]: ...
 
     async def execute(
-        self, *, project_id: str, session_id: str, call: ToolCall
+        self,
+        *,
+        project_id: str,
+        session_id: str,
+        call: ToolCall,
+        allowed_names: Collection[str] | None = None,
     ) -> dict[str, object]: ...
 
 
@@ -89,9 +102,18 @@ class DialogRuntime:
         if cleaned_text is None:
             raise ValueError("Message could not be sanitized; do not send it to the LLM")
 
-        model_messages: list[dict[str, object]] = [
-            *message.history,
-            {"role": "user", "content": cleaned_text},
+        safe_message = redact_sensitive_data(cleaned_text, mask_personal_data=True)
+        safe_history: list[dict[str, object]] = []
+        for item in message.history:
+            redacted = redact_sensitive_data(item, mask_personal_data=True)
+            if not isinstance(redacted, dict):
+                raise ValueError("Dialog history must contain message objects")
+            safe_history.append(redacted)
+        if not isinstance(safe_message, str):
+            raise ValueError("Sanitized dialog message must be a string")
+        model_messages = [
+            *safe_history,
+            {"role": "user", "content": safe_message},
         ]
         available_tools = self.tools.available_tools(project_id=message.project_id)
         for round_number in range(self.max_tool_rounds + 1):
@@ -125,11 +147,17 @@ class DialogRuntime:
                     session_id=message.session_id,
                     call=call,
                 )
+                safe_result = redact_sensitive_data(
+                    result,
+                    mask_personal_data=True,
+                )
+                if not isinstance(safe_result, dict):
+                    raise RuntimeError("Tool result must be an object")
                 model_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call.call_id,
-                        "content": result,
+                        "content": safe_result,
                     }
                 )
         raise RuntimeError("Dialog runtime exited without a model response")

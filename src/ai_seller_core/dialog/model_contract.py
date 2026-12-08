@@ -49,6 +49,28 @@ class TokenCounterRegistry:
         return counter
 
 
+class EmbeddingTokenCounter(Protocol):
+    def count_texts(self, *, texts: list[str]) -> int: ...
+
+
+class EmbeddingTokenCounterRegistry:
+    def __init__(self) -> None:
+        self._counters: dict[str, EmbeddingTokenCounter] = {}
+
+    def register(self, model_id: str, counter: EmbeddingTokenCounter) -> None:
+        if not model_id.strip():
+            raise TokenCounterConfigurationError("model_id must not be empty")
+        self._counters[model_id] = counter
+
+    def get(self, model_id: str) -> EmbeddingTokenCounter:
+        counter = self._counters.get(model_id)
+        if counter is None:
+            raise TokenCounterConfigurationError(
+                f"Exact embedding token counter is not configured for model {model_id!r}"
+            )
+        return counter
+
+
 @dataclass(frozen=True)
 class ValidatedModel:
     model_id: str

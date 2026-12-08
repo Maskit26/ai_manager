@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ai_seller_core.dialog.tool_executor import DEFAULT_TOOL_REGISTRY, ToolRegistry
 from ai_seller_core.scenarios.config import ScenarioGraph
 from ai_seller_core.scenarios.migration import CURRENT_SCENARIO_GRAPH_VERSION
 
@@ -72,7 +73,8 @@ NODE_UI_METADATA: dict[str, dict[str, Any]] = {
 }
 
 
-def build_editor_schema() -> dict[str, Any]:
+def build_editor_schema(tool_registry: ToolRegistry | None = None) -> dict[str, Any]:
+    registry = tool_registry or DEFAULT_TOOL_REGISTRY
     json_schema = ScenarioGraph.model_json_schema()
     definitions = json_schema["$defs"]
     node_type_schemas = {
@@ -93,7 +95,7 @@ def build_editor_schema() -> dict[str, Any]:
             for node_type, node_schema in node_type_schemas.items()
         ],
         "definitions": definitions,
-        "tool_catalog": [],
+        "tool_catalog": registry.editor_catalog(),
         "edge": {
             "source": {"type": "string", "required": True},
             "target": {"type": "string", "required": True},

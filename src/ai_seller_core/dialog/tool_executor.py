@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ai_seller_core.dialog.runtime import ToolCall
+from ai_seller_core.persistence.application_models import ToolExecution
+
+
+class ToolExecutionError(RuntimeError):
+    pass
+
+
+class ToolConfigurationError(ToolExecutionError):
+    pass
+
+
+class ToolArgumentError(ToolExecutionError):
+    pass
+
+
+class StrictToolArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    project_id: str
+    session_id: str
+
+
+ToolHandler = Callable[[ToolContext, dict[str, object]], Awaitable[dict[str, object]]]
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    name: str
+    description: str
+    arguments_model: type[BaseModel]
+    handler: ToolHandler
+    timeout_seconds: float = 10.0
+    max_result_bytes: int = 16_384
+    is_available: Callable[[str], bool] = lambda project_id: True
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ToolConfigurationError("Tool name must not be blank")
+        if not self.description.strip():
+            raise ToolConfigurationError(f"Tool {self.name!r} description must not be blank")
+        if self.arguments_model.model_config.get("extra") != "forbid":
+            raise ToolConfigurationError(
+                f"Tool {self.name!r} argument model must forbid unknown fields"
+            )
+        if self.timeout_seconds <= 0:
+            raise ToolConfigurationError(f"Tool {self.name!r} timeout must be positive")
+        if self.max_result_bytes <= 0:
+            raise ToolConfigurationError(f"Tool {self.name!r} result limit must be positive")
+
+    def provider_schema(self) -> dict[str, object]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.arguments_model.model_json_schema(),
+            },
+        }
+
+    def editor_schema(self) -> dict[str, object]:
+        return {
+            "id": self.name,
+            "name": self.name,
+            "description": self.description,
+            "arguments": self.arguments_model.model_json_schema(),
+            "timeout_seconds": self.timeout_seconds,
+            "max_result_bytes": self.max_result_bytes,
+        }
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._definitions: dict[str, ToolDefinition] = {}
+
+    def register(self, definition: ToolDefinition) -> None:
+        if definition.name in self._definitions:
+            raise ToolConfigurationError(f"Tool {definition.name!r} is already registered")
+        self._definitions[definition.name] = definition
+
+    def get(
+        self,
+        name: str,
+        *,
+        project_id: str,
+        allowed_names: Collection[str] | None = None,
+    ) -> ToolDefinition:
+        definition = self._definitions.get(name)
+        if definition is None:
+            raise ToolExecutionError(f"Unknown tool {name!r}")
+        if not definition.is_available(project_id):
+            raise ToolExecutionError(f"Tool {name!r} is not available for this project")
+        if allowed_names is not None and name not in allowed_names:
+            raise ToolExecutionError(f"Tool {name!r} is not allowed for this node")
+        return definition
+
+    def available_tools(
+        self,
+        *,
+        project_id: str,
+        allowed_names: Collection[str] | None = None,
+    ) -> list[dict[str, object]]:
+        if allowed_names is not None:
+            unknown = set(allowed_names) - set(self._definitions)
+            if unknown:
+                raise ToolConfigurationError(
+                    f"Scenario references unknown tool(s): {sorted(unknown)}"
+                )
+        return [
+            definition.provider_schema()
+            for definition in self._definitions.values()
+            if definition.is_available(project_id)
+            and (allowed_names is None or definition.name in allowed_names)
+        ]
+
+    def editor_catalog(self, *, project_id: str | None = None) -> list[dict[str, object]]:
+        return [
+            definition.editor_schema()
+            for definition in self._definitions.values()
+            if project_id is None or definition.is_available(project_id)
+        ]
+
+
+@dataclass(frozen=True)
+class ToolAuditRecord:
+    project_id: str
+    session_id: str
+    tool_name: str
+    status: str
+    arguments: dict[str, object]
+    result: dict[str, object] | None
+    error_code: str | None
+    started_at: datetime
+    completed_at: datetime
+
+
+class ToolAuditSink(Protocol):
+    async def persist(self, record: ToolAuditRecord) -> None: ...
+
+
+class DatabaseToolAuditSink:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def persist(self, record: ToolAuditRecord) -> None:
+        async with self._session_factory() as session, session.begin():
+            session.add(
+                ToolExecution(
+                    project_id=record.project_id,
+                    session_id=record.session_id,
+                    tool_name=record.tool_name,
+                    status=record.status,
+                    arguments=record.arguments,
+                    result=record.result,
+                    error_code=record.error_code,
+                    started_at=record.started_at,
+                    completed_at=record.completed_at,
+                )
+            )
+
+
+class RegisteredToolExecutor:
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        *,
+        audit_sink: ToolAuditSink,
+        max_argument_bytes: int = 16_384,
+    ) -> None:
+        if max_argument_bytes <= 0:
+            raise ValueError("max_argument_bytes must be positive")
+        self._registry = registry
+        self._audit_sink = audit_sink
+        self._max_argument_bytes = max_argument_bytes
+
+    def available_tools(
+        self,
+        *,
+        project_id: str,
+        allowed_names: Collection[str] | None = None,
+    ) -> list[dict[str, object]]:
+        return self._registry.available_tools(
+            project_id=project_id,
+            allowed_names=allowed_names,
+        )
+
+    async def execute(
+        self,
+        *,
+        project_id: str,
+        session_id: str,
+        call: ToolCall,
+        allowed_names: Collection[str] | None = None,
+    ) -> dict[str, object]:
+        started_at = datetime.now(UTC)
+        validated_arguments: dict[str, object] = {}
+        try:
+            if _json_size(call.arguments) > self._max_argument_bytes:
+                raise ToolArgumentError("Tool arguments exceed the configured size limit")
+            definition = self._registry.get(
+                call.name,
+                project_id=project_id,
+                allowed_names=allowed_names,
+            )
+            try:
+                validated = definition.arguments_model.model_validate(
+                    call.arguments,
+                    strict=True,
+                )
+            except ValidationError as exc:
+                raise ToolArgumentError(
+                    f"Invalid arguments for tool {call.name!r}: {exc.error_count()} error(s)"
+                ) from exc
+            validated_arguments = validated.model_dump(mode="json")
+            result = await asyncio.wait_for(
+                definition.handler(
+                    ToolContext(project_id=project_id, session_id=session_id),
+                    validated_arguments,
+                ),
+                timeout=definition.timeout_seconds,
+            )
+            if not isinstance(result, dict):
+                raise ToolExecutionError(f"Tool {call.name!r} returned a non-object result")
+            if _json_size(result) > definition.max_result_bytes:
+                raise ToolExecutionError(
+                    f"Tool {call.name!r} result exceeds the configured size limit"
+                )
+        except Exception as exc:
+            await self._audit_sink.persist(
+                ToolAuditRecord(
+                    project_id=project_id,
+                    session_id=session_id,
+                    tool_name=call.name,
+                    status="failed",
+                    arguments=validated_arguments or call.arguments,
+                    result=None,
+                    error_code=type(exc).__name__,
+                    started_at=started_at,
+                    completed_at=datetime.now(UTC),
+                )
+            )
+            raise
+
+        await self._audit_sink.persist(
+            ToolAuditRecord(
+                project_id=project_id,
+                session_id=session_id,
+                tool_name=call.name,
+                status="completed",
+                arguments=validated_arguments,
+                result=result,
+                error_code=None,
+                started_at=started_at,
+                completed_at=datetime.now(UTC),
+            )
+        )
+        return result
+
+
+def _json_size(value: Any) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+    except (TypeError, ValueError) as exc:
+        raise ToolExecutionError("Tool data must be JSON serializable") from exc
+
+
+DEFAULT_TOOL_REGISTRY = ToolRegistry()

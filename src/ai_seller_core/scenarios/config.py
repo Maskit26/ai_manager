@@ -47,8 +47,9 @@ class ScenarioGroup(_StrictModel):
 class TextCondition(_StrictModel):
     field: Literal["event.text"]
     operator: Literal["text_match"]
-    match_type: Literal["exact", "partial"]
+    match_type: Literal["exact", "partial", "semantic"]
     value: Annotated[list[NonEmptyString], Field(min_length=1)]
+    threshold: int = Field(default=70, ge=0, le=100)
 
     @field_validator("value")
     @classmethod

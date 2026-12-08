@@ -1,5 +1,6 @@
 import pytest
 
+from ai_seller_core.dialog.embedding_provider import EmbeddingResult
 from ai_seller_core.dialog.runtime import InboundMessage
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.persistence.agent_releases import (
@@ -64,9 +65,7 @@ def _scenario_graph(
 ) -> dict[str, object]:
     return {
         "schema_version": 1,
-        "groups": groups
-        if groups is not None
-        else [{"id": "default", "name": "Default"}],
+        "groups": groups if groups is not None else [{"id": "default", "name": "Default"}],
         "scenarios": list(scenarios),
     }
 
@@ -179,6 +178,78 @@ async def test_runtime_exact_and_partial_text_matching(
 
     assert result.outbound_texts == (("matched",) if matched else ())
     assert result.handoff_reason == (None if matched else "unmatched_scenario")
+
+
+class _EmbeddingProvider:
+    def __init__(
+        self,
+        vectors: tuple[tuple[float, ...], ...],
+    ) -> None:
+        self.vectors = vectors
+        self.texts: list[str] | None = None
+
+    async def embed(self, *, texts: list[str]) -> EmbeddingResult:
+        self.texts = texts
+        return EmbeddingResult(vectors=self.vectors, input_tokens=len(texts))
+
+
+@pytest.mark.anyio
+async def test_runtime_semantically_matches_conditions_values() -> None:
+    scenario = _scenario(
+        scenario_id="semantic",
+        priority=1,
+        match_type="semantic",
+        values=["price question", "product cost"],
+        reply="matched",
+    )
+    provider = _EmbeddingProvider(vectors=((1.0, 0.0), (0.8, 0.6), (-1.0, 0.0)))
+
+    result = await ScenarioRuntime(
+        _snapshot(scenario),
+        embedding_provider=provider,
+    ).respond(_message("how much is this"))
+
+    assert result.outbound_texts == ("matched",)
+    assert provider.texts == ["how much is this", "price question", "product cost"]
+
+
+@pytest.mark.anyio
+async def test_runtime_semantic_matching_uses_configured_threshold() -> None:
+    scenario = _scenario(
+        scenario_id="semantic-threshold",
+        priority=1,
+        match_type="semantic",
+        values=["product cost"],
+        reply="matched",
+    )
+    scenario["nodes"][1]["conditions"][0]["threshold"] = 81
+    provider = _EmbeddingProvider(vectors=((1.0, 0.0), (0.8, 0.6)))
+
+    result = await ScenarioRuntime(
+        _snapshot(scenario),
+        embedding_provider=provider,
+    ).respond(_message("how much is this"))
+
+    assert result.outbound_texts == ()
+    assert result.handoff_reason == "unmatched_scenario"
+
+
+@pytest.mark.anyio
+async def test_runtime_semantic_matching_requires_provider() -> None:
+    runtime = ScenarioRuntime(
+        _snapshot(
+            _scenario(
+                scenario_id="semantic",
+                priority=1,
+                match_type="semantic",
+                values=["price question"],
+                reply="matched",
+            )
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="requires an embedding provider"):
+        await runtime.respond(_message("how much is this"))
 
 
 @pytest.mark.anyio
@@ -311,9 +382,7 @@ def test_scenario_graph_rejects_cycles() -> None:
                 "scenarios": [scenario],
             }
         )
-    assert raised.value.details[0].field == (
-        "scenario_graph.scenarios[0].nodes[1].id"
-    )
+    assert raised.value.details[0].field == ("scenario_graph.scenarios[0].nodes[1].id")
 
 
 @pytest.mark.parametrize(
@@ -382,10 +451,7 @@ def test_scenario_graph_rejects_unknown_node_types() -> None:
     with pytest.raises(ScenarioGraphValidationError) as raised:
         validate_scenario_graph(_scenario_graph(scenario))
 
-    assert any(
-        "nodes[2]" in issue.field
-        for issue in raised.value.details
-    )
+    assert any("nodes[2]" in issue.field for issue in raised.value.details)
 
 
 @pytest.mark.parametrize(
@@ -411,10 +477,7 @@ def test_scenario_graph_rejects_invalid_text_variants(
     with pytest.raises(ScenarioGraphValidationError) as raised:
         validate_scenario_graph(_scenario_graph(scenario))
 
-    assert any(
-        issue.field.endswith(".text_variants")
-        for issue in raised.value.details
-    )
+    assert any(issue.field.endswith(".text_variants") for issue in raised.value.details)
 
 
 def test_scenario_graph_validation_errors_include_field_paths() -> None:
