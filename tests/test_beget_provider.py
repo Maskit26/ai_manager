@@ -134,6 +134,47 @@ async def test_generate_treats_provider_rejection_as_definitive() -> None:
 
 
 @pytest.mark.anyio
+async def test_generate_marks_rate_limit_as_safe_temporary_rejection() -> None:
+    provider, client = _provider(lambda request: httpx.Response(429))
+    async with client:
+        with pytest.raises(LLMProviderCallError, match="rate-limited"):
+            await provider.generate(messages=[{"role": "user", "content": "x"}], tools=[])
+
+
+@pytest.mark.anyio
+async def test_generate_forwards_validated_temperature_setting() -> None:
+    sent_body = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sent_body
+        sent_body = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    provider = BegetOpenAIProvider(
+        client=client,
+        base_url="https://api-llm.beget.com/v1/",
+        api_key=SecretStr("test-secret"),
+        model_id="test-model",
+        model_settings={"temperature": 0.2},
+        maximum_output_tokens=128,
+    )
+    async with client:
+        await provider.generate(messages=[{"role": "user", "content": "x"}], tools=[])
+
+    assert sent_body is not None
+    assert sent_body["temperature"] == 0.2
+    assert sent_body["max_tokens"] == 128
+
+
+@pytest.mark.anyio
 async def test_generate_retains_ambiguous_provider_outcomes() -> None:
     provider, client = _provider(lambda request: httpx.Response(503))
     async with client:

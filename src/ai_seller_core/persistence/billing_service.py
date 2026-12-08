@@ -48,6 +48,10 @@ class BillingConsistencyError(BillingOperationError):
     pass
 
 
+class ReservationAlreadyClaimedError(BillingOperationError):
+    pass
+
+
 def _require_transaction(db: AsyncSession) -> None:
     if not db.in_transaction():
         raise RuntimeError("Dancoin operations require an active database transaction")
@@ -442,6 +446,31 @@ async def spend_dancoin(
         balance.purchased_balance -= purchased_charge
         await db.flush()
     return transaction
+
+
+async def claim_dancoin_reservation(
+    db: AsyncSession,
+    *,
+    account_id: str,
+    operation_id: str,
+) -> DancoinReservation:
+    _require_transaction(db)
+    reservation = await _locked_reservation(
+        db,
+        operation_id=operation_id,
+        account_id=account_id,
+    )
+    if reservation.status != "reserved":
+        raise InvalidReservationStateError(
+            f"Reservation {reservation.operation_id!r} is not reserved"
+        )
+    if reservation.provider_claimed_at is not None:
+        raise ReservationAlreadyClaimedError(
+            f"Reservation {reservation.operation_id!r} already claimed an external call"
+        )
+    reservation.provider_claimed_at = datetime.now(UTC)
+    await db.flush()
+    return reservation
 
 
 async def reserve_dancoin(

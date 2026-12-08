@@ -8,11 +8,13 @@ import httpx
 from pydantic import SecretStr
 
 from ai_seller_core.core.config import Settings
-from ai_seller_core.dialog.runtime import ModelTurn, ToolCall
-from ai_seller_core.persistence.llm_handoff_service import (
+from ai_seller_core.dialog.model_contract import validate_model_settings
+from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
     LLMProviderCallError,
+    LLMProviderTemporaryError,
 )
+from ai_seller_core.dialog.runtime import ModelTurn, ToolCall
 
 
 class BegetProviderConfigurationError(ValueError):
@@ -28,6 +30,8 @@ class BegetOpenAIProvider:
         api_key: SecretStr,
         model_id: str,
         timeout_seconds: float = 30.0,
+        model_settings: Mapping[str, object] | None = None,
+        maximum_output_tokens: int | None = None,
     ) -> None:
         if not base_url.startswith("https://"):
             raise BegetProviderConfigurationError("Beget base URL must use HTTPS")
@@ -35,12 +39,31 @@ class BegetOpenAIProvider:
             raise BegetProviderConfigurationError("Beget model ID must not be empty")
         if timeout_seconds <= 0:
             raise BegetProviderConfigurationError("Beget timeout must be positive")
+        if maximum_output_tokens is not None and maximum_output_tokens < 1:
+            raise BegetProviderConfigurationError("Beget maximum output tokens must be positive")
 
         self._client = client
         self._endpoint = f"{base_url.rstrip('/')}/chat/completions"
         self._api_key = api_key
         self._model_id = model_id.strip()
         self._timeout_seconds = timeout_seconds
+        self._model_settings = validate_model_settings(
+            model_settings,
+            capabilities={"temperature": True},
+        )
+        self._maximum_output_tokens = maximum_output_tokens
+
+    @property
+    def maximum_output_tokens(self) -> int | None:
+        return self._maximum_output_tokens
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def model_settings(self) -> dict[str, object]:
+        return dict(self._model_settings)
 
     @classmethod
     def from_settings(
@@ -48,6 +71,8 @@ class BegetOpenAIProvider:
         *,
         client: httpx.AsyncClient,
         settings: Settings,
+        model_settings: Mapping[str, object] | None = None,
+        maximum_output_tokens: int | None = None,
     ) -> BegetOpenAIProvider:
         if settings.beget_api_key is None:
             raise BegetProviderConfigurationError("BEGET_API_KEY is not configured")
@@ -59,6 +84,8 @@ class BegetOpenAIProvider:
             api_key=settings.beget_api_key,
             model_id=settings.beget_model_id,
             timeout_seconds=settings.beget_timeout_seconds,
+            model_settings=model_settings,
+            maximum_output_tokens=maximum_output_tokens,
         )
 
     async def generate(
@@ -72,6 +99,9 @@ class BegetOpenAIProvider:
             "messages": [_normalize_message(message) for message in messages],
             "stream": False,
         }
+        request_body.update(self._model_settings)
+        if self._maximum_output_tokens is not None:
+            request_body["max_tokens"] = self._maximum_output_tokens
         if tools:
             request_body["tools"] = [_normalize_tool(tool) for tool in tools]
 
@@ -95,6 +125,8 @@ class BegetOpenAIProvider:
             raise LLMProviderAmbiguousError(
                 f"Beget returned HTTP {response.status_code}; request outcome is unknown"
             )
+        if response.status_code == 429:
+            raise LLMProviderTemporaryError("Beget rate-limited the request with HTTP 429")
         if 400 <= response.status_code < 500:
             raise LLMProviderCallError(
                 f"Beget rejected the request with HTTP {response.status_code}"

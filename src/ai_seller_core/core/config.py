@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     )
     beget_api_key: SecretStr | None = None
     beget_model_id: str | None = None
+    beget_embedding_model_id: str | None = None
     beget_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
     secret_encryption_key: SecretStr | None = None
     api_host: str = "127.0.0.1"
@@ -148,7 +149,7 @@ class Settings(BaseSettings):
             raise ValueError("BEGET_BASE_URL must not contain query or fragment")
         return value
 
-    @field_validator("beget_model_id")
+    @field_validator("beget_model_id", "beget_embedding_model_id")
     @classmethod
     def validate_beget_model_id(cls, value: str | None) -> str | None:
         if value is None:

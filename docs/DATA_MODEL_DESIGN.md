@@ -230,6 +230,21 @@ Preview handoff сохраняется в `agent_test_messages.handoff_preview_r
 - Закрытие сессии меняет lifecycle state, но не release. Повторное открытие той же сессии сохраняет её identity, history и `release_id`; входящее сообщение не переключает её на новый активный release.
 - Новая диалоговая сессия получает `Agent.active_release_id`, актуальный на момент её создания. Это единственный обычный способ перейти на опубликованный новый release.
 - При обработке сообщения для сессии backend загружает именно её закреплённый release, получает его проверенную projection текущей схемы и создаёт один экземпляр текущего runtime. Если для release доступна projection, её исходный snapshot и release ID остаются неизменными.
+
+#### Провайдеры LLM и embeddings
+
+- `LLMProvider` и `EmbeddingProvider` — отдельные расширяемые интерфейсы. Chat использует OpenAI-compatible endpoint `/chat/completions` с `stream: false`; embeddings используют отдельный endpoint `/embeddings` и отдельный `embedding_model_id`. Результат chat обязан содержать `prompt_tokens` и `completion_tokens`; результат embeddings — `prompt_tokens` и vectors по запрошенным индексам.
+- Beget является целевым gateway. `BEGET_API_KEY` читается только из server-side environment/secret configuration; model ID, API-ключ и URL не хранятся в draft/release config. Настройки модели, в том числе согласованный `temperature`, берутся из immutable release и валидируются относительно `llm_models.capabilities`; неизвестные model settings отклоняются.
+- Для каждой платной chat-модели перед первым вызовом обязательны активная строка `llm_models(model_id, price_version)`, полные цены и зарегистрированный точный `TokenCounter` для полного request payload (`messages` + tools). Приближённый подсчёт не допускается. До reserve вычисляется maximum cost из точного input count и явно заданного максимума output tokens; provider request получает тот же `max_tokens`.
+- Gate выполняется до entitlement check, резерва и внешнего HTTP: отсутствие exact counter, активной модели/price version, цены, capability либо допустимого model setting блокирует вызов. После ответа provider `input_tokens` сверяется с точным pre-call count, `output_tokens` — с зарезервированным максимумом; расхождение не превращается в успешный ответ.
+- После проверки entitlement и создания `DancoinReservation` атомарно выставляется `provider_claimed_at`. Только worker, который получил claim, может выполнить внешний вызов. Завершённый `operation_id`, либо уже занятый claim, не создаёт второй HTTP-вызов. Claim остаётся после неоднозначного исхода вместе с резервом для reconciliation.
+- Ошибки разделяются на:
+  - definitive rejection без принятия запроса: резерв освобождается;
+  - confirmed temporary rejection, например HTTP 429: допускается ограниченный безопасный повтор в рамках одного claim;
+  - ambiguous outcome, включая transport failure, 202/408, 5xx, повреждённый response или отсутствующий usage: повтор не выполняется, резерв удерживается;
+  - circuit-open: провайдер не вызывается, резерв освобождается как definitive rejection.
+- Circuit breaker и retry работают поверх provider interface. Circuit breaker закрывает повторные подтверждённые сбои на период восстановления; неоднозначный outcome не повторяется и не считается успешной транзакцией.
+- Embedding adapter подготовлен отдельно, но не подключён к семантическому matching. Платный embedding path открывается только после фиксации конкретной Beget embedding model, цены/price version, endpoint compatibility, точного counter и embedding billing metric. Наличие OpenAI-compatible chat endpoint само по себе не подтверждает embedding API.
 - Счётчики/лимиты проекта и резервирование аккаунтного баланса изменяются атомарно при конкурентном доступе.
 
 ## 6. Текущее состояние реализации

@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+from contextlib import AbstractAsyncContextManager
+from datetime import UTC, datetime
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from ai_seller_core.dialog.embedding_provider import BegetEmbeddingProvider
+from ai_seller_core.dialog.model_contract import (
+    ModelSettingsError,
+    TokenCounterConfigurationError,
+    TokenCounterRegistry,
+    validate_model_settings,
+)
+from ai_seller_core.dialog.provider_errors import (
+    LLMProviderAmbiguousError,
+    LLMProviderCircuitOpenError,
+    LLMProviderTemporaryError,
+)
+from ai_seller_core.dialog.provider_service import (
+    ProviderConfigurationError,
+    prepare_llm_call,
+    run_billed_llm_call,
+)
+from ai_seller_core.dialog.resilient_provider import (
+    CircuitBreaker,
+    ResilientLLMProvider,
+)
+from ai_seller_core.dialog.runtime import ModelTurn
+from ai_seller_core.persistence.usage_service import PricingConfigurationError
+
+
+class _Provider:
+    def __init__(self, outcomes: list[ModelTurn | Exception]) -> None:
+        self.outcomes = iter(outcomes)
+        self.calls = 0
+
+    async def generate(
+        self,
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+    ) -> ModelTurn:
+        del messages, tools
+        self.calls += 1
+        outcome = next(self.outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class _Session:
+    def __init__(self, result: object) -> None:
+        self.result = result
+
+    async def scalar(self, statement: object) -> object:
+        del statement
+        return self.result
+
+
+class _SessionContext(AbstractAsyncContextManager["_Session"]):
+    def __init__(self, session: _Session) -> None:
+        self.session = session
+
+    async def __aenter__(self) -> _Session:
+        return self.session
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+def _session_factory(result: object) -> Any:
+    return lambda: _SessionContext(_Session(result))
+
+
+class _Counter:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def count_request(
+        self,
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+    ) -> int:
+        assert messages
+        assert tools == []
+        return self.value
+
+
+def test_model_settings_reject_unsupported_or_unknown_values() -> None:
+    with pytest.raises(ModelSettingsError, match="does not support temperature"):
+        validate_model_settings({"temperature": 0.2}, capabilities={})
+
+    with pytest.raises(ModelSettingsError, match="Extra inputs are not permitted"):
+        validate_model_settings(
+            {"temperature": 0.2, "top_p": 0.9},
+            capabilities={"temperature": True},
+        )
+
+
+def test_model_settings_accept_only_temperature_when_supported() -> None:
+    assert validate_model_settings(
+        {"temperature": 0.2},
+        capabilities={"temperature": True},
+    ) == {"temperature": 0.2}
+
+
+@pytest.mark.anyio
+async def test_resilient_provider_retries_only_confirmed_temporary_rejection() -> None:
+    provider = _Provider(
+        [
+            LLMProviderTemporaryError("rate limited"),
+            ModelTurn(text="ok", input_tokens=4, output_tokens=1),
+        ]
+    )
+    resilient = ResilientLLMProvider(
+        provider,
+        temporary_retries=1,
+        retry_delay_seconds=0,
+    )
+
+    turn = await resilient.generate(
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[],
+    )
+
+    assert turn.text == "ok"
+    assert provider.calls == 2
+
+
+@pytest.mark.anyio
+async def test_resilient_provider_never_retries_ambiguous_call() -> None:
+    provider = _Provider([LLMProviderAmbiguousError("timeout")])
+    resilient = ResilientLLMProvider(
+        provider,
+        temporary_retries=3,
+        retry_delay_seconds=0,
+    )
+
+    with pytest.raises(LLMProviderAmbiguousError, match="timeout"):
+        await resilient.generate(
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+        )
+
+    assert provider.calls == 1
+
+
+@pytest.mark.anyio
+async def test_circuit_breaker_blocks_external_call_when_open() -> None:
+    provider = _Provider(
+        [
+            LLMProviderTemporaryError("rate limited"),
+            LLMProviderTemporaryError("rate limited"),
+            ModelTurn(text="must not run"),
+        ]
+    )
+    resilient = ResilientLLMProvider(
+        provider,
+        circuit_breaker=CircuitBreaker(failure_threshold=2, recovery_seconds=60),
+        temporary_retries=0,
+    )
+
+    for _ in range(2):
+        with pytest.raises(LLMProviderTemporaryError):
+            await resilient.generate(messages=[], tools=[])
+
+    with pytest.raises(LLMProviderCircuitOpenError, match="circuit is open"):
+        await resilient.generate(messages=[], tools=[])
+
+    assert provider.calls == 2
+
+
+@pytest.mark.anyio
+async def test_preflight_blocks_call_without_exact_counter() -> None:
+    with pytest.raises(TokenCounterConfigurationError, match="Exact token counter"):
+        await prepare_llm_call(
+            _session_factory(None),
+            TokenCounterRegistry(),
+            model_id="beget/model",
+            price_version=1,
+            model_settings={},
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+            maximum_output_tokens=100,
+        )
+
+
+@pytest.mark.anyio
+async def test_preflight_blocks_inactive_price_before_billing() -> None:
+    counters = TokenCounterRegistry()
+    counters.register("beget/model", _Counter(10))
+    model = SimpleNamespace(is_active=False)
+
+    with pytest.raises(PricingConfigurationError, match="not active"):
+        await prepare_llm_call(
+            _session_factory(model),
+            counters,
+            model_id="beget/model",
+            price_version=1,
+            model_settings={},
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+            maximum_output_tokens=100,
+        )
+
+
+@pytest.mark.anyio
+async def test_preflight_calculates_maximum_cost_from_exact_input_count() -> None:
+    counters = TokenCounterRegistry()
+    counters.register("beget/model", _Counter(1000))
+    model = SimpleNamespace(
+        is_active=True,
+        model_id="beget/model",
+        version=3,
+        capabilities={
+            "temperature": True,
+            "tools": True,
+            "context_window_tokens": 4096,
+        },
+        input_price_per_1k=Decimal("1.00"),
+        output_price_per_1k=Decimal("2.00"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+    )
+
+    prepared = await prepare_llm_call(
+        _session_factory(model),
+        counters,
+        model_id="beget/model",
+        price_version=3,
+        model_settings={"temperature": 0.2},
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[],
+        maximum_output_tokens=500,
+    )
+
+    assert prepared.input_tokens == 1000
+    assert prepared.maximum_cost == Decimal("2.00")
+    assert prepared.settings == {"temperature": 0.2}
+
+
+@pytest.mark.anyio
+async def test_billed_call_requires_matching_provider_output_cap() -> None:
+    provider = _Provider([ModelTurn(text="must not run")])
+    provider.model_id = "beget/model"
+    provider.maximum_output_tokens = 99
+    provider.model_settings = {}
+
+    with pytest.raises(ProviderConfigurationError, match="billed maximum output limit"):
+        await run_billed_llm_call(
+            _session_factory(None),
+            TokenCounterRegistry(),
+            provider=provider,
+            account_id="account",
+            project_id="project",
+            operation_id="operation",
+            model_id="beget/model",
+            price_version=1,
+            model_settings={},
+            maximum_output_tokens=100,
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+            period_start=datetime.now(UTC),
+        )
+
+    assert provider.calls == 0
+
+
+@pytest.mark.anyio
+async def test_beget_embedding_provider_parses_vectors_and_usage() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/embeddings"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                    {"index": 1, "embedding": [0.3, 0.4]},
+                ],
+                "usage": {"prompt_tokens": 7},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = BegetEmbeddingProvider(
+        client=client,
+        base_url="https://api-llm.beget.com/v1/",
+        api_key=SecretStr("test-secret"),
+        model_id="test-embedding",
+    )
+
+    async with client:
+        result = await provider.embed(texts=["one", "two"])
+
+    assert result.vectors == ((0.1, 0.2), (0.3, 0.4))
+    assert result.input_tokens == 7

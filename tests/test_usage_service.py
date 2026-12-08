@@ -27,6 +27,7 @@ from ai_seller_core.persistence.billing_models import (
 from ai_seller_core.persistence.billing_service import (
     IdempotencyConflictError,
     InsufficientDancoinError,
+    ReservationAlreadyClaimedError,
     grant_dancoin,
     reserve_dancoin,
     timeout_reservation,
@@ -36,6 +37,7 @@ from ai_seller_core.persistence.entitlements_service import (
     check_access,
 )
 from ai_seller_core.persistence.llm_handoff_service import (
+    LLMOperationAlreadyCompletedError,
     LLMProviderCallError,
     LLMProviderResult,
     run_llm_handoff,
@@ -495,6 +497,7 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
                     )
                 )
                 assert reserved.status == "reserved"
+                assert reserved.provider_claimed_at is not None
                 return LLMProviderResult(
                     response="fake response",
                     input_tokens=100,
@@ -531,6 +534,78 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
             )
             assert settled_balance.reserved_grant == reserved_before_handoff.reserved_grant
             assert settled_balance.reserved_purchased == reserved_before_handoff.reserved_purchased
+
+            repeated_provider_calls = 0
+
+            async def repeated_provider_call() -> LLMProviderResult[str]:
+                nonlocal repeated_provider_calls
+                repeated_provider_calls += 1
+                raise AssertionError(
+                    "provider must not run for an already completed operation"
+                )
+
+            with pytest.raises(LLMOperationAlreadyCompletedError):
+                await run_llm_handoff(
+                    session_factory,
+                    provider_call=repeated_provider_call,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=successful_operation_id,
+                    maximum_cost=Decimal("1.00"),
+                    model_id="test-provider/model",
+                    price_version=1,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            assert repeated_provider_calls == 0
+
+            claimed_operation_id = f"handoff-claimed-{uuid4()}"
+            claim_started = asyncio.Event()
+            release_claim = asyncio.Event()
+            claimed_provider_calls = 0
+
+            async def claimed_provider_call() -> LLMProviderResult[str]:
+                nonlocal claimed_provider_calls
+                claimed_provider_calls += 1
+                claim_started.set()
+                await release_claim.wait()
+                return LLMProviderResult(
+                    response="claimed response",
+                    input_tokens=100,
+                    output_tokens=10,
+                )
+
+            first_handoff = asyncio.create_task(
+                run_llm_handoff(
+                    session_factory,
+                    provider_call=claimed_provider_call,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=claimed_operation_id,
+                    maximum_cost=Decimal("1.00"),
+                    model_id="test-provider/model",
+                    price_version=1,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            )
+            await claim_started.wait()
+            with pytest.raises(ReservationAlreadyClaimedError):
+                await run_llm_handoff(
+                    session_factory,
+                    provider_call=claimed_provider_call,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=claimed_operation_id,
+                    maximum_cost=Decimal("1.00"),
+                    model_id="test-provider/model",
+                    price_version=1,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            release_claim.set()
+            await first_handoff
+            assert claimed_provider_calls == 1
 
             async def unexpected_provider_call() -> LLMProviderResult[str]:
                 nonlocal provider_calls

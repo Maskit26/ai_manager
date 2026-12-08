@@ -5,26 +5,37 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ai_seller_core.dialog.provider_errors import (
+    LLMProviderAmbiguousError,
+    LLMProviderCallError,
+)
 from ai_seller_core.persistence.billing_models import (
     DancoinTransaction,
     UsageRecord,
 )
 from ai_seller_core.persistence.billing_service import (
+    claim_dancoin_reservation,
     release_reservation,
     reserve_dancoin,
 )
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.usage_service import record_llm_usage_and_settle
 
+__all__ = [
+    "LLMHandoffResult",
+    "LLMProviderAmbiguousError",
+    "LLMProviderCallError",
+    "LLMOperationAlreadyCompletedError",
+    "LLMProviderResult",
+    "run_llm_handoff",
+]
 
-class LLMProviderCallError(Exception):
-    pass
 
-
-class LLMProviderAmbiguousError(Exception):
-    """The provider may have processed the call; its reservation must be retained."""
+class LLMOperationAlreadyCompletedError(LLMProviderCallError):
+    """The operation is already settled; do not invoke the provider again."""
 
 
 @dataclass(frozen=True)
@@ -57,6 +68,13 @@ async def run_llm_handoff[ResponseT](
     """Reserve funds, call the provider outside a transaction, and settle usage."""
     async with session_factory() as db:
         async with db.begin():
+            existing = await db.scalar(
+                select(UsageRecord).where(UsageRecord.idempotency_key == operation_id)
+            )
+            if existing is not None:
+                raise LLMOperationAlreadyCompletedError(
+                    f"LLM operation {operation_id!r} is already completed"
+                )
             await check_access(
                 db,
                 account_id=account_id,
@@ -68,6 +86,11 @@ async def run_llm_handoff[ResponseT](
                 account_id=account_id,
                 operation_id=operation_id,
                 amount=maximum_cost,
+            )
+            await claim_dancoin_reservation(
+                db,
+                account_id=account_id,
+                operation_id=operation_id,
             )
 
     try:

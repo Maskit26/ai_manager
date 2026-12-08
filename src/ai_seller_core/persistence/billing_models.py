@@ -369,6 +369,7 @@ class DancoinReservation(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    provider_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Invoice(Base):
