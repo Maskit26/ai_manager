@@ -268,6 +268,16 @@ Preview handoff сохраняется в `agent_test_messages.handoff_preview_r
 - Editor schema включает полный JSON Schema `scenario_graph`, отдельную JSON Schema layout и `tool_catalog` как источник options для `allowed_tools`. Пока backend tool registry не подключён, `tool_catalog` пуст; frontend не должен хардкодить list tools.
 - Python `LLMNodeExecutor` — серверный runtime callback LangGraph и не является частью React Flow schema/data. В editor schema не возвращаются executor internals, credentials провайдера, secret config, model/billing prices или runtime execution state.
 - Frontend workflow: загрузить editor schema и draft, построить палитру/формы/output handles, редактировать `scenario_graph` и `draft_layout`, вызвать draft validation и затем сохранить полный config/layout через существующие agent endpoints.
+
+#### Extraction и состояние диалога
+
+- `extraction_schema` поддерживает только `string`, `integer`, `decimal`, `boolean`. `decimal` хранится и передаётся канонической строкой; binary float и неканонические decimal-форматы отклоняются.
+- LLM результат должен содержать только объявленные extraction keys. Неизвестный ключ, неверный тип или completed result с отсутствующим required значением отклоняется до записи.
+- Для извлечённых строк применяется secret-policy: значения с credential/token/password/authorization pattern отклоняются. Перед передачей ранее сохранённых переменных в LLM они проходят redaction, включая personal data; исходные credentials не входят в prompt.
+- `dialog_variables` использует upsert по `(project_id, session_id, key)`: новое валидное значение заменяет прежнее, а отсутствующий в текущем результате ключ не удаляет ранее сохранённое состояние.
+- Для бюджета tenant объявляет отдельные поля `budget...` типа `decimal` и `budget_currency` типа `string`. Если budget_currency отсутствует, используется только однозначно настроенная `Project.settings.currency`; иначе completed stage отклоняется и узел должен запросить уточнение. Автоматическая конвертация не выполняется.
+- Валюта проекта задаётся ISO 4217 uppercase code (`^[A-Z]{3}$`) через project create/update API и хранится внутри `Project.settings`. При отсутствии проектной валюты не делается вывод по локали, продукту или billing currency.
+- Переменные считаются user-provided intent, а не authoritative commercial facts. В prompt LLM они явно маркируются как не являющиеся источником цен, остатков, SKU или условий доставки. Такие значения могут быть подтверждены только отдельным authoritative backend tool/domain; общая extraction table не становится каталогом фактов.
 - Счётчики/лимиты проекта и резервирование аккаунтного баланса изменяются атомарно при конкурентном доступе.
 
 ## 6. Текущее состояние реализации

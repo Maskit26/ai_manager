@@ -1,3 +1,4 @@
+import re
 from collections.abc import Sequence
 
 from sqlalchemy import select
@@ -26,6 +27,12 @@ class ProjectStateConflictError(Exception):
 
 class ProjectRestoreConflictError(Exception):
     """Raised when a project has no restorable pending deletion request."""
+
+
+def _validate_currency(currency: str | None) -> str | None:
+    if currency is not None and re.fullmatch(r"[A-Z]{3}", currency) is None:
+        raise ValueError("Project currency must be an ISO 4217 uppercase code")
+    return currency
 
 
 def _require_transaction(session: AsyncSession) -> None:
@@ -97,9 +104,11 @@ async def create_project(
     principal: Principal,
     locale: str,
     timezone: str,
+    currency: str | None = None,
 ) -> Project:
     _require_transaction(session)
     _require_project_manager(principal)
+    currency = _validate_currency(currency)
     await check_access(
         session,
         account_id=principal.account_id,
@@ -114,7 +123,7 @@ async def create_project(
         account_id=principal.account_id,
         locale=locale,
         timezone=timezone,
-        settings={},
+        settings={"currency": currency} if currency is not None else {},
         status="active",
     )
     session.add(project)
@@ -136,8 +145,10 @@ async def update_project(
     project_id: str,
     locale: str | None = None,
     timezone: str | None = None,
+    currency: str | None = None,
 ) -> Project:
     _require_transaction(session)
+    currency = _validate_currency(currency)
     project = await require_project_access(
         session,
         principal,
@@ -160,6 +171,9 @@ async def update_project(
     if timezone is not None and timezone != project.timezone:
         project.timezone = timezone
         changed_fields.append("timezone")
+    if currency is not None and project.settings.get("currency") != currency:
+        project.settings = {**project.settings, "currency": currency}
+        changed_fields.append("currency")
 
     if changed_fields:
         await session.flush()

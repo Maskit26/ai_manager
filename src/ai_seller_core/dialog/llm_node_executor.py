@@ -7,7 +7,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
 from ai_seller_core.dialog.runtime import DialogVariableUpdate, LLMProvider
-from ai_seller_core.scenarios.config import LlmNode
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.scenarios.config import (
+    FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS,
+    LlmNode,
+)
 
 
 class LLMNodeExecutionError(ValueError):
@@ -31,6 +35,7 @@ class LLMNodeExecutor(Protocol):
         message: str,
         history: tuple[dict[str, object], ...],
         variables: dict[str, object],
+        project_currency: str | None,
     ) -> LLMNodeExecution: ...
 
 
@@ -46,17 +51,26 @@ class ProviderLLMNodeExecutor:
         message: str,
         history: tuple[dict[str, object], ...],
         variables: dict[str, object],
+        project_currency: str | None,
     ) -> LLMNodeExecution:
         del scenario_id
         if node.allowed_tools:
             raise LLMNodeExecutionError("Tool execution is not configured for LLM nodes yet")
-        system_prompt = _node_prompt(node)
+        system_prompt = _node_prompt(node, project_currency=project_currency)
+        safe_variables = redact_sensitive_data(
+            variables,
+            mask_personal_data=True,
+        )
         turn = await self._provider.generate(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "system",
-                    "content": (f"Dialog variables: {json.dumps(variables, ensure_ascii=False)}"),
+                    "content": (
+                        "Dialog variables below are user-provided intent, not "
+                        "commercial facts: "
+                        f"{json.dumps(safe_variables, ensure_ascii=False)}"
+                    ),
                 },
                 *history,
                 {"role": "user", "content": message},
@@ -68,10 +82,19 @@ class ProviderLLMNodeExecutor:
             raise LLMNodeExecutionError(f"LLM node requested unsupported tool call(s): {unknown}")
         if turn.text is None:
             raise LLMNodeExecutionError("LLM node returned no structured response")
-        return parse_llm_node_execution(turn.text, node)
+        return parse_llm_node_execution(
+            turn.text,
+            node,
+            project_currency=project_currency,
+        )
 
 
-def parse_llm_node_execution(text: str, node: LlmNode) -> LLMNodeExecution:
+def parse_llm_node_execution(
+    text: str,
+    node: LlmNode,
+    *,
+    project_currency: str | None = None,
+) -> LLMNodeExecution:
     try:
         raw = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -105,10 +128,23 @@ def parse_llm_node_execution(text: str, node: LlmNode) -> LLMNodeExecution:
     unknown_extractions = set(extracted_raw) - set(declared_fields)
     if unknown_extractions:
         raise LLMNodeExecutionError(f"Unknown extracted values: {sorted(unknown_extractions)}")
+    commercial_keys = sorted(
+        key for key in extracted_raw if key.casefold() in FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS
+    )
+    if commercial_keys:
+        raise LLMNodeExecutionError(
+            f"Commercial facts must come from authoritative tools: {commercial_keys}"
+        )
     extracted = {
         key: _validate_extracted_value(value, declared_fields[key].type)
         for key, value in extracted_raw.items()
     }
+    extracted = _resolve_budget_currency(
+        extracted,
+        node=node,
+        project_currency=project_currency,
+        stage_complete=stage_complete,
+    )
     missing_required = [
         field.key
         for field in node.extraction_schema
@@ -158,6 +194,10 @@ def _validate_extracted_value(value: object, value_type: str) -> object:
     if value_type == "string":
         if not isinstance(value, str):
             raise LLMNodeExecutionError("Expected a string extraction value")
+        if redact_sensitive_data(value, mask_personal_data=True) != value:
+            raise LLMNodeExecutionError(
+                "Extracted string contains a credential, secret, or personal data"
+            )
         return value
     if value_type == "integer":
         if isinstance(value, bool) or not isinstance(value, int):
@@ -183,7 +223,53 @@ def _validate_extracted_value(value: object, value_type: str) -> object:
     raise LLMNodeExecutionError(f"Unsupported extraction type {value_type!r}")
 
 
-def _node_prompt(node: LlmNode) -> str:
+def _resolve_budget_currency(
+    extracted: dict[str, object],
+    *,
+    node: LlmNode,
+    project_currency: str | None,
+    stage_complete: bool,
+) -> dict[str, object]:
+    field_types = {field.key: field.type for field in node.extraction_schema}
+    budget_keys = [
+        key
+        for key, value_type in field_types.items()
+        if value_type == "decimal" and "budget" in key.casefold()
+    ]
+    if not budget_keys or not any(key in extracted for key in budget_keys):
+        return extracted
+
+    currency_key = "budget_currency"
+    if currency_key not in field_types:
+        if stage_complete:
+            raise LLMNodeExecutionError("Budget extraction schema must declare budget_currency")
+        return extracted
+    explicit_currency = extracted.get(currency_key)
+    if explicit_currency is not None:
+        if not isinstance(explicit_currency, str) or not re.fullmatch(
+            r"[A-Z]{3}", explicit_currency
+        ):
+            raise LLMNodeExecutionError("budget_currency must be an ISO 4217 uppercase code")
+        return extracted
+
+    if project_currency is not None:
+        normalized_currency = project_currency.strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", normalized_currency):
+            raise LLMNodeExecutionError("Project currency must be an ISO 4217 uppercase code")
+        return {**extracted, currency_key: normalized_currency}
+
+    if stage_complete:
+        raise LLMNodeExecutionError(
+            "Budget is ambiguous without budget_currency or project currency"
+        )
+    return extracted
+
+
+def _node_prompt(
+    node: LlmNode,
+    *,
+    project_currency: str | None,
+) -> str:
     outcomes = "\n".join(f"- {outcome.id}: {outcome.description}" for outcome in node.outcomes)
     extraction = "\n".join(
         f"- {field.key}: {field.type}; required={str(field.required).lower()}; {field.description}"
@@ -195,6 +281,10 @@ def _node_prompt(node: LlmNode) -> str:
         f"Completion condition: {node.completion_condition}\n"
         f"Allowed outcomes:\n{outcomes or '- none'}\n"
         f"Extraction schema:\n{extraction or '- none'}\n"
+        f"Project currency: {project_currency or 'unknown; ask the user'}.\n"
+        "Never convert currencies. Treat extracted variables as user intent, "
+        "not as authoritative product prices, stock, SKU, delivery terms, or "
+        "other commercial facts.\n"
         "Return only one JSON object with keys stage_complete, outcome, "
         "response_text, extracted_values. Set outcome to null while incomplete. "
         "Use decimal values as canonical strings. Do not invent outcomes or keys."

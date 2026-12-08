@@ -2338,6 +2338,17 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         active_node_id=None,
                         update_llm_cursor=True,
                     )
+                    committed_dialog = await db.get(DialogSession, stale_session_id)
+                    assert committed_dialog is not None
+                    assert committed_dialog.variables["product_type"] == "boots"
+                    remaining_variable = await db.scalar(
+                        select(DialogVariable).where(
+                            DialogVariable.session_id == stale_session_id,
+                            DialogVariable.key == "product_type",
+                        )
+                    )
+                    assert remaining_variable is not None
+                    assert remaining_variable.value_jsonb == "boots"
 
             async with AsyncSession(engine) as db:
                 async with db.begin():

@@ -456,6 +456,11 @@ class Project(Base):
         onupdate=func.now(),
     )
 
+    @property
+    def currency(self) -> str | None:
+        value = self.settings.get("currency")
+        return value if isinstance(value, str) else None
+
 
 class TenantSecret(Base):
     __tablename__ = "tenant_secrets"

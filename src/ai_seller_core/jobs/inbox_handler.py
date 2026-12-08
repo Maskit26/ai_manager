@@ -162,6 +162,11 @@ def build_inbound_event_handler(
             )
             if release is None:
                 raise RuntimeError("Active agent release could not be loaded")
+            project_currency = await db.scalar(
+                select(Project.settings["currency"].as_string()).where(
+                    Project.id == context.project_id
+                )
+            )
             release_snapshot = await get_verified_release_runtime_snapshot(db, release)
             response_settings = ResponseSettings.model_validate(
                 release_snapshot.get("response_settings") or {}
@@ -195,6 +200,7 @@ def build_inbound_event_handler(
                     context=context,
                     text=sanitized_text,
                     history=history,
+                    project_currency=project_currency,
                     correlation_id=correlation_id,
                     lease_seconds=lease_seconds,
                 )
@@ -342,6 +348,7 @@ async def _respond_with_heartbeat(
     context: SessionContext,
     text: str,
     history: tuple[dict[str, object], ...],
+    project_currency: str | None,
     correlation_id: str,
     lease_seconds: int,
 ) -> str | DialogRuntimeResult:
@@ -356,6 +363,7 @@ async def _respond_with_heartbeat(
                 active_scenario_id=getattr(context, "active_scenario_id", None),
                 active_node_id=getattr(context, "active_node_id", None),
                 variables=getattr(context, "variables", {}),
+                project_currency=project_currency,
             )
         )
     )

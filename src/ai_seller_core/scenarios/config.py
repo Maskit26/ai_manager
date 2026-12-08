@@ -171,6 +171,19 @@ class ScenarioGraph(_StrictModel):
 
 
 MAX_SCENARIO_NODES = 64
+FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS = frozenset(
+    {
+        "availability",
+        "delivery_cost",
+        "delivery_price",
+        "inventory",
+        "price",
+        "quantity_available",
+        "sku",
+        "stock",
+        "unit_price",
+    }
+)
 
 
 def validate_scenario_graph(value: object) -> ScenarioGraph:
@@ -401,6 +414,32 @@ def _validate_scenario(
                                 (*scenario_path, "nodes", node_index_by_id[node.id], "id"),
                             ),
                             reason="Extraction schema keys must be unique within a node",
+                        )
+                    ],
+                )
+            commercial_keys = sorted(
+                key
+                for key in extraction_keys
+                if key.casefold() in FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS
+            )
+            if commercial_keys:
+                raise ScenarioGraphValidationError(
+                    f"LLM node {node.id!r} declares commercial extraction keys",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path(
+                                "scenario_graph",
+                                (
+                                    *scenario_path,
+                                    "nodes",
+                                    node_index_by_id[node.id],
+                                    "id",
+                                ),
+                            ),
+                            reason=(
+                                "Commercial facts must come from authoritative tools: "
+                                f"{commercial_keys}"
+                            ),
                         )
                     ],
                 )

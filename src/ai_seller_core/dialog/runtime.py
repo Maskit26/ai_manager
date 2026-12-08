@@ -12,6 +12,7 @@ class InboundMessage:
     active_scenario_id: str | None = None
     active_node_id: str | None = None
     variables: dict[str, object] = field(default_factory=dict)
+    project_currency: str | None = None
 
 
 @dataclass(frozen=True)

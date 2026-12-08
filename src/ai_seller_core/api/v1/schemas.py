@@ -153,6 +153,7 @@ class ProjectRead(BaseModel):
     locale: str
     timezone: str
     status: str
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
 
     model_config = ConfigDict(
         from_attributes=True,
@@ -193,6 +194,7 @@ class ProjectListResponse(BaseModel):
 class ProjectCreateRequest(BaseModel):
     locale: str = Field(min_length=1, max_length=32)
     timezone: str = Field(min_length=1, max_length=64)
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
 
     model_config = ConfigDict(
         extra="forbid",
@@ -203,12 +205,13 @@ class ProjectCreateRequest(BaseModel):
 class ProjectUpdateRequest(BaseModel):
     locale: str | None = Field(default=None, min_length=1, max_length=32)
     timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
 
     model_config = ConfigDict(extra="forbid")
 
     @model_validator(mode="after")
     def require_update_field(self) -> "ProjectUpdateRequest":
-        if self.locale is None and self.timezone is None:
+        if self.locale is None and self.timezone is None and self.currency is None:
             raise ValueError("At least one project field must be provided")
         return self
 
@@ -301,8 +304,7 @@ class AgentDraftUpdateRequest(BaseModel):
     layout: dict[str, Any] | None = Field(
         default=None,
         description=(
-            "Optional editor layout; null or omitted preserves the saved layout, "
-            "{} clears it."
+            "Optional editor layout; null or omitted preserves the saved layout, {} clears it."
         ),
     )
 

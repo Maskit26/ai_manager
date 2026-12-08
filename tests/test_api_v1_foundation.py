@@ -18,7 +18,10 @@ from ai_seller_core.api.v1 import members as members_api
 from ai_seller_core.api.v1 import onboarding as onboarding_api
 from ai_seller_core.api.v1 import projects as projects_api
 from ai_seller_core.api.v1 import scenario_templates as scenario_templates_api
-from ai_seller_core.api.v1.schemas import ScenarioTemplateInstallRequest
+from ai_seller_core.api.v1.schemas import (
+    ProjectCreateRequest,
+    ScenarioTemplateInstallRequest,
+)
 from ai_seller_core.core.config import Settings, get_settings
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
 from ai_seller_core.persistence.base import get_session
@@ -756,6 +759,20 @@ def test_project_create_route_delegates_to_service_and_is_idempotent(
         "locale": "ru-RU",
         "timezone": "Europe/Moscow",
     }
+
+
+def test_project_currency_uses_iso_4217_contract() -> None:
+    assert ProjectCreateRequest(
+        locale="ru-RU",
+        timezone="Europe/Moscow",
+        currency="RUB",
+    ).currency == "RUB"
+    with pytest.raises(ValueError, match="pattern"):
+        ProjectCreateRequest(
+            locale="ru-RU",
+            timezone="Europe/Moscow",
+            currency="rub",
+        )
 
 
 def test_account_members_route_uses_membership_service(

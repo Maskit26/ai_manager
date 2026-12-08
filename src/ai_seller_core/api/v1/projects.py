@@ -65,7 +65,7 @@ async def _execute_project_write(
 
 
 def _project_response(project: Project) -> dict[str, Any]:
-    return ProjectRead.model_validate(project).model_dump(mode="json")
+    return ProjectRead.model_validate(project).model_dump(mode="json", exclude_none=True)
 
 
 def _deletion_response(request: ProjectDeletionRequest) -> dict[str, Any]:
@@ -81,6 +81,7 @@ def _deletion_response(request: ProjectDeletionRequest) -> dict[str, Any]:
 @router.get(
     "",
     response_model=ProjectListResponse,
+    response_model_exclude_none=True,
     summary="List current account projects",
     description=(
         "Возвращает проекты текущего аккаунта. Вход: необязательный query-параметр `status`; "
@@ -105,6 +106,7 @@ async def list_projects(
 @router.get(
     "/{project_id}",
     response_model=ProjectRead,
+    response_model_exclude_none=True,
     summary="Get project",
     description=(
         "Возвращает проект текущего аккаунта. Вход: `project_id` (UUID) в пути и Bearer JWT; "
@@ -128,6 +130,7 @@ async def get_project(
 @router.post(
     "",
     response_model=ProjectRead,
+    response_model_exclude_none=True,
     status_code=status.HTTP_201_CREATED,
     summary="Create a project",
     description=(
@@ -143,12 +146,14 @@ async def create_project(
     idempotency_key: IdempotencyKey,
 ) -> ProjectRead:
     async def action() -> dict[str, Any]:
-        project = await create_project_record(
-            session,
-            principal=principal,
-            locale=body.locale,
-            timezone=body.timezone,
-        )
+        create_kwargs: dict[str, Any] = {
+            "principal": principal,
+            "locale": body.locale,
+            "timezone": body.timezone,
+        }
+        if body.currency is not None:
+            create_kwargs["currency"] = body.currency
+        project = await create_project_record(session, **create_kwargs)
         return _project_response(project)
 
     response_data = await _execute_project_write(
@@ -165,6 +170,7 @@ async def create_project(
 @router.patch(
     "/{project_id}",
     response_model=ProjectRead,
+    response_model_exclude_none=True,
     summary="Update a project",
     description=(
         "Обновляет настройки проекта. Вход: `project_id` (UUID) в пути, "
@@ -181,13 +187,15 @@ async def update_project(
     idempotency_key: IdempotencyKey,
 ) -> ProjectRead:
     async def action() -> dict[str, Any]:
-        project = await update_project_record(
-            session,
-            principal=principal,
-            project_id=str(project_id),
-            locale=body.locale,
-            timezone=body.timezone,
-        )
+        update_kwargs: dict[str, Any] = {
+            "principal": principal,
+            "project_id": str(project_id),
+            "locale": body.locale,
+            "timezone": body.timezone,
+        }
+        if body.currency is not None:
+            update_kwargs["currency"] = body.currency
+        project = await update_project_record(session, **update_kwargs)
         return _project_response(project)
 
     response_data = await _execute_project_write(

@@ -39,6 +39,7 @@ class _ScenarioState(TypedDict, total=False):
     active_scenario_id: str
     active_node_id: str
     variable_updates: tuple[DialogVariableUpdate, ...]
+    project_currency: str | None
 
 
 class ScenarioRuntime:
@@ -110,6 +111,7 @@ class ScenarioRuntime:
                     "variable_updates": (),
                     "active_scenario_id": "",
                     "active_node_id": "",
+                    "project_currency": message.project_currency,
                 },
                 config={"recursion_limit": 66},
             )
@@ -239,6 +241,7 @@ def _build_node(
                 message=state.get("event_text", ""),
                 history=state.get("history", ()),
                 variables=state.get("variables", {}),
+                project_currency=state.get("project_currency"),
             )
             if execution.stage_complete:
                 declared_outcomes = {outcome.id for outcome in node.outcomes}

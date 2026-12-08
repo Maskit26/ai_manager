@@ -9,6 +9,7 @@ from ai_seller_core.dialog.llm_node_executor import (
 )
 from ai_seller_core.dialog.runtime import InboundMessage, ModelTurn
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+from ai_seller_core.scenarios.config import ScenarioGraphValidationError
 
 
 def _snapshot() -> dict:
@@ -50,6 +51,12 @@ def _snapshot() -> dict:
                                     "key": "budget",
                                     "type": "decimal",
                                     "description": "Optional budget",
+                                    "required": False,
+                                },
+                                {
+                                    "key": "budget_currency",
+                                    "type": "string",
+                                    "description": "Budget currency in ISO 4217",
                                     "required": False,
                                 },
                             ],
@@ -238,6 +245,7 @@ async def test_llm_result_rejects_unknown_extraction_key() -> None:
             message="Boots",
             history=(),
             variables={},
+            project_currency="RUB",
         )
 
 
@@ -263,9 +271,138 @@ async def test_llm_provider_result_accepts_canonical_decimal() -> None:
         message="Boots",
         history=(),
         variables={},
+        project_currency="RUB",
     )
 
     assert result.extracted_values["budget"] == "1500.00"
+    assert result.extracted_values["budget_currency"] == "RUB"
+
+
+@pytest.mark.anyio
+async def test_completed_budget_without_currency_or_project_default_is_rejected() -> None:
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": True,
+                "outcome": "ready",
+                "response_text": "Searching",
+                "extracted_values": {
+                    "product_type": "boots",
+                    "budget": "1500.00",
+                },
+            }
+        )
+    )
+
+    with pytest.raises(LLMNodeExecutionError, match="Budget is ambiguous"):
+        await ProviderLLMNodeExecutor(provider).execute(
+            node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
+            scenario_id="recommend",
+            message="Boots within 1500",
+            history=(),
+            variables={},
+            project_currency=None,
+        )
+
+
+@pytest.mark.anyio
+async def test_extraction_rejects_credentials_in_string_values() -> None:
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": True,
+                "outcome": "ready",
+                "response_text": "Done",
+                "extracted_values": {
+                    "product_type": "token=secret-value",
+                },
+            }
+        )
+    )
+
+    with pytest.raises(LLMNodeExecutionError, match="credential, secret"):
+        await ProviderLLMNodeExecutor(provider).execute(
+            node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
+            scenario_id="recommend",
+            message="Find it",
+            history=(),
+            variables={},
+            project_currency="RUB",
+        )
+
+
+@pytest.mark.anyio
+async def test_extraction_rejects_personal_data() -> None:
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": True,
+                "outcome": "ready",
+                "response_text": "Done",
+                "extracted_values": {"product_type": "contact@example.com"},
+            }
+        )
+    )
+
+    with pytest.raises(LLMNodeExecutionError, match="personal data"):
+        await ProviderLLMNodeExecutor(provider).execute(
+            node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
+            scenario_id="recommend",
+            message="Email me",
+            history=(),
+            variables={},
+            project_currency="RUB",
+        )
+
+
+def test_extraction_schema_rejects_commercial_fact_keys() -> None:
+    graph = _snapshot()["scenario_graph"]
+    graph["scenarios"][0]["nodes"][1]["extraction_schema"].append(
+        {
+            "key": "price",
+            "type": "decimal",
+            "description": "Product price",
+            "required": False,
+        }
+    )
+
+    with pytest.raises(ScenarioGraphValidationError, match="commercial extraction"):
+        validate_graph(graph)
+
+
+@pytest.mark.anyio
+async def test_budget_requires_currency_field_in_extraction_schema() -> None:
+    graph = _snapshot()
+    node = graph["scenario_graph"]["scenarios"][0]["nodes"][1]
+    node["extraction_schema"] = [
+        item for item in node["extraction_schema"] if item["key"] != "budget_currency"
+    ]
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": True,
+                "outcome": "ready",
+                "response_text": "Searching",
+                "extracted_values": {
+                    "product_type": "boots",
+                    "budget": "1500.00",
+                },
+            }
+        )
+    )
+    executor = ProviderLLMNodeExecutor(provider)
+    scenario = validate_graph(graph["scenario_graph"]).scenarios[0]
+    llm_node = next(item for item in scenario.nodes if item.id == "collect")
+
+    with pytest.raises(LLMNodeExecutionError, match="must declare budget_currency"):
+        await executor.execute(
+            node=llm_node,
+            scenario_id="recommend",
+            message="Boots",
+            history=(),
+            variables={},
+            project_currency="RUB",
+        )
 
 
 @pytest.mark.anyio
@@ -300,6 +437,10 @@ class _Provider:
 
 
 def _snapshot_model():
+    return validate_graph(_snapshot()["scenario_graph"]).scenarios[0]
+
+
+def validate_graph(graph):
     from ai_seller_core.scenarios.config import validate_scenario_graph
 
-    return validate_scenario_graph(_snapshot()["scenario_graph"]).scenarios[0]
+    return validate_scenario_graph(graph)
