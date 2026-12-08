@@ -16,6 +16,7 @@ from ai_seller_core.api.v1.schemas import (
     AgentDraftUpdateRequest,
     AgentDraftValidateRequest,
     AgentDraftValidateResponse,
+    AgentEditorSchemaRead,
     AgentReleaseRead,
     AgentRollbackRequest,
     AgentStateRead,
@@ -31,6 +32,7 @@ from ai_seller_core.persistence.agent_releases import (
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease
 from ai_seller_core.scenarios.config import ResponseSettings
+from ai_seller_core.scenarios.editor_schema import build_editor_schema
 
 router = APIRouter(
     prefix="/projects/{project_id}/agent",
@@ -84,6 +86,30 @@ async def _execute_agent_write(
             action=action,
         )
     return response_data
+
+
+@router.get(
+    "/editor-schema",
+    response_model=AgentEditorSchemaRead,
+    summary="Get scenario editor schema",
+    description=(
+        "Возвращает machine-readable schema для React Flow и visual editor: "
+        "допустимые типы узлов, JSON Schema полей, controls, правила edges "
+        "и schema layout."
+    ),
+)
+async def get_agent_editor_schema(
+    project_id: UUID,
+    principal: AgentReader,
+    session: DatabaseSession,
+) -> AgentEditorSchemaRead:
+    async with session.begin():
+        await get_agent_state(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+        )
+    return AgentEditorSchemaRead.model_validate(build_editor_schema())
 
 
 @router.get(

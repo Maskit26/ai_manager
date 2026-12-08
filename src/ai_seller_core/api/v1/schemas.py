@@ -353,6 +353,16 @@ class AgentDraftValidateResponse(BaseModel):
     )
 
 
+class AgentEditorSchemaRead(BaseModel):
+    schema_version: int
+    nodes: list[dict[str, Any]]
+    edge: dict[str, Any]
+    layout: dict[str, Any]
+    definitions: dict[str, Any]
+    tool_catalog: list[dict[str, Any]]
+    graph_json_schema: dict[str, Any]
+
+
 class AgentStateRead(BaseModel):
     id: UUID
     project_id: UUID

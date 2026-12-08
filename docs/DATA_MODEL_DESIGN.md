@@ -257,6 +257,17 @@ Preview handoff сохраняется в `agent_test_messages.handoff_preview_r
 - Допустимые extraction values записываются как `dialog_variables` с ключом, типом, JSONB value, `source_scenario_id` и `source_node_id`. Новое значение заменяет прежнее для того же session/key; отсутствующий ключ не удаляет ранее сохранённое значение. Для совместимости summary `DialogSession.variables` обновляется той же транзакцией.
 - `commit_turn` связывает cursor, typed variables, chat messages, Outbox и domain event одной транзакцией под lease/fencing. Ошибка валидации или устаревший fence откатывает весь ход.
 - `ScenarioRuntime` получает опциональный `LLMNodeExecutor`. Graph без LLM-узлов выполняется прежним путём и не вызывает провайдера. Graph с LLM-узлом без настроенного executor переводится в безопасную эскалацию, а не возвращает фиктивный успешный ответ. Production connection of an executor remains gated by concrete model/price/tokenizer readiness.
+
+#### Схема визуального конструктора React Flow
+
+- Backend является source of truth для структуры scenario graph. Frontend не должен дублировать бизнес-схему типов узлов, обязательные поля, enum-значения и ограничения отдельно в React Flow.
+- `GET /api/v1/projects/{project_id}/agent/editor-schema` требует `agents:read`, проверяет доступ к проекту и возвращает machine-readable editor schema текущей версии графа.
+- Ответ содержит для каждого node type JSON Schema полей, required/enum/constraints, UI control metadata, число inputs и правило outputs. Для LLM-узла output handles строятся из `outcomes[].id`; condition-узел использует handles `true` и `false`; обычные узлы получают single output, terminal end — ноль outputs.
+- Правила edge также возвращаются сервером: `branch` обязателен для `condition` и `llm`; для LLM допустимые значения берутся из `outcomes[].id`, для остальных типов узлов `branch` запрещён. React Flow должен сериализовать граф в существующий `scenario_graph`, а не создавать отдельный frontend-only runtime format.
+- `draft_layout` остаётся отдельной editor-only структурой и содержит позиции, размеры и viewport React Flow. Layout хранится через существующий `PATCH /agent/draft`, не входит в immutable release и не передаётся runtime/executor.
+- Editor schema включает полный JSON Schema `scenario_graph`, отдельную JSON Schema layout и `tool_catalog` как источник options для `allowed_tools`. Пока backend tool registry не подключён, `tool_catalog` пуст; frontend не должен хардкодить list tools.
+- Python `LLMNodeExecutor` — серверный runtime callback LangGraph и не является частью React Flow schema/data. В editor schema не возвращаются executor internals, credentials провайдера, secret config, model/billing prices или runtime execution state.
+- Frontend workflow: загрузить editor schema и draft, построить палитру/формы/output handles, редактировать `scenario_graph` и `draft_layout`, вызвать draft validation и затем сохранить полный config/layout через существующие agent endpoints.
 - Счётчики/лимиты проекта и резервирование аккаунтного баланса изменяются атомарно при конкурентном доступе.
 
 ## 6. Текущее состояние реализации

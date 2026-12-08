@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from typing import Any
+
+from ai_seller_core.scenarios.config import ScenarioGraph
+from ai_seller_core.scenarios.migration import CURRENT_SCENARIO_GRAPH_VERSION
+
+NODE_UI_METADATA: dict[str, dict[str, Any]] = {
+    "trigger": {
+        "label": "Триггер",
+        "category": "entry",
+        "fields": {
+            "id": {"control": "text"},
+            "type": {"control": "readonly"},
+            "event": {"control": "readonly"},
+        },
+        "inputs": 0,
+        "outputs": "single",
+    },
+    "condition": {
+        "label": "Условие",
+        "category": "logic",
+        "fields": {
+            "id": {"control": "text"},
+            "type": {"control": "readonly"},
+            "match_mode": {"control": "select"},
+            "conditions": {"control": "condition-list"},
+        },
+        "inputs": 1,
+        "outputs": {"handles": ["true", "false"]},
+    },
+    "action": {
+        "label": "Сообщение",
+        "category": "action",
+        "fields": {
+            "id": {"control": "text"},
+            "type": {"control": "readonly"},
+            "action": {"control": "readonly"},
+            "text_variants": {"control": "textarea-list", "min_items": 1, "max_items": 5},
+        },
+        "inputs": 1,
+        "outputs": "single",
+    },
+    "end": {
+        "label": "Конец",
+        "category": "terminal",
+        "fields": {
+            "id": {"control": "text"},
+            "type": {"control": "readonly"},
+        },
+        "inputs": 1,
+        "outputs": 0,
+    },
+    "llm": {
+        "label": "LLM",
+        "category": "ai",
+        "fields": {
+            "id": {"control": "text"},
+            "type": {"control": "readonly"},
+            "goal": {"control": "textarea"},
+            "completion_condition": {"control": "textarea"},
+            "outcomes": {"control": "outcome-list"},
+            "allowed_tools": {
+                "control": "multiselect",
+                "options_source": "tool_catalog",
+            },
+            "extraction_schema": {"control": "extraction-list"},
+        },
+        "inputs": 1,
+        "outputs": "outcomes",
+    },
+}
+
+
+def build_editor_schema() -> dict[str, Any]:
+    json_schema = ScenarioGraph.model_json_schema()
+    definitions = json_schema["$defs"]
+    node_type_schemas = {
+        "trigger": definitions["TriggerNode"],
+        "condition": definitions["ConditionNode"],
+        "action": definitions["ActionNode"],
+        "end": definitions["EndNode"],
+        "llm": definitions["LlmNode"],
+    }
+    return {
+        "schema_version": CURRENT_SCENARIO_GRAPH_VERSION,
+        "nodes": [
+            {
+                "type": node_type,
+                **NODE_UI_METADATA[node_type],
+                "json_schema": node_schema,
+            }
+            for node_type, node_schema in node_type_schemas.items()
+        ],
+        "definitions": definitions,
+        "tool_catalog": [],
+        "edge": {
+            "source": {"type": "string", "required": True},
+            "target": {"type": "string", "required": True},
+            "branch": {
+                "type": "string",
+                "rules": {
+                    "condition": {"required": True, "values": ["true", "false"]},
+                    "llm": {
+                        "required": True,
+                        "values_from": {"field": "outcomes", "key": "id"},
+                    },
+                    "other": {"required": False, "allowed": False},
+                },
+            },
+        },
+        "layout": {
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "schema_version": {"type": "integer", "const": 1},
+                    "nodes": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "position": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": {"type": "number"},
+                                        "y": {"type": "number"},
+                                    },
+                                    "required": ["x", "y"],
+                                },
+                                "width": {"type": "number", "minimum": 0},
+                                "height": {"type": "number", "minimum": 0},
+                                "selected": {"type": "boolean"},
+                                "style": {"type": "object"},
+                            },
+                            "additionalProperties": True,
+                        },
+                    },
+                    "viewport": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                            "zoom": {"type": "number"},
+                        },
+                    },
+                },
+            }
+        },
+        "graph_json_schema": json_schema,
+    }

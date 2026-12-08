@@ -206,7 +206,7 @@ Backend сам вычисляет scopes по актуальной роли пр
 | `POST`, `PATCH`, `DELETE /account/members...` | `members:write` | `owner`, `admin`; сервис дополнительно проверяет допустимость управления ролью |
 | `GET /projects`, `GET /projects/{project_id}` | `projects:read` | `owner`, `admin`; ресурсы ограничены account из principal |
 | `POST /projects`, `PATCH /projects/{project_id}`, `POST /projects/{project_id}/archive`, `DELETE /projects/{project_id}`, `POST /projects/{project_id}/restore` | `projects:write` | `owner`, `admin`; операции проверяют принадлежность project account |
-| `GET /projects/{project_id}/agent`, `GET /templates...`, `GET /scenario-templates...`, `GET /projects/{project_id}/scenario-templates...` | `agents:read` | `owner`, `admin`; project-scoped handlers передают principal в persistence-сервисы |
+| `GET /projects/{project_id}/agent`, `GET /projects/{project_id}/agent/editor-schema`, `GET /templates...`, `GET /scenario-templates...`, `GET /projects/{project_id}/scenario-templates...` | `agents:read` | `owner`, `admin`; project-scoped handlers передают principal в persistence-сервисы |
 | `POST /projects/{project_id}/agent`, `PATCH /projects/{project_id}/agent/draft`, `POST /projects/{project_id}/agent/draft/validate`, `/publish`, `/rollback`, `/agent/draft/template-installations`, а также мутации `/projects/{project_id}/scenario-templates...` | `agents:write` | `owner`, `admin`; validate дополнительно проверяет entitlement `configuration` |
 | `GET /projects/{project_id}/agent/test-sessions...` | `agents:read` | `owner`, `admin`; сессия ограничена создавшим её пользователем; чтение текущего агента делегируется persistence-сервису |
 | `POST /projects/{project_id}/agent/test-sessions...`, `PATCH /projects/{project_id}/agent/test-sessions/.../messages/{message_id}` | `agents:write` | `owner`, `admin`; явно требуется project `MANAGE`, для сессии проверяется создавший её пользователь |
@@ -522,6 +522,8 @@ Test-chat события получают активные membership аккау
 Реализуемый API agent draft/release:
 
 `GET /agent` возвращает `draft_config` и отдельный `draft_layout`. `PATCH /agent/draft` принимает обязательный объект `config` и необязательный объект `layout`; пропущенный `layout` или `null` сохраняет прежнее значение, `{}` очищает его, а непустой объект заменяет целиком. Layout содержит `schema_version`, словарь `nodes` с позициями/оформлением по ID узла и необязательный `viewport`. Он не входит в `config`, опубликованный release или вход runtime; отдельные endpoint’ы для нод не используются.
+
+`GET /agent/editor-schema` возвращает backend-owned схему визуального конструктора и требует `agents:read`. Ответ содержит текущую `schema_version`, JSON Schema каждого node type, required/enum/constraints, UI controls, правила inputs/outputs и `edges[].branch`, схему `draft_layout` и полный JSON Schema `scenario_graph`. React Flow не дублирует поля узлов в frontend-коде: палитра, формы и output handles строятся из этого ответа. Runtime executor, секреты провайдера и billing-данные в editor schema не входят.
 
 | Method | Path | Назначение |
 |---|---|

@@ -872,6 +872,63 @@ def test_agent_create_route_calls_service_and_returns_draft(
     }
 
 
+def test_agent_editor_schema_is_backend_owned(
+    api_client,
+    monkeypatch,
+) -> None:
+    app, private_key, principal, project, _foreign_project = api_client
+    reader = Principal(
+        user_id=principal.user_id,
+        account_id=principal.account_id,
+        role=AccountRole.ADMIN,
+        scopes=frozenset({"agents:read"}),
+    )
+    agent = SimpleNamespace(id=str(uuid4()), project_id=project.id)
+    draft = SimpleNamespace(config={}, layout={})
+
+    monkeypatch.setattr(
+        "ai_seller_core.api.auth.build_principal",
+        lambda *_args, **_kwargs: _principal_result(reader),
+    )
+
+    async def get_state(_session, **_kwargs):
+        return agent, draft
+
+    monkeypatch.setattr(agents_api, "get_agent_state", get_state)
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get(
+                f"/api/v1/projects/{project.id}/agent/editor-schema",
+                headers={"Authorization": f"Bearer {_token(private_key)}"},
+            )
+
+    response = _run(request())
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["schema_version"] == 2
+    llm = next(item for item in body["nodes"] if item["type"] == "llm")
+    assert llm["outputs"] == "outcomes"
+    assert llm["fields"]["outcomes"]["control"] == "outcome-list"
+    assert llm["fields"]["allowed_tools"]["options_source"] == "tool_catalog"
+    assert body["tool_catalog"] == []
+    assert "extraction_schema" in llm["json_schema"]["properties"]
+    assert body["edge"]["branch"]["rules"]["llm"] == {
+        "required": True,
+        "values_from": {"field": "outcomes", "key": "id"},
+    }
+    assert body["nodes"][0]["fields"]["id"]["control"] == "text"
+    assert body["graph_json_schema"]["properties"]["schema_version"] == {
+        "enum": [1, 2],
+        "title": "Schema Version",
+        "type": "integer",
+    }
+
+
 def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     api_client,
     monkeypatch,
