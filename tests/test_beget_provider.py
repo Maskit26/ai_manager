@@ -54,6 +54,51 @@ async def test_generate_uses_non_streaming_openai_chat_request_and_parses_usage(
 
 
 @pytest.mark.anyio
+async def test_generate_redacts_data_at_provider_boundary() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["messages"][0]["content"] == (
+            "[REDACTED_EMAIL], [REDACTED_PHONE], token=[REDACTED]"
+        )
+        serialized_tools = json.dumps(body["tools"], ensure_ascii=False)
+        assert "buyer@example.com" not in serialized_tools
+        assert "token=secret" not in serialized_tools
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        await provider.generate(
+            messages=[
+                {
+                    "role": "user",
+                    "content": ("buyer@example.com, +7 999 123-45-67, token=secret"),
+                }
+            ],
+            tools=[
+                {
+                    "name": "lookup",
+                    "description": "Lookup buyer@example.com",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "credential": {
+                                "type": "string",
+                                "default": "token=secret",
+                            }
+                        },
+                    },
+                }
+            ],
+        )
+
+
+@pytest.mark.anyio
 async def test_generate_normalizes_internal_tool_calls_and_parses_provider_tool_calls() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)

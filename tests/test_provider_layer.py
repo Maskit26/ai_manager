@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -314,6 +315,31 @@ async def test_beget_embedding_provider_parses_vectors_and_usage() -> None:
 
     assert result.vectors == ((0.1, 0.2), (0.3, 0.4))
     assert result.input_tokens == 7
+
+
+@pytest.mark.anyio
+async def test_beget_embedding_provider_redacts_at_provider_boundary() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["input"] == ["[REDACTED_EMAIL], [REDACTED_PHONE], token=[REDACTED]"]
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": 0, "embedding": [0.1]}],
+                "usage": {"prompt_tokens": 3},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = BegetEmbeddingProvider(
+        client=client,
+        base_url="https://api-llm.beget.com/v1/",
+        api_key=SecretStr("test-secret"),
+        model_id="test-embedding",
+    )
+
+    async with client:
+        await provider.embed(texts=["buyer@example.com, +7 999 123-45-67, token=secret"])
 
 
 @pytest.mark.anyio

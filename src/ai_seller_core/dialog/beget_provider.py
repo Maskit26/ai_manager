@@ -15,6 +15,7 @@ from ai_seller_core.dialog.provider_errors import (
     LLMProviderTemporaryError,
 )
 from ai_seller_core.dialog.runtime import ModelTurn, ToolCall
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 
 class BegetProviderConfigurationError(ValueError):
@@ -94,16 +95,26 @@ class BegetOpenAIProvider:
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
     ) -> ModelTurn:
+        safe_messages = redact_sensitive_data(messages, mask_personal_data=True)
+        safe_tools = redact_sensitive_data(tools, mask_personal_data=True)
+        if not isinstance(safe_messages, list) or not all(
+            isinstance(message, dict) for message in safe_messages
+        ):
+            raise TypeError("LLM messages must be a list of objects")
+        if not isinstance(safe_tools, list) or not all(
+            isinstance(tool, dict) for tool in safe_tools
+        ):
+            raise TypeError("LLM tools must be a list of objects")
         request_body: dict[str, object] = {
             "model": self._model_id,
-            "messages": [_normalize_message(message) for message in messages],
+            "messages": [_normalize_message(message) for message in safe_messages],
             "stream": False,
         }
         request_body.update(self._model_settings)
         if self._maximum_output_tokens is not None:
             request_body["max_tokens"] = self._maximum_output_tokens
         if tools:
-            request_body["tools"] = [_normalize_tool(tool) for tool in tools]
+            request_body["tools"] = [_normalize_tool(tool) for tool in safe_tools]
 
         try:
             response = await self._client.post(

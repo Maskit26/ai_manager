@@ -14,6 +14,7 @@ from ai_seller_core.dialog.provider_errors import (
     LLMProviderCallError,
     LLMProviderTemporaryError,
 )
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,11 @@ class BegetEmbeddingProvider:
     async def embed(self, *, texts: list[str]) -> EmbeddingResult:
         if not texts or any(not isinstance(text, str) for text in texts):
             raise ValueError("Embedding texts must be a non-empty string list")
+        safe_texts = redact_sensitive_data(texts, mask_personal_data=True)
+        if not isinstance(safe_texts, list) or not all(
+            isinstance(text, str) for text in safe_texts
+        ):
+            raise TypeError("Embedding texts must remain a string list after redaction")
         try:
             response = await self._client.post(
                 self._endpoint,
@@ -83,7 +89,7 @@ class BegetEmbeddingProvider:
                     "Accept": "application/json",
                     "Content-Type": "application/json",
                 },
-                json={"model": self._model_id, "input": texts},
+                json={"model": self._model_id, "input": safe_texts},
                 timeout=self._timeout_seconds,
             )
         except httpx.TransportError as exc:
