@@ -281,6 +281,10 @@ def build_inbound_event_handler(
                     outbound=outbound,
                     outbox=outbox,
                     correlation_id=event.correlation_id,
+                    active_scenario_id=result.active_scenario_id,
+                    active_node_id=result.active_node_id,
+                    update_llm_cursor=result.stage_complete is not None,
+                    variable_updates=result.variable_updates,
                 )
                 event.status = "processed"
                 event.processed_at = datetime.now(UTC)
@@ -349,6 +353,9 @@ async def _respond_with_heartbeat(
                 text=text,
                 correlation_id=correlation_id,
                 history=history,
+                active_scenario_id=getattr(context, "active_scenario_id", None),
+                active_node_id=getattr(context, "active_node_id", None),
+                variables=getattr(context, "variables", {}),
             )
         )
     )

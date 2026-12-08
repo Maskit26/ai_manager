@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -7,8 +7,15 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.dialog.runtime import DialogVariableUpdate
 from ai_seller_core.jobs.outbox import enqueue_outbound_message_with_job
-from ai_seller_core.persistence.models import Agent, ChatMessage, DialogSession, DomainEvent
+from ai_seller_core.persistence.models import (
+    Agent,
+    ChatMessage,
+    DialogSession,
+    DialogVariable,
+    DomainEvent,
+)
 from ai_seller_core.persistence.session_lease import (
     SessionLease,
     acquire_session_lease,
@@ -22,6 +29,9 @@ class SessionContext:
     project_id: str
     release_id: str
     lease: SessionLease
+    active_scenario_id: str | None = None
+    active_node_id: str | None = None
+    variables: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -215,6 +225,9 @@ async def open_or_resume_session(
         project_id=dialog.project_id,
         release_id=dialog.release_id,
         lease=lease,
+        active_scenario_id=dialog.active_scenario_id,
+        active_node_id=dialog.active_node_id,
+        variables=dict(dialog.variables),
     )
 
 
@@ -280,12 +293,18 @@ async def commit_turn(
     outbound: tuple[MessageInput, ...],
     outbox: tuple[OutboundIntent, ...],
     correlation_id: str | None = None,
+    active_scenario_id: str | None = None,
+    active_node_id: str | None = None,
+    update_llm_cursor: bool = False,
+    variable_updates: tuple[DialogVariableUpdate, ...] = (),
 ) -> TurnResult:
     """Atomically persist one turn, its delivery intents, and durable delivery jobs."""
     if not db.in_transaction():
         raise RuntimeError("commit_turn requires an active transaction")
     if len(outbound) != len(outbox):
         raise ValueError("Each outbound message must have exactly one outbox intent")
+    if (active_scenario_id is None) != (active_node_id is None):
+        raise ValueError("LLM cursor scenario and node must be set together")
 
     await assert_current_fence(db, lease=lease)
     dialog = await db.scalar(
@@ -363,6 +382,39 @@ async def commit_turn(
         operation_ids.append(operation_id)
 
     committed_at = datetime.now(UTC)
+    if update_llm_cursor or active_scenario_id is not None:
+        dialog.active_scenario_id = active_scenario_id
+        dialog.active_node_id = active_node_id
+    for update in variable_updates:
+        statement = (
+            insert(DialogVariable)
+            .values(
+                id=str(uuid4()),
+                project_id=dialog.project_id,
+                session_id=dialog.id,
+                key=update.key,
+                value_type=update.value_type,
+                value_jsonb=update.value,
+                source_scenario_id=update.source_scenario_id,
+                source_node_id=update.source_node_id,
+            )
+            .on_conflict_do_update(
+                constraint="uq_dialog_variables_project_session_key",
+                set_={
+                    "value_type": update.value_type,
+                    "value_jsonb": update.value,
+                    "source_scenario_id": update.source_scenario_id,
+                    "source_node_id": update.source_node_id,
+                    "updated_at": committed_at,
+                },
+            )
+        )
+        await db.execute(statement)
+    if variable_updates:
+        dialog.variables = {
+            **(dialog.variables or {}),
+            **{update.key: update.value for update in variable_updates},
+        }
     dialog.last_activity_at = committed_at
     dialog.version += 1
     dialog.lease_owner = None
@@ -378,6 +430,9 @@ async def commit_turn(
             "inbound_message_id": inbound_message.id if inbound_message else None,
             "outbound_message_ids": [message.id for message in out_messages],
             "outbox_ids": outbox_ids,
+            "active_scenario_id": active_scenario_id,
+            "active_node_id": active_node_id,
+            "variable_keys": [update.key for update in variable_updates],
         },
         occurred_at=committed_at,
     )

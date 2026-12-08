@@ -5,6 +5,7 @@ from collections.abc import Callable
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.dialog.llm_node_executor import LLMNodeExecutor
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.jobs.agent_test_chat_handler import (
     build_agent_test_chat_control_handler,
@@ -31,7 +32,18 @@ def build_production_handlers(
     lease_seconds: int,
     max_api_client: httpx.AsyncClient,
     session_factory: Callable[[], AsyncSession],
+    llm_node_executor: LLMNodeExecutor | None = None,
 ) -> dict[str, JobHandler]:
+    def _scenario_runtime(
+        _project_id: str,
+        _release_id: str,
+        release_snapshot: dict[str, object],
+    ) -> ScenarioRuntime:
+        return ScenarioRuntime(
+            release_snapshot,
+            llm_node_executor=llm_node_executor,
+        )
+
     return {
         "process_inbound_event": build_inbound_event_handler(
             worker_id=worker_id,
@@ -71,11 +83,3 @@ def build_production_handlers(
             session_factory=session_factory,
         ),
     }
-
-
-def _scenario_runtime(
-    _project_id: str,
-    _release_id: str,
-    release_snapshot: dict[str, object],
-) -> ScenarioRuntime:
-    return ScenarioRuntime(release_snapshot)

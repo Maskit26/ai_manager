@@ -1064,6 +1064,10 @@ class DialogSession(Base):
         CheckConstraint("reopen_count >= 0", name="ck_dialog_sessions_reopen_count"),
         CheckConstraint("lease_fence >= 0", name="ck_dialog_sessions_lease_fence"),
         CheckConstraint("version >= 0", name="ck_dialog_sessions_version"),
+        CheckConstraint(
+            "(active_scenario_id IS NULL) = (active_node_id IS NULL)",
+            name="ck_dialog_sessions_active_node_cursor_pair",
+        ),
         ForeignKeyConstraint(
             ["project_id", "release_id"],
             ["agent_releases.project_id", "agent_releases.id"],
@@ -1103,6 +1107,8 @@ class DialogSession(Base):
         String(32), nullable=False, default="active", server_default="active"
     )
     variables: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    active_scenario_id: Mapped[str | None] = mapped_column(String(100))
+    active_node_id: Mapped[str | None] = mapped_column(String(100))
     last_activity_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1124,6 +1130,43 @@ class DialogSession(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class DialogVariable(Base):
+    __tablename__ = "dialog_variables"
+    __table_args__ = (
+        CheckConstraint(
+            "value_type IN ('string', 'integer', 'decimal', 'boolean')",
+            name="ck_dialog_variables_value_type",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "session_id"],
+            ["dialog_sessions.project_id", "dialog_sessions.id"],
+            name="fk_dialog_variables_session",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "project_id",
+            "session_id",
+            "key",
+            name="uq_dialog_variables_project_session_key",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    key: Mapped[str] = mapped_column(String(200), nullable=False)
+    value_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    value_jsonb: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    source_scenario_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    source_node_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
     )
 
 

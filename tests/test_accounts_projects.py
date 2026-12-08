@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from ai_seller_core.core.config import Settings
+from ai_seller_core.dialog.runtime import DialogVariableUpdate
 from ai_seller_core.dialog.session_service import close_session, open_or_resume_session
 from ai_seller_core.persistence.access_policy import (
     AccountRole,
@@ -1505,6 +1506,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
         AgentReleaseRuntimeProjection,
         ChatMessage,
         DialogSession,
+        DialogVariable,
         DomainEvent,
         OutboxMessage,
     )
@@ -2166,7 +2168,30 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             ),
                         ),
                         correlation_id="fence-turn-1",
+                        active_scenario_id="scenario-llm",
+                        active_node_id="llm-collect",
+                        variable_updates=(
+                            DialogVariableUpdate(
+                                key="product_type",
+                                value_type="string",
+                                value="boots",
+                                source_scenario_id="scenario-llm",
+                                source_node_id="llm-collect",
+                            ),
+                        ),
                     )
+                    persisted_dialog = await db.get(DialogSession, initial_context.session_id)
+                    assert persisted_dialog is not None
+                    assert persisted_dialog.active_scenario_id == "scenario-llm"
+                    assert persisted_dialog.active_node_id == "llm-collect"
+                    persisted_variable = await db.scalar(
+                        select(DialogVariable).where(
+                            DialogVariable.session_id == initial_context.session_id,
+                            DialogVariable.key == "product_type",
+                        )
+                    )
+                    assert persisted_variable is not None
+                    assert persisted_variable.value_jsonb == "boots"
                     stale_session_id = initial_context.session_id
                     stale_lease = initial_context.lease
 
@@ -2252,7 +2277,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     stale_dialog = await db.get(DialogSession, stale_session_id)
                     assert counts_after_stale_commit == counts_before_stale_commit
                     assert stale_dialog is not None
-                    assert stale_dialog.variables == {}
+                    assert stale_dialog.variables == {"product_type": "boots"}
                     assert stale_dialog.version == 1
                     assert stale_dialog.lease_owner == "fence-worker-b"
                     assert stale_dialog.lease_fence == current_lease.fence
@@ -2284,6 +2309,9 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert reopened_context is not None
                     assert reopened_context.session_id == stale_session_id
                     assert reopened_context.release_id == initial_context.release_id
+                    assert reopened_context.active_scenario_id == "scenario-llm"
+                    assert reopened_context.active_node_id == "llm-collect"
+                    assert reopened_context.variables["product_type"] == "boots"
                     await commit_turn(
                         db,
                         lease=reopened_context.lease,
@@ -2306,6 +2334,9 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             ),
                         ),
                         correlation_id="fence-turn-2",
+                        active_scenario_id=None,
+                        active_node_id=None,
+                        update_llm_cursor=True,
                     )
 
             async with AsyncSession(engine) as db:

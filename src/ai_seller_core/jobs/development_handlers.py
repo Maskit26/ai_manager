@@ -4,6 +4,7 @@ from typing import Any
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.dialog.llm_node_executor import LLMNodeExecutor
 from ai_seller_core.dialog.runtime import ModelTurn
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.jobs.agent_test_chat_handler import (
@@ -79,14 +80,6 @@ class _DevelopmentTools:
         raise RuntimeError("Development worker has no tools configured")
 
 
-def _development_runtime(
-    project_id: str,
-    release_id: str,
-    release_snapshot: dict[str, object],
-) -> ScenarioRuntime:
-    return ScenarioRuntime(release_snapshot)
-
-
 def build_development_handlers(
     *,
     worker_id: str,
@@ -94,7 +87,19 @@ def build_development_handlers(
     session_factory: Callable[[], AsyncSession],
     max_api_client: httpx.AsyncClient | None = None,
     outbox_sender: ChannelSender | None = None,
+    llm_node_executor: LLMNodeExecutor | None = None,
 ) -> dict[str, JobHandler]:
+    def _development_runtime(
+        project_id: str,
+        release_id: str,
+        release_snapshot: dict[str, object],
+    ) -> ScenarioRuntime:
+        del project_id, release_id
+        return ScenarioRuntime(
+            release_snapshot,
+            llm_node_executor=llm_node_executor,
+        )
+
     if outbox_sender is None:
         if max_api_client is None:
             raise ValueError("A MAX API client or Outbox sender is required")

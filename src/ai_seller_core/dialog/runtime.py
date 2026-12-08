@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
@@ -9,12 +9,28 @@ class InboundMessage:
     text: str
     correlation_id: str
     history: tuple[dict[str, object], ...] = ()
+    active_scenario_id: str | None = None
+    active_node_id: str | None = None
+    variables: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class DialogRuntimeResult:
     outbound_texts: tuple[str, ...] = ()
     handoff_reason: str | None = None
+    stage_complete: bool | None = None
+    active_scenario_id: str | None = None
+    active_node_id: str | None = None
+    variable_updates: tuple["DialogVariableUpdate", ...] = ()
+
+
+@dataclass(frozen=True)
+class DialogVariableUpdate:
+    key: str
+    value_type: str
+    value: object
+    source_scenario_id: str
+    source_node_id: str
 
 
 @dataclass(frozen=True)

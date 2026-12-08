@@ -5,11 +5,21 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from ai_seller_core.dialog.runtime import DialogRuntimeResult, InboundMessage
+from ai_seller_core.dialog.llm_node_executor import (
+    LLMNodeExecutionError,
+    LLMNodeExecutor,
+    to_variable_updates,
+)
+from ai_seller_core.dialog.runtime import (
+    DialogRuntimeResult,
+    DialogVariableUpdate,
+    InboundMessage,
+)
 from ai_seller_core.scenarios.config import (
     ActionNode,
     ConditionNode,
     EndNode,
+    LlmNode,
     ResponseSettings,
     Scenario,
     ScenarioEdge,
@@ -22,10 +32,22 @@ class _ScenarioState(TypedDict, total=False):
     event_text: str
     outbound_texts: list[str]
     condition_matched: bool
+    history: tuple[dict[str, object], ...]
+    variables: dict[str, object]
+    llm_outcome: str
+    stage_complete: bool
+    active_scenario_id: str
+    active_node_id: str
+    variable_updates: tuple[DialogVariableUpdate, ...]
 
 
 class ScenarioRuntime:
-    def __init__(self, release_snapshot: dict[str, object]) -> None:
+    def __init__(
+        self,
+        release_snapshot: dict[str, object],
+        *,
+        llm_node_executor: LLMNodeExecutor | None = None,
+    ) -> None:
         scenario_graph = release_snapshot.get("scenario_graph")
         graph = validate_scenario_graph(scenario_graph)
         response_settings = release_snapshot.get("response_settings")
@@ -36,39 +58,127 @@ class ScenarioRuntime:
         self._scenarios = tuple(
             (
                 scenario,
-                _compile_scenario(scenario),
+                _compile_scenario(
+                    scenario,
+                    llm_node_executor=llm_node_executor,
+                ),
             )
             for scenario in sorted(
                 (item for item in graph.scenarios if item.enabled),
                 key=lambda item: (-item.priority, item.id),
             )
         )
+        self._llm_node_executor = llm_node_executor
 
     async def respond(self, message: InboundMessage) -> DialogRuntimeResult:
-        for _, compiled_graph in self._scenarios:
-            result = await compiled_graph.ainvoke(
-                {"event_text": message.text, "outbound_texts": []},
-                config={"recursion_limit": 66},
+        if (message.active_scenario_id is None) != (message.active_node_id is None):
+            return DialogRuntimeResult(handoff_reason="invalid_llm_cursor")
+        if message.active_scenario_id is not None:
+            resumed = self._resumable_scenario(
+                message.active_scenario_id,
+                message.active_node_id,
             )
-            outbound_texts = tuple(result.get("outbound_texts", []))
-            if outbound_texts:
-                return DialogRuntimeResult(outbound_texts=outbound_texts)
+            if resumed is None:
+                return DialogRuntimeResult(handoff_reason="invalid_llm_cursor")
+            return await self._respond_with(
+                resumed,
+                message,
+            )
+
+        for scenario, compiled_graph in self._scenarios:
+            result = await self._respond_with(
+                (scenario, compiled_graph),
+                message,
+            )
+            if result.outbound_texts or result.handoff_reason != "unmatched_scenario":
+                return result
         return DialogRuntimeResult(handoff_reason="unmatched_scenario")
 
+    async def _respond_with(
+        self,
+        compiled_scenario: tuple[Scenario, object],
+        message: InboundMessage,
+    ) -> DialogRuntimeResult:
+        scenario, compiled_graph = compiled_scenario
+        try:
+            result = await compiled_graph.ainvoke(
+                {
+                    "event_text": message.text,
+                    "outbound_texts": [],
+                    "history": message.history,
+                    "variables": message.variables,
+                    "variable_updates": (),
+                    "active_scenario_id": "",
+                    "active_node_id": "",
+                },
+                config={"recursion_limit": 66},
+            )
+        except LLMNodeExecutionError:
+            return DialogRuntimeResult(handoff_reason=f"invalid_llm_result:{scenario.id}")
+        outbound_texts = tuple(result.get("outbound_texts", []))
+        if not outbound_texts:
+            return DialogRuntimeResult(handoff_reason="unmatched_scenario")
+        stage_complete = result.get("stage_complete")
+        active_scenario_id = result.get("active_scenario_id") or None
+        active_node_id = result.get("active_node_id") or None
+        if stage_complete is False:
+            return DialogRuntimeResult(
+                outbound_texts=outbound_texts,
+                stage_complete=False,
+                active_scenario_id=active_scenario_id,
+                active_node_id=active_node_id,
+                variable_updates=result.get("variable_updates", ()),
+            )
+        return DialogRuntimeResult(
+            outbound_texts=outbound_texts,
+            stage_complete=stage_complete,
+            variable_updates=result.get("variable_updates", ()),
+        )
 
-def _compile_scenario(scenario: Scenario):
-    node_names = {
-        node.id: f"node_{index}"
-        for index, node in enumerate(scenario.nodes)
-    }
+    def _resumable_scenario(
+        self,
+        scenario_id: str,
+        node_id: str | None,
+    ) -> tuple[Scenario, object] | None:
+        for scenario, _ in self._scenarios:
+            if scenario.id != scenario_id:
+                continue
+            if node_id is None or all(node.id != node_id for node in scenario.nodes):
+                return None
+            node = next(node for node in scenario.nodes if node.id == node_id)
+            if not isinstance(node, LlmNode):
+                return None
+            return (
+                scenario,
+                _compile_scenario(
+                    scenario,
+                    entry_node_id=node_id,
+                    llm_node_executor=self._llm_node_executor,
+                ),
+            )
+        return None
+
+
+def _compile_scenario(
+    scenario: Scenario,
+    *,
+    entry_node_id: str | None = None,
+    llm_node_executor: LLMNodeExecutor | None = None,
+):
+    node_names = {node.id: f"node_{index}" for index, node in enumerate(scenario.nodes)}
     graph = StateGraph(_ScenarioState)
     for node in scenario.nodes:
-        graph.add_node(node_names[node.id], _build_node(node))
-    graph.add_edge(START, node_names[scenario.entry_node_id])
+        graph.add_node(
+            node_names[node.id],
+            _build_node(
+                node,
+                scenario_id=scenario.id,
+                llm_node_executor=llm_node_executor,
+            ),
+        )
+    graph.add_edge(START, node_names[entry_node_id or scenario.entry_node_id])
 
-    outgoing: dict[str, list[ScenarioEdge]] = {
-        node.id: [] for node in scenario.nodes
-    }
+    outgoing: dict[str, list[ScenarioEdge]] = {node.id: [] for node in scenario.nodes}
     for edge in scenario.edges:
         outgoing[edge.source].append(edge)
 
@@ -76,13 +186,18 @@ def _compile_scenario(scenario: Scenario):
         if isinstance(node, EndNode):
             graph.add_edge(node_names[node.id], END)
         elif isinstance(node, ConditionNode):
-            branches = {
-                edge.branch: node_names[edge.target]
-                for edge in outgoing[node.id]
-            }
+            branches = {edge.branch: node_names[edge.target] for edge in outgoing[node.id]}
             graph.add_conditional_edges(
                 node_names[node.id],
                 _route_condition,
+                branches,
+            )
+        elif isinstance(node, LlmNode):
+            branches = {edge.branch: node_names[edge.target] for edge in outgoing[node.id]}
+            branches["__resume__"] = END
+            graph.add_conditional_edges(
+                node_names[node.id],
+                _route_llm,
                 branches,
             )
         else:
@@ -93,7 +208,12 @@ def _compile_scenario(scenario: Scenario):
     return graph.compile()
 
 
-def _build_node(node: ScenarioNode):
+def _build_node(
+    node: ScenarioNode,
+    *,
+    scenario_id: str,
+    llm_node_executor: LLMNodeExecutor | None,
+):
     async def execute(state: _ScenarioState) -> dict[str, object]:
         if isinstance(node, ConditionNode):
             return {
@@ -110,6 +230,44 @@ def _build_node(node: ScenarioNode):
                     selected_text,
                 ]
             }
+        if isinstance(node, LlmNode):
+            if llm_node_executor is None:
+                raise LLMNodeExecutionError(f"LLM node {node.id!r} has no configured executor")
+            execution = await llm_node_executor.execute(
+                node=node,
+                scenario_id=scenario_id,
+                message=state.get("event_text", ""),
+                history=state.get("history", ()),
+                variables=state.get("variables", {}),
+            )
+            if execution.stage_complete:
+                declared_outcomes = {outcome.id for outcome in node.outcomes}
+                if execution.outcome not in declared_outcomes:
+                    raise LLMNodeExecutionError(
+                        f"LLM node selected unknown outcome {execution.outcome!r}"
+                    )
+            elif execution.outcome is not None:
+                raise LLMNodeExecutionError("Incomplete LLM node must not select an outcome")
+            updates = to_variable_updates(
+                execution,
+                node=node,
+                scenario_id=scenario_id,
+            )
+            all_updates = (*state.get("variable_updates", ()), *updates)
+            variables = dict(state.get("variables", {}))
+            variables.update({update.key: update.value for update in updates})
+            return {
+                "outbound_texts": [
+                    *state.get("outbound_texts", []),
+                    execution.response_text,
+                ],
+                "llm_outcome": execution.outcome or "__resume__",
+                "stage_complete": execution.stage_complete,
+                "active_scenario_id": ("" if execution.stage_complete else scenario_id),
+                "active_node_id": ("" if execution.stage_complete else node.id),
+                "variable_updates": all_updates,
+                "variables": variables,
+            }
         return {}
 
     return execute
@@ -117,6 +275,10 @@ def _build_node(node: ScenarioNode):
 
 def _route_condition(state: _ScenarioState) -> str:
     return "true" if state.get("condition_matched", False) else "false"
+
+
+def _route_llm(state: _ScenarioState) -> str:
+    return state.get("llm_outcome", "__resume__")
 
 
 def _matches_conditions(text: str, node: ConditionNode) -> bool:

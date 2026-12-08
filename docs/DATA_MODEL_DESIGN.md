@@ -245,6 +245,18 @@ Preview handoff сохраняется в `agent_test_messages.handoff_preview_r
   - circuit-open: провайдер не вызывается, резерв освобождается как definitive rejection.
 - Circuit breaker и retry работают поверх provider interface. Circuit breaker закрывает повторные подтверждённые сбои на период восстановления; неоднозначный outcome не повторяется и не считается успешной транзакцией.
 - Embedding adapter подготовлен отдельно, но не подключён к семантическому matching. Платный embedding path открывается только после фиксации конкретной Beget embedding model, цены/price version, endpoint compatibility, точного counter и embedding billing metric. Наличие OpenAI-compatible chat endpoint само по себе не подтверждает embedding API.
+
+#### Runtime LLM-узла и cursor
+
+- LLM-узел выполняется только внутри `scenario_graph` v2 и получает `goal`, `completion_condition`, node-local `outcomes`, `allowed_tools` и `extraction_schema` из закреплённого release. Результат модели должен быть структурированным объектом с `stage_complete`, `outcome`, `response_text` и `extracted_values`; свободный текст не трактуется как маршрут графа.
+- Runtime валидирует результат независимо от модели: при `stage_complete=true` `outcome` обязан принадлежать объявленным outcomes узла; при `stage_complete=false` outcome отсутствует. Затем граф выбирает ровно одно исходящее ребро с `branch == outcome.id`. Неизвестный outcome не попадает в fallback и переводит ход в диагностируемую эскалацию.
+- `allowed_tools` валидируется схемой узла. До подключения backend tool registry runtime не исполняет tool calls и безопасно завершает ход ошибкой, если LLM-узел требует tools. Изобретённый или неизвестный tool ID не вызывается.
+- `extraction_schema` задаёт допустимые ключи и типы `string`, `integer`, `decimal`, `boolean`; decimal хранится канонической строкой. Необъявленные ключи, неправильные типы и завершение узла без required values отклоняются и не записываются.
+- При незавершённом этапе `DialogSession` атомарно сохраняет пару `active_scenario_id` / `active_node_id`; оба поля задаются или очищаются вместе. Следующее сообщение возобновляет именно этот узел без повторного выбора сценария и без повторного прохождения предыдущих узлов.
+- При завершённом этапе граф продолжает выполнение по выбранному outcome в том же ходе. После окончания пути cursor очищается в той же `commit_turn`, что и исходящие/входящие сообщения.
+- Допустимые extraction values записываются как `dialog_variables` с ключом, типом, JSONB value, `source_scenario_id` и `source_node_id`. Новое значение заменяет прежнее для того же session/key; отсутствующий ключ не удаляет ранее сохранённое значение. Для совместимости summary `DialogSession.variables` обновляется той же транзакцией.
+- `commit_turn` связывает cursor, typed variables, chat messages, Outbox и domain event одной транзакцией под lease/fencing. Ошибка валидации или устаревший fence откатывает весь ход.
+- `ScenarioRuntime` получает опциональный `LLMNodeExecutor`. Graph без LLM-узлов выполняется прежним путём и не вызывает провайдера. Graph с LLM-узлом без настроенного executor переводится в безопасную эскалацию, а не возвращает фиктивный успешный ответ. Production connection of an executor remains gated by concrete model/price/tokenizer readiness.
 - Счётчики/лимиты проекта и резервирование аккаунтного баланса изменяются атомарно при конкурентном доступе.
 
 ## 6. Текущее состояние реализации
