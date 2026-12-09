@@ -172,8 +172,34 @@ class OpenAICompatibleProvider:
         if response.status_code == 429:
             raise LLMProviderTemporaryError("LLM service rate-limited the request with HTTP 429")
         if 400 <= response.status_code < 500:
+            details: dict[str, object] = {}
+            try:
+                error_payload = response.json()
+            except ValueError:
+                error_payload = None
+            if isinstance(error_payload, Mapping):
+                error = error_payload.get("error", error_payload)
+                if isinstance(error, Mapping):
+                    for field in ("code", "type", "param", "message"):
+                        value = error.get(field)
+                        if isinstance(value, (str, int, float, bool)):
+                            safe_value = redact_sensitive_data(
+                                value,
+                                mask_personal_data=True,
+                            )
+                            if safe_value is not None:
+                                details[field] = safe_value
+            request_id = response.headers.get("x-request-id") or response.headers.get("request-id")
+            if request_id:
+                details["request_id"] = request_id
+            detail_text = (
+                "; provider_details="
+                + ", ".join(f"{key}={value!r}" for key, value in details.items())
+                if details
+                else ""
+            )
             raise LLMProviderCallError(
-                f"LLM service rejected the request with HTTP {response.status_code}"
+                f"LLM service rejected the request with HTTP {response.status_code}{detail_text}"
             )
         if not 200 <= response.status_code < 300:
             raise LLMProviderAmbiguousError(

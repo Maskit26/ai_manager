@@ -9,6 +9,7 @@ from pydantic import SecretStr
 
 from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
 from ai_seller_core.dialog.provider_errors import (
+    LLMProviderCallError,
     LLMProviderTemporaryError,
 )
 
@@ -124,3 +125,36 @@ async def test_rate_limited_completion_is_reported_as_temporary():
                 messages=[{"role": "user", "content": "Hello"}],
                 tools=[],
             )
+
+
+@pytest.mark.anyio
+async def test_client_error_includes_redacted_provider_diagnostics():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_request",
+                    "type": "invalid_request_error",
+                    "param": "messages",
+                    "message": "Rejected Bearer very-secret-token",
+                }
+            },
+            headers={"x-request-id": "req-123"},
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        with pytest.raises(LLMProviderCallError) as exc_info:
+            await provider.generate(
+                messages=[{"role": "user", "content": "Hello"}],
+                tools=[],
+            )
+
+    message = str(exc_info.value)
+    assert "HTTP 400" in message
+    assert "invalid_request" in message
+    assert "invalid_request_error" in message
+    assert "messages" in message
+    assert "req-123" in message
+    assert "very-secret-token" not in message
