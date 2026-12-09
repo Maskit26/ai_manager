@@ -187,6 +187,12 @@ def create_app() -> FastAPI:
             },
             {"name": "agents", "description": "Agent draft and release management."},
             {"name": "billing", "description": "Account billing, subscriptions, and usage."},
+            {
+                "name": "LLM",
+                "description": (
+                    "LLM model catalog and configured provider model discovery."
+                ),
+            },
         ],
     )
     register_exception_handlers(app)

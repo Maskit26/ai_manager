@@ -5,14 +5,15 @@ from ai_seller_core.api.v1.agents import router as agents_router
 from ai_seller_core.api.v1.billing import router as billing_router
 from ai_seller_core.api.v1.channels import router as channels_router
 from ai_seller_core.api.v1.dialogs import router as dialogs_router
+from ai_seller_core.api.v1.llm import router as llm_router
 from ai_seller_core.api.v1.members import router as members_router
 from ai_seller_core.api.v1.onboarding import router as onboarding_router
 from ai_seller_core.api.v1.operations import router as operations_router
 from ai_seller_core.api.v1.projects import router as projects_router
 from ai_seller_core.api.v1.realtime import router as realtime_router
 from ai_seller_core.api.v1.scenario_templates import router as scenario_templates_router
-from ai_seller_core.api.v1.secrets import router as secrets_router
 from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
+from ai_seller_core.api.v1.secrets import router as secrets_router
 from ai_seller_core.api.v1.test_chats import router as test_chats_router
 from ai_seller_core.api.v1.token_auth import router as token_auth_router
 from ai_seller_core.api.v1.webhooks import router as webhooks_router
@@ -31,6 +32,7 @@ router.include_router(operations_router)
 router.include_router(dialogs_router)
 router.include_router(realtime_router)
 router.include_router(billing_router)
+router.include_router(llm_router)
 router.include_router(channels_router)
 router.include_router(secrets_router)
 router.include_router(scenario_templates_router)

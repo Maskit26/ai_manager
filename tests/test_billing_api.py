@@ -56,7 +56,6 @@ def test_billing_routes_are_registered() -> None:
         ("/api/v1/billing/refund-requests", "POST"),
         ("/api/v1/billing/invoices", "GET"),
         ("/api/v1/billing/usage", "GET"),
-        ("/api/v1/billing/models", "GET"),
     }
 
 

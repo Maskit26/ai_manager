@@ -60,7 +60,7 @@ NODE_UI_METADATA: dict[str, dict[str, Any]] = {
             "type": {"control": "readonly"},
             "model_id": {
                 "control": "select",
-                "options_source": "provider_model_catalog",
+                "options_source": "llm_model_catalog",
                 "required": False,
             },
             "goal": {"control": "textarea"},
@@ -96,7 +96,7 @@ def build_editor_schema(tool_registry: ToolRegistry | None = None) -> dict[str, 
                 "path": "model_settings.model_id",
                 "label": "LLM model",
                 "control": "select",
-                "options_source": "provider_model_catalog",
+                "options_source": "llm_model_catalog",
             }
         ],
         "nodes": [

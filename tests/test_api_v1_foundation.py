@@ -944,7 +944,7 @@ def test_agent_editor_schema_is_backend_owned(
             "path": "model_settings.model_id",
             "label": "LLM model",
             "control": "select",
-            "options_source": "provider_model_catalog",
+            "options_source": "llm_model_catalog",
         }
     ]
     llm = next(item for item in body["nodes"] if item["type"] == "llm")

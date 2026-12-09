@@ -8,7 +8,6 @@ from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
-import httpx
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import and_, desc, or_, select
 
@@ -22,8 +21,6 @@ from ai_seller_core.api.dependencies import (
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
     BillingEntitlementsRead,
-    BillingModelRead,
-    BillingModelsResponse,
     BillingPendingChangeRead,
     BillingPlanRead,
     BillingPlansResponse,
@@ -38,8 +35,6 @@ from ai_seller_core.api.v1.schemas import (
     DancoinTransactionRead,
     InvoicePageResponse,
     InvoiceRead,
-    ProviderModelRead,
-    ProviderModelsResponse,
     RefundRequestBody,
     RefundRequestRead,
     SubscriptionChangeRequest,
@@ -47,18 +42,11 @@ from ai_seller_core.api.v1.schemas import (
     UsagePageResponse,
     UsageRecordRead,
 )
-from ai_seller_core.core.config import get_settings
-from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
-from ai_seller_core.dialog.provider_errors import (
-    LLMProviderAmbiguousError,
-    LLMProviderCallError,
-)
 from ai_seller_core.persistence.billing_models import (
     DancoinBalance,
     DancoinPackage,
     DancoinTransaction,
     Invoice,
-    LlmModel,
     Subscription,
     TariffPlan,
     UsageRecord,
@@ -545,6 +533,7 @@ async def list_invoices(
 @router.get(
     "/billing/usage",
     response_model=UsagePageResponse,
+    tags=["LLM"],
     description=(
         "Возвращает страницу записей потребления ресурсов аккаунта за период. "
         "Вход: query-параметры `since` и `until` (с часовым поясом), "
@@ -615,84 +604,10 @@ async def list_usage(
     )
 
 
-@router.get(
-    "/billing/models",
-    response_model=BillingModelsResponse,
-    description=(
-        "Возвращает активные языковые модели и сведения об их стоимости. "
-        "Вход: Bearer JWT с правом `billing:read`; тело и query-параметры не нужны. "
-        "Ответ: `items` с `model_id`, названием, ценами входных/выходных токенов, "
-        "порогами длинного контекста и `capabilities`."
-    ),
-)
-async def list_billing_models(
-    session: DatabaseSession,
-    _principal: BillingReader,
-) -> BillingModelsResponse:
-    async with session.begin():
-        models = (
-            await session.scalars(
-                select(LlmModel)
-                .where(LlmModel.is_active.is_(True))
-                .order_by(LlmModel.model_id, LlmModel.version)
-            )
-        ).all()
-    return BillingModelsResponse(
-        items=[
-            BillingModelRead(
-                model_id=model.model_id,
-                version=model.version,
-                name=model.name,
-                input_price_per_1k=model.input_price_per_1k,
-                output_price_per_1k=model.output_price_per_1k,
-                long_context_threshold_tokens=model.long_context_threshold_tokens,
-                long_context_input_price_per_1k=model.long_context_input_price_per_1k,
-                long_context_output_price_per_1k=model.long_context_output_price_per_1k,
-                capabilities=model.capabilities,
-            )
-            for model in models
-        ]
-    )
 
 
-@router.get(
-    "/billing/provider-models",
-    response_model=ProviderModelsResponse,
-    description=(
-        "Возвращает модели из настроенного LLM REST-сервиса. "
-        "Серверный API key не передаётся клиенту."
-    ),
-)
-async def list_provider_models(
-    _principal: BillingReader,
-) -> ProviderModelsResponse:
-    settings = get_settings()
-    if settings.llm_base_url is None or settings.llm_api_key is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="LLM REST service is not configured",
-        )
 
-    async with httpx.AsyncClient() as client:
-        provider = OpenAICompatibleProvider(
-            client=client,
-            base_url=str(settings.llm_base_url),
-            api_key=settings.llm_api_key,
-            auth_url=str(settings.llm_auth_url) if settings.llm_auth_url is not None else None,
-            auth_scope=settings.llm_auth_scope,
-            timeout_seconds=settings.llm_timeout_seconds,
-        )
-        try:
-            models = await provider.list_models()
-        except (LLMProviderCallError, LLMProviderAmbiguousError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Configured LLM service failed to return its model list",
-            ) from exc
 
-    return ProviderModelsResponse(
-        items=[ProviderModelRead(model_id=model["id"], name=model["name"]) for model in models]
-    )
 
 
 def _schedule_change_action(

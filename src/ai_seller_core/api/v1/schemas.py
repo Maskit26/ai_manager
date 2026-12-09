@@ -979,7 +979,7 @@ class UsagePageResponse(BaseModel):
     )
 
 
-class BillingModelRead(BaseModel):
+class LlmModelRead(BaseModel):
     model_id: str
     version: int
     name: str
@@ -991,8 +991,8 @@ class BillingModelRead(BaseModel):
     capabilities: dict[str, Any]
 
 
-class BillingModelsResponse(BaseModel):
-    items: list[BillingModelRead]
+class LlmModelsResponse(BaseModel):
+    items: list[LlmModelRead]
 
     model_config = ConfigDict(
         json_schema_extra={
