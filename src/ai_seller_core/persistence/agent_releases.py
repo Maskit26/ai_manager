@@ -2,7 +2,7 @@ from copy import deepcopy
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.validation import ValidationIssue, format_field_path
@@ -13,7 +13,13 @@ from ai_seller_core.persistence.agent_release_projection_service import (
 )
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.entitlements_service import check_access
-from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease, Project
+from ai_seller_core.persistence.models import (
+    Agent,
+    AgentDraft,
+    AgentRelease,
+    DialogSession,
+    Project,
+)
 from ai_seller_core.scenarios.config import (
     LlmNode,
     ResponseSettings,
@@ -398,6 +404,24 @@ async def save_agent_draft(
     return draft
 
 
+async def _switch_project_dialogs_to_release(
+    db: AsyncSession, *, project_id: str, release_id: str
+) -> None:
+    await db.execute(
+        update(DialogSession)
+        .where(
+            DialogSession.project_id == project_id,
+            DialogSession.release_id != release_id,
+        )
+        .values(
+            release_id=release_id,
+            active_scenario_id=None,
+            active_node_id=None,
+            version=DialogSession.version + 1,
+        )
+    )
+
+
 async def publish_agent_release(
     db: AsyncSession, *, principal: Principal, project_id: str
 ) -> AgentRelease:
@@ -448,6 +472,7 @@ async def publish_agent_release(
     agent.active_release_id = release.id
     if agent.status == "draft":
         agent.status = "active"
+    await _switch_project_dialogs_to_release(db, project_id=project_id, release_id=release.id)
     await db.flush()
     return release
 
@@ -482,4 +507,5 @@ async def rollback_agent_release(
         raise LookupError(f"Release {release_id!r} does not belong to project {project_id!r}")
 
     agent.active_release_id = release.id
+    await _switch_project_dialogs_to_release(db, project_id=project_id, release_id=release.id)
     await db.flush()

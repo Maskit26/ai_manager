@@ -98,7 +98,7 @@ async def open_or_resume_session(
 ) -> SessionContext | None:
     """Find/create the conversation and acquire its session lease in the caller's txn.
 
-    Existing sessions retain the release pinned when they were created.
+    Existing sessions switch to the agent's current active release when resumed.
     """
     if not db.in_transaction():
         raise RuntimeError("open_or_resume_session requires an active transaction")
@@ -170,6 +170,16 @@ async def open_or_resume_session(
 
     if dialog.lease_until is not None and dialog.lease_until > now:
         return None
+
+    if not created:
+        agent = await db.scalar(select(Agent).where(Agent.project_id == project_id))
+        if agent is None:
+            raise LookupError(f"No agent exists for project {project_id!r}")
+        if agent.active_release_id is not None and dialog.release_id != agent.active_release_id:
+            dialog.release_id = agent.active_release_id
+            dialog.active_scenario_id = None
+            dialog.active_node_id = None
+            dialog.version += 1
 
     reopen_event_payload: dict[str, Any] | None = None
     if dialog.state == "closed":

@@ -100,7 +100,7 @@ Project owner — owner аккаунта, к которому привязан �
 | `user_identities` | FK `user_id -> users.id` (`RESTRICT`); уникальность `(identity_provider, external_user_id)`; индекс по `user_id`. |
 | `refresh_token_sessions` | FK на `user_identities.id`, `users.id` и `accounts.id`; hash refresh-токена уникален; индексы по `family_id` и `(user_id, account_id)`. Хранит только hash, не исходный токен. |
 | `projects` | FK на аккаунт; индекс по `account_id`. |
-| `agents`, `agent_releases` | Уникальный release ID; уникальность `(agent_id, version)`; `active_release_id` ссылается на release того же агента и может быть пустым до первой публикации. Опубликованные JSONB-снимки неизменяемы на уровне БД. Публикация, создание новой сессии и rollback блокируют одну строку агента; rollback атомарно переключает только `active_release_id`, не изменяя существующие сессии и releases. |
+| `agents`, `agent_releases` | Уникальный release ID; уникальность `(agent_id, version)`; `active_release_id` ссылается на release того же агента и может быть пустым до первой публикации. Опубликованные JSONB-снимки неизменяемы на уровне БД. Публикация, создание новой сессии и rollback блокируют одну строку агента; publish и rollback атомарно переключают `active_release_id` и переводят все диалоговые сессии проекта на выбранный release, сбрасывая курсор сценария и сохраняя историю и переменные. |
 | `channels` | Составной ключ `(project_id, channel_id)`; проектная принадлежность канала. |
 | `tenant_secrets` | FK `account_id -> accounts.id` (`CASCADE`); уникальность `(account_id, provider, name)`; индекс `(account_id, provider)`; CHECK `value_format IN ('json', 'scalar')`. |
 | `dialog_operator_read_cursors` | Составной FK `(project_id, account_id) -> projects(id, account_id)` (`CASCADE`); составной FK `(project_id, session_id) -> dialog_sessions(project_id, id)` (`CASCADE`); составной FK `(membership_id, account_id) -> account_memberships(id, account_id)` (`CASCADE`); уникальность `(membership_id, session_id)`; индекс `(project_id, session_id)`. |
@@ -194,7 +194,7 @@ Preview handoff сохраняется в `agent_test_messages.handoff_preview_r
 - Открытие/возобновление и закрытие сессии выполняются Dialog Worker в отдельных коротких транзакциях с блокировкой и аудитом. Закрытый диалог возобновляется в той же строке, с прежней историей и `release_id`.
 - Вызовы LLM, мессенджера, Qdrant и файлового хранилища не выполняются внутри долгих бизнес-транзакций.
 - Для фоновых задач используется доставка at-least-once и идемпотентная обработка, с lease/retry-метаданными, `job_id`, `correlation_id` и ограниченной безопасной диагностикой. Exactly-once для внешних HTTP-вызовов не обещается.
-- Публикация release блокирует строку агента, проверяет draft, создаёт неизменяемый release и переключает `active_release_id` в одной транзакции. Создание сессии блокирует ту же строку агента на чтение статуса/release и запись сессии. Откат атомарно переключает указатель, не изменяя release.
+- Публикация release блокирует строку агента, проверяет draft, создаёт неизменяемый release, переключает `active_release_id` и применяет release ко всем сессиям проекта в одной транзакции. Создание сессии блокирует ту же строку агента на чтение статуса/release и запись сессии. Откат атомарно переключает указатель и также применяет выбранный release ко всем сессиям проекта, не изменяя snapshots releases.
 - Публикация версии шаблона переводит её из `draft` в `published`; опубликованное содержимое нельзя изменить или удалить на уровне БД, следующая редакция создаётся отдельной версией.
 - Установка любого шаблона выполняется в одной транзакции вызывающей стороны: сервис блокирует проектный draft, применяет payload по `template_type`, затем записывает `template_installations` со ссылкой на точную опубликованную версию. Для типа `agent` требуется явное подтверждение полной замены `config`; для `scenario`/`skill` добавляется независимая копия с новыми ID. Изменение draft и запись установки фиксируются или откатываются совместно. Изменения draft/release не синхронизируются обратно в шаблон или другие установки.
 - Версии `scenario_graph` развиваются последовательными детерминированными миграторами `N -> N+1`. Миграция формата обязана сохранять поведение и не изменяет опубликованные snapshots, `active_release_id` или release ID сессии.
@@ -226,9 +226,10 @@ Preview handoff сохраняется в `agent_test_messages.handoff_preview_r
 #### Lifecycle release и диалоговой сессии
 
 - При первом создании диалоговой сессии `DialogSession.release_id` закрепляет текущий `Agent.active_release_id`.
-- Публикация нового release меняет только `Agent.active_release_id` для будущих диалоговых сессий. Уже созданные open или closed сессии сохраняют прежний `release_id`.
-- Закрытие сессии меняет lifecycle state, но не release. Повторное открытие той же сессии сохраняет её identity, history и `release_id`; входящее сообщение не переключает её на новый активный release.
-- Новая диалоговая сессия получает `Agent.active_release_id`, актуальный на момент её создания. Это единственный обычный способ перейти на опубликованный новый release.
+- Публикация нового release и rollback атомарно устанавливают выбранный release всем существующим диалоговым сессиям проекта и сбрасывают `active_scenario_id`/`active_node_id`. История сообщений, переменные и `automation_paused` сохраняются.
+- При возобновлении сессии backend сверяет её release с текущим `Agent.active_release_id` и переключает устаревшую сессию, чтобы применить опубликованный release и к сессиям, существовавшим до обновления backend.
+- Переход на release не меняет lifecycle state: закрытые сессии остаются закрытыми, а при их последующем повторном открытии используется уже назначенный им активный release.
+- Новая диалоговая сессия получает `Agent.active_release_id`, актуальный на момент её создания.
 - При обработке сообщения для сессии backend загружает именно её закреплённый release, получает его проверенную projection текущей схемы и создаёт один экземпляр текущего runtime. Если для release доступна projection, её исходный snapshot и release ID остаются неизменными.
 
 #### Провайдеры LLM и embeddings

@@ -1947,6 +1947,12 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert existing_context is not None
                     assert existing_context.release_id == release_1_id
+                    existing_dialog = await db.get(DialogSession, existing_context.session_id)
+                    assert existing_dialog is not None
+                    existing_dialog.active_scenario_id = "old-scenario"
+                    existing_dialog.active_node_id = "old-node"
+                    existing_dialog.variables = {"preserved": True}
+                    initial_existing_version = existing_dialog.version
 
             barrier = asyncio.Barrier(2)
 
@@ -2017,6 +2023,13 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert existing_dialog is not None
                     existing_dialog.lease_owner = None
                     existing_dialog.lease_until = None
+                    assert existing_dialog.release_id == release_2_id
+                    assert existing_dialog.version == initial_existing_version + 1
+                    assert existing_dialog.active_scenario_id is None
+                    assert existing_dialog.active_node_id is None
+                    existing_dialog.release_id = release_1_id
+                    existing_dialog.active_scenario_id = "stale-scenario"
+                    existing_dialog.active_node_id = "stale-node"
                     previous_version = existing_dialog.version
                     previous_state = existing_dialog.state
                     previous_variables = dict(existing_dialog.variables)
@@ -2036,8 +2049,10 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert resumed_context is not None
                     assert resumed_context.session_id == existing_context.session_id
-                    assert resumed_context.release_id == release_1_id
-                    assert existing_dialog.version == previous_version
+                    assert resumed_context.release_id == release_2_id
+                    assert resumed_context.active_scenario_id is None
+                    assert resumed_context.active_node_id is None
+                    assert existing_dialog.version == previous_version + 1
                     assert existing_dialog.state == previous_state
                     assert existing_dialog.variables == previous_variables
                     messages_after_switch = await db.scalar(
@@ -2071,7 +2086,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             DialogSession.id == existing_context.session_id
                         )
                     )
-                    assert existing_release_id == release_1_id
+                    assert existing_release_id == release_2_id
 
             async with AsyncSession(engine) as db:
                 async with db.begin():
@@ -2124,11 +2139,11 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             DialogSession.id == release_2_context.session_id
                         )
                     )
-                    assert second_release_dialog_id == release_2_id
+                    assert second_release_dialog_id == release_1_id
                     existing_release_id = await db.scalar(
                         select(DialogSession.release_id).where(DialogSession.id == session_id)
                     )
-                    assert existing_release_id == pinned_release_id
+                    assert existing_release_id == release_1_id
 
             async with AsyncSession(engine) as db:
                 async with db.begin():
