@@ -33,15 +33,23 @@ def build_production_handlers(
     max_api_client: httpx.AsyncClient,
     session_factory: Callable[[], AsyncSession],
     llm_node_executor: LLMNodeExecutor | None = None,
+    llm_node_executor_factory: Callable[
+        [dict[str, object]], LLMNodeExecutor
+    ] | None = None,
 ) -> dict[str, JobHandler]:
     def _scenario_runtime(
         _project_id: str,
         _release_id: str,
         release_snapshot: dict[str, object],
     ) -> ScenarioRuntime:
+        selected_executor = (
+            llm_node_executor_factory(release_snapshot)
+            if llm_node_executor_factory is not None
+            else llm_node_executor
+        )
         return ScenarioRuntime(
             release_snapshot,
-            llm_node_executor=llm_node_executor,
+            llm_node_executor=selected_executor,
         )
 
     return {

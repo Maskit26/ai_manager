@@ -23,7 +23,58 @@ def build_handlers(
     settings: Settings,
     worker_id: str,
     max_api_client: httpx.AsyncClient,
+    llm_api_client: httpx.AsyncClient,
 ) -> dict[str, JobHandler]:
+    from ai_seller_core.dialog.llm_node_executor import (
+        LLMNodeExecutionError,
+        ProviderLLMNodeExecutor,
+    )
+    from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+
+    def _llm_node_executor_factory(
+        release_snapshot: dict[str, object],
+    ) -> ProviderLLMNodeExecutor:
+        raw_model_settings = release_snapshot.get("model_settings", {})
+        if not isinstance(raw_model_settings, dict):
+            raise LLMNodeExecutionError("Agent model_settings must be an object")
+        default_model_id = raw_model_settings.get("model_id")
+        generation_settings = {
+            key: value
+            for key, value in raw_model_settings.items()
+            if key != "model_id" and value is not None
+        }
+
+        def _provider_factory(model_id: str) -> OpenAICompatibleProvider:
+            if settings.llm_base_url is None or settings.llm_api_key is None:
+                raise LLMNodeExecutionError(
+                    "LLM_BASE_URL and LLM_API_KEY must be configured to execute LLM nodes"
+                )
+            try:
+                return OpenAICompatibleProvider(
+                    client=llm_api_client,
+                    base_url=str(settings.llm_base_url),
+                    api_key=settings.llm_api_key,
+                    model_id=model_id,
+                    auth_url=(
+                        str(settings.llm_auth_url)
+                        if settings.llm_auth_url is not None
+                        else None
+                    ),
+                    auth_scope=settings.llm_auth_scope,
+                    timeout_seconds=settings.llm_timeout_seconds,
+                    model_settings=generation_settings,
+                    maximum_output_tokens=settings.llm_max_output_tokens,
+                )
+            except ValueError as exc:
+                raise LLMNodeExecutionError("LLM REST client configuration is invalid") from exc
+
+        if default_model_id is not None and not isinstance(default_model_id, str):
+            raise LLMNodeExecutionError("Agent default model_id must be a string")
+        return ProviderLLMNodeExecutor(
+            provider_factory=_provider_factory,
+            default_model_id=default_model_id,
+        )
+
     if settings.app_env in {"local", "development", "test"}:
         from ai_seller_core.jobs.development_handlers import (
             build_development_handlers,
@@ -35,6 +86,7 @@ def build_handlers(
             lease_seconds=settings.job_lease_seconds,
             session_factory=get_session_factory(),
             max_api_client=max_api_client,
+            llm_node_executor_factory=_llm_node_executor_factory,
         )
 
     from ai_seller_core.jobs.production_handlers import build_production_handlers
@@ -44,6 +96,7 @@ def build_handlers(
         lease_seconds=settings.job_lease_seconds,
         max_api_client=max_api_client,
         session_factory=get_session_factory(),
+        llm_node_executor_factory=_llm_node_executor_factory,
     )
 
 
@@ -82,7 +135,9 @@ async def _run_worker(
             async with httpx.AsyncClient(
                 base_url=MAX_API_BASE_URL,
                 timeout=MAX_API_TIMEOUT_SECONDS,
-            ) as max_api_client:
+            ) as max_api_client, httpx.AsyncClient(
+                timeout=settings.llm_timeout_seconds,
+            ) as llm_api_client:
                 effective_worker_id = worker_id or f"{queue}-{uuid4().hex}"
                 worker = Worker(
                     queue=queue,
@@ -90,6 +145,7 @@ async def _run_worker(
                         settings=settings,
                         worker_id=effective_worker_id,
                         max_api_client=max_api_client,
+                        llm_api_client=llm_api_client,
                     ),
                     worker_id=effective_worker_id,
                     settings=settings,

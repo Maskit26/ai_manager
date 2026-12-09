@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import and_, desc, or_, select
 
@@ -37,12 +38,20 @@ from ai_seller_core.api.v1.schemas import (
     DancoinTransactionRead,
     InvoicePageResponse,
     InvoiceRead,
+    ProviderModelRead,
+    ProviderModelsResponse,
     RefundRequestBody,
     RefundRequestRead,
     SubscriptionChangeRequest,
     SubscriptionChangeResponse,
     UsagePageResponse,
     UsageRecordRead,
+)
+from ai_seller_core.core.config import get_settings
+from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+from ai_seller_core.dialog.provider_errors import (
+    LLMProviderAmbiguousError,
+    LLMProviderCallError,
 )
 from ai_seller_core.persistence.billing_models import (
     DancoinBalance,
@@ -643,6 +652,46 @@ async def list_billing_models(
             )
             for model in models
         ]
+    )
+
+
+@router.get(
+    "/billing/provider-models",
+    response_model=ProviderModelsResponse,
+    description=(
+        "Возвращает модели из настроенного LLM REST-сервиса. "
+        "Серверный API key не передаётся клиенту."
+    ),
+)
+async def list_provider_models(
+    _principal: BillingReader,
+) -> ProviderModelsResponse:
+    settings = get_settings()
+    if settings.llm_base_url is None or settings.llm_api_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LLM REST service is not configured",
+        )
+
+    async with httpx.AsyncClient() as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url=str(settings.llm_base_url),
+            api_key=settings.llm_api_key,
+            auth_url=str(settings.llm_auth_url) if settings.llm_auth_url is not None else None,
+            auth_scope=settings.llm_auth_scope,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+        try:
+            models = await provider.list_models()
+        except (LLMProviderCallError, LLMProviderAmbiguousError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Configured LLM service failed to return its model list",
+            ) from exc
+
+    return ProviderModelsResponse(
+        items=[ProviderModelRead(model_id=model["id"], name=model["name"]) for model in models]
     )
 
 

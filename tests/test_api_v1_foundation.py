@@ -939,6 +939,14 @@ def test_agent_editor_schema_is_backend_owned(
     assert response.status_code == 200
     body = response.json()
     assert body["schema_version"] == 2
+    assert body["agent_fields"] == [
+        {
+            "path": "model_settings.model_id",
+            "label": "LLM model",
+            "control": "select",
+            "options_source": "provider_model_catalog",
+        }
+    ]
     llm = next(item for item in body["nodes"] if item["type"] == "llm")
     assert llm["outputs"] == "outcomes"
     assert llm["fields"]["outcomes"]["control"] == "outcome-list"

@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     beget_model_id: str | None = None
     beget_embedding_model_id: str | None = None
     beget_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    llm_base_url: AnyHttpUrl | None = None
+    llm_api_key: SecretStr | None = None
+    llm_auth_url: AnyHttpUrl | None = None
+    llm_auth_scope: str | None = None
+    llm_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    llm_max_output_tokens: int = Field(default=512, gt=0)
     secret_encryption_key: SecretStr | None = None
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
@@ -80,6 +86,7 @@ class Settings(BaseSettings):
     @field_validator(
         "qdrant_api_key",
         "beget_api_key",
+        "llm_api_key",
         "secret_encryption_key",
         "jwt_standalone_secret",
         "platform_admin_api_key",
@@ -149,6 +156,31 @@ class Settings(BaseSettings):
             raise ValueError("BEGET_BASE_URL must not contain query or fragment")
         return value
 
+    @field_validator("llm_base_url", "llm_auth_url")
+    @classmethod
+    def validate_llm_urls(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        if value is None:
+            return None
+        if value.scheme != "https":
+            raise ValueError("LLM URLs must use HTTPS")
+        if value.username is not None or value.password is not None:
+            raise ValueError("LLM URLs must not contain credentials")
+        if value.query is not None or value.fragment is not None:
+            raise ValueError("LLM URLs must not contain query or fragment")
+        return value
+
+    @field_validator("llm_auth_scope")
+    @classmethod
+    def validate_llm_auth_scope(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("LLM_AUTH_SCOPE must not be empty")
+        if _is_placeholder(value):
+            raise ValueError("LLM_AUTH_SCOPE must not contain a placeholder")
+        return value
+
     @field_validator("beget_model_id", "beget_embedding_model_id")
     @classmethod
     def validate_beget_model_id(cls, value: str | None) -> str | None:
@@ -170,6 +202,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_deployment_profile(self) -> "Settings":
+        if (self.llm_auth_url is None) != (self.llm_auth_scope is None):
+            raise ValueError("LLM_AUTH_URL and LLM_AUTH_SCOPE must be configured together")
+
         if (self.jwt_private_key is None) != (self.jwt_active_kid is None):
             raise ValueError("JWT_PRIVATE_KEY and JWT_ACTIVE_KID must be configured together")
 

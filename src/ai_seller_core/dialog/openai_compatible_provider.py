@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Mapping
+from typing import Any
+from uuid import uuid4
+
+import httpx
+from pydantic import SecretStr
+
+from ai_seller_core.dialog.beget_provider import (
+    _normalize_message,
+    _normalize_tool,
+    _parse_completion,
+)
+from ai_seller_core.dialog.provider_errors import (
+    LLMProviderAmbiguousError,
+    LLMProviderCallError,
+    LLMProviderTemporaryError,
+)
+from ai_seller_core.dialog.runtime import ModelTurn
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
+
+
+class OpenAICompatibleProvider:
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        base_url: str,
+        api_key: SecretStr,
+        model_id: str | None = None,
+        auth_url: str | None = None,
+        auth_scope: str | None = None,
+        timeout_seconds: float = 30.0,
+        model_settings: Mapping[str, object] | None = None,
+        maximum_output_tokens: int | None = None,
+    ) -> None:
+        if not base_url.startswith("https://"):
+            raise ValueError("LLM base URL must use HTTPS")
+        if not api_key.get_secret_value().strip():
+            raise ValueError("LLM API key must not be empty")
+        if model_id is not None and not model_id.strip():
+            raise ValueError("LLM model ID must not be empty")
+        if timeout_seconds <= 0:
+            raise ValueError("LLM timeout must be positive")
+        if maximum_output_tokens is not None and maximum_output_tokens < 1:
+            raise ValueError("LLM maximum output tokens must be positive")
+        if auth_url is not None and not auth_scope:
+            raise ValueError("LLM auth scope is required when an auth URL is configured")
+
+        self._client = client
+        self._base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self._model_id = model_id.strip() if model_id is not None else None
+        self._auth_url = auth_url
+        self._auth_scope = auth_scope
+        self._timeout_seconds = timeout_seconds
+        self._model_settings = dict(model_settings or {})
+        self._maximum_output_tokens = maximum_output_tokens
+        self._oauth_token: str | None = None
+        self._oauth_expires_at = 0.0
+        self._oauth_lock = asyncio.Lock()
+
+    @property
+    def model_id(self) -> str | None:
+        return self._model_id
+
+    @property
+    def model_settings(self) -> dict[str, object]:
+        return dict(self._model_settings)
+
+    @property
+    def maximum_output_tokens(self) -> int | None:
+        return self._maximum_output_tokens
+
+    async def list_models(self) -> list[dict[str, str]]:
+        response = await self._request("GET", f"{self._base_url}/models")
+        payload = self._json_payload(response, "model list")
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise LLMProviderAmbiguousError("LLM model list did not contain a data array")
+
+        models: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in data:
+            if not isinstance(item, Mapping):
+                continue
+            model_id = item.get("id")
+            if not isinstance(model_id, str) or not model_id.strip():
+                continue
+            model_id = model_id.strip()
+            if model_id in seen:
+                continue
+            seen.add(model_id)
+            name = item.get("name")
+            models.append(
+                {
+                    "id": model_id,
+                    "name": name.strip() if isinstance(name, str) and name.strip() else model_id,
+                }
+            )
+        return models
+
+    async def generate(
+        self,
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+    ) -> ModelTurn:
+        if self._model_id is None:
+            raise LLMProviderCallError("LLM model ID is not configured")
+        safe_messages = redact_sensitive_data(messages, mask_personal_data=True)
+        safe_tools = redact_sensitive_data(tools, mask_personal_data=True)
+        if not isinstance(safe_messages, list) or not all(
+            isinstance(message, dict) for message in safe_messages
+        ):
+            raise TypeError("LLM messages must be a list of objects")
+        if not isinstance(safe_tools, list) or not all(
+            isinstance(tool, dict) for tool in safe_tools
+        ):
+            raise TypeError("LLM tools must be a list of objects")
+
+        request_body: dict[str, object] = {
+            "model": self._model_id,
+            "messages": [_normalize_message(message) for message in safe_messages],
+            "stream": False,
+        }
+        request_body.update(self._model_settings)
+        if self._maximum_output_tokens is not None:
+            request_body["max_tokens"] = self._maximum_output_tokens
+        if safe_tools:
+            request_body["tools"] = [_normalize_tool(tool) for tool in safe_tools]
+
+        response = await self._request(
+            "POST",
+            f"{self._base_url}/chat/completions",
+            json=request_body,
+        )
+        payload = self._json_payload(response, "completion")
+        return _parse_completion(payload)
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, object] | None = None,
+    ) -> httpx.Response:
+        try:
+            response = await self._client.request(
+                method,
+                url,
+                headers={
+                    **await self._authorization_headers(),
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                json=json,
+                timeout=self._timeout_seconds,
+            )
+        except httpx.TransportError as exc:
+            raise LLMProviderAmbiguousError(
+                "LLM request outcome is unknown after a transport failure"
+            ) from exc
+
+        if response.status_code in {202, 408}:
+            raise LLMProviderAmbiguousError(
+                f"LLM service returned HTTP {response.status_code}; request outcome is unknown"
+            )
+        if response.status_code == 429:
+            raise LLMProviderTemporaryError("LLM service rate-limited the request with HTTP 429")
+        if 400 <= response.status_code < 500:
+            raise LLMProviderCallError(
+                f"LLM service rejected the request with HTTP {response.status_code}"
+            )
+        if not 200 <= response.status_code < 300:
+            raise LLMProviderAmbiguousError(
+                f"LLM service returned HTTP {response.status_code}; request outcome is unknown"
+            )
+        return response
+
+    async def _authorization_headers(self) -> dict[str, str]:
+        if self._auth_url is None:
+            return {"Authorization": f"Bearer {self._api_key.get_secret_value()}"}
+
+        token = await self._oauth_access_token()
+        return {"Authorization": f"Bearer {token}"}
+
+    async def _oauth_access_token(self) -> str:
+        now = time.time()
+        if self._oauth_token is not None and now < self._oauth_expires_at - 30:
+            return self._oauth_token
+
+        async with self._oauth_lock:
+            now = time.time()
+            if self._oauth_token is not None and now < self._oauth_expires_at - 30:
+                return self._oauth_token
+            assert self._auth_url is not None
+            assert self._auth_scope is not None
+            credential = self._api_key.get_secret_value()
+            authorization = credential if credential.startswith("Basic ") else f"Basic {credential}"
+            try:
+                response = await self._client.post(
+                    self._auth_url,
+                    data={"scope": self._auth_scope},
+                    headers={
+                        "Authorization": authorization,
+                        "Accept": "application/json",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "RqUID": str(uuid4()),
+                    },
+                    timeout=self._timeout_seconds,
+                )
+            except httpx.TransportError as exc:
+                raise LLMProviderAmbiguousError(
+                    "LLM authentication outcome is unknown after a transport failure"
+                ) from exc
+            if not 200 <= response.status_code < 300:
+                raise LLMProviderCallError(
+                    f"LLM authentication endpoint returned HTTP {response.status_code}"
+                )
+            payload = self._json_payload(response, "authentication")
+            token = payload.get("access_token")
+            expires_at = payload.get("expires_at")
+            if not isinstance(token, str) or not token:
+                raise LLMProviderAmbiguousError(
+                    "LLM authentication response did not contain an access token"
+                )
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+                raise LLMProviderAmbiguousError(
+                    "LLM authentication response did not contain a valid expiry"
+                )
+            self._oauth_token = token
+            self._oauth_expires_at = float(expires_at)
+            return token
+
+    @staticmethod
+    def _json_payload(response: httpx.Response, operation: str) -> Mapping[str, Any]:
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise LLMProviderAmbiguousError(
+                f"LLM service returned unreadable {operation} data"
+            ) from exc
+        if not isinstance(payload, Mapping):
+            raise LLMProviderAmbiguousError(
+                f"LLM service returned invalid {operation} data"
+            )
+        return payload

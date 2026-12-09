@@ -120,6 +120,7 @@ class ExtractionField(_StrictModel):
 class LlmNode(_StrictModel):
     id: NonEmptyString
     type: Literal["llm"]
+    model_id: NonEmptyString | None = None
     goal: NonEmptyString
     completion_condition: NonEmptyString
     outcomes: Annotated[list[LlmOutcome], Field(min_length=1)]

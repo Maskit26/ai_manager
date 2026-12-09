@@ -88,6 +88,9 @@ def build_development_handlers(
     max_api_client: httpx.AsyncClient | None = None,
     outbox_sender: ChannelSender | None = None,
     llm_node_executor: LLMNodeExecutor | None = None,
+    llm_node_executor_factory: Callable[
+        [dict[str, object]], LLMNodeExecutor
+    ] | None = None,
 ) -> dict[str, JobHandler]:
     def _development_runtime(
         project_id: str,
@@ -95,9 +98,14 @@ def build_development_handlers(
         release_snapshot: dict[str, object],
     ) -> ScenarioRuntime:
         del project_id, release_id
+        selected_executor = (
+            llm_node_executor_factory(release_snapshot)
+            if llm_node_executor_factory is not None
+            else llm_node_executor
+        )
         return ScenarioRuntime(
             release_snapshot,
-            llm_node_executor=llm_node_executor,
+            llm_node_executor=selected_executor,
         )
 
     if outbox_sender is None:

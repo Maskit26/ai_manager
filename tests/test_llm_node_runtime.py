@@ -383,6 +383,42 @@ async def test_extraction_rejects_credentials_in_string_values() -> None:
 
 
 @pytest.mark.anyio
+async def test_node_model_override_and_agent_default_select_provider() -> None:
+    selected_models: list[str] = []
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": False,
+                "response_text": "Please clarify",
+                "extracted_values": {},
+            }
+        )
+    )
+
+    def provider_factory(model_id: str) -> _Provider:
+        selected_models.append(model_id)
+        return provider
+
+    executor = ProviderLLMNodeExecutor(
+        provider_factory=provider_factory,
+        default_model_id="agent-model",
+    )
+    node = next(node for node in _snapshot_model().nodes if node.id == "collect")
+    call_args = {
+        "scenario_id": "recommend",
+        "message": "I need a product",
+        "history": (),
+        "variables": {},
+        "project_currency": "RUB",
+    }
+
+    await executor.execute(node=node.model_copy(update={"model_id": "node-model"}), **call_args)
+    await executor.execute(node=node, **call_args)
+
+    assert selected_models == ["node-model", "agent-model"]
+
+
+@pytest.mark.anyio
 async def test_extraction_rejects_personal_data() -> None:
     provider = _Provider(
         json.dumps(

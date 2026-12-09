@@ -58,6 +58,11 @@ NODE_UI_METADATA: dict[str, dict[str, Any]] = {
         "fields": {
             "id": {"control": "text"},
             "type": {"control": "readonly"},
+            "model_id": {
+                "control": "select",
+                "options_source": "provider_model_catalog",
+                "required": False,
+            },
             "goal": {"control": "textarea"},
             "completion_condition": {"control": "textarea"},
             "outcomes": {"control": "outcome-list"},
@@ -86,6 +91,14 @@ def build_editor_schema(tool_registry: ToolRegistry | None = None) -> dict[str, 
     }
     return {
         "schema_version": CURRENT_SCENARIO_GRAPH_VERSION,
+        "agent_fields": [
+            {
+                "path": "model_settings.model_id",
+                "label": "LLM model",
+                "control": "select",
+                "options_source": "provider_model_catalog",
+            }
+        ],
         "nodes": [
             {
                 "type": node_type,

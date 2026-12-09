@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import json
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+from ai_seller_core.dialog.provider_errors import (
+    LLMProviderTemporaryError,
+)
+
+
+def _provider(handler, *, api_key: SecretStr | None = None, **kwargs):
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(
+        client=client,
+        base_url="https://llm.example/v1/",
+        api_key=api_key or SecretStr("test-secret"),
+        model_id="model-a",
+        **kwargs,
+    )
+    return provider, client
+
+
+@pytest.mark.anyio
+async def test_list_models_uses_bearer_auth_and_normalizes_models():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://llm.example/v1/models"
+        assert request.headers["Authorization"] == "Bearer test-secret"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "model-a", "name": "Model A"},
+                    {"id": "model-b"},
+                    {"id": "model-a", "name": "Duplicate"},
+                ]
+            },
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        models = await provider.list_models()
+
+    assert models == [
+        {"id": "model-a", "name": "Model A"},
+        {"id": "model-b", "name": "model-b"},
+    ]
+
+
+@pytest.mark.anyio
+async def test_generate_sends_selected_model_and_parses_usage():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://llm.example/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer test-secret"
+        body = json.loads(request.read())
+        assert body["model"] == "model-a"
+        assert body["stream"] is False
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Ready",
+                            "tool_calls": [],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+            },
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        turn = await provider.generate(
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=[],
+        )
+
+    assert turn.text == "Ready"
+    assert turn.input_tokens == 4
+    assert turn.output_tokens == 2
+
+
+@pytest.mark.anyio
+async def test_provider_model_catalog_uses_oauth_access_token():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://auth.example/token":
+            assert request.headers["Authorization"] == "Basic client:secret"
+            assert parse_qs(request.read().decode("utf-8")) == {"scope": ["scope-name"]}
+            assert request.headers["RqUID"]
+            return httpx.Response(
+                200,
+                json={"access_token": "oauth-token", "expires_at": 4_102_444_800},
+            )
+
+        assert str(request.url) == "https://llm.example/v1/models"
+        assert request.headers["Authorization"] == "Bearer oauth-token"
+        return httpx.Response(200, json={"data": [{"id": "model-a"}]})
+
+    provider, client = _provider(
+        handler,
+        api_key=SecretStr("client:secret"),
+        auth_url="https://auth.example/token",
+        auth_scope="scope-name",
+    )
+    async with client:
+        models = await provider.list_models()
+
+    assert models == [{"id": "model-a", "name": "model-a"}]
+
+
+@pytest.mark.anyio
+async def test_rate_limited_completion_is_reported_as_temporary():
+    provider, client = _provider(lambda request: httpx.Response(429))
+    async with client:
+        with pytest.raises(LLMProviderTemporaryError):
+            await provider.generate(
+                messages=[{"role": "user", "content": "Hello"}],
+                tools=[],
+            )

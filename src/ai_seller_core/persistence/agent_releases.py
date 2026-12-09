@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.validation import ValidationIssue, format_field_path
+from ai_seller_core.dialog.model_contract import AgentModelSettings
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
 from ai_seller_core.persistence.agent_release_projection_service import (
     prepare_release_runtime_projection,
@@ -14,7 +15,9 @@ from ai_seller_core.persistence.authorization_service import require_project_acc
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease, Project
 from ai_seller_core.scenarios.config import (
+    LlmNode,
     ResponseSettings,
+    ScenarioGraph,
     ScenarioGraphValidationError,
     SkillDefinition,
     validate_scenario_graph,
@@ -152,6 +155,25 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
             ],
         )
     _reject_excluded_fields(config)
+    parsed_model_settings: AgentModelSettings | None = None
+    model_settings = config.get("model_settings")
+    if model_settings is not None:
+        try:
+            parsed_model_settings = AgentModelSettings.model_validate(
+                model_settings,
+                strict=True,
+            )
+        except ValidationError as exc:
+            raise AgentConfigValidationError(
+                "Invalid model_settings",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path("config", ("model_settings", *error["loc"])),
+                        reason=error["msg"],
+                    )
+                    for error in exc.errors(include_input=False)
+                ],
+            ) from exc
     if "scenario_graph" in config:
         try:
             validate_scenario_graph(config["scenario_graph"])
@@ -166,7 +188,25 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
                     for issue in exc.details
                 ],
             ) from exc
-
+        if published:
+            graph = ScenarioGraph.model_validate(config["scenario_graph"], strict=True)
+            has_llm_node = any(
+                isinstance(node, LlmNode)
+                for scenario in graph.scenarios
+                for node in scenario.nodes
+            )
+            if has_llm_node and (
+                parsed_model_settings is None or parsed_model_settings.model_id is None
+            ):
+                raise AgentConfigValidationError(
+                    "model_settings.model_id is required for published agents with LLM nodes",
+                    details=[
+                        ValidationIssue(
+                            field="config.model_settings.model_id",
+                            reason="Select an LLM model before publishing this agent",
+                        )
+                    ],
+                )
     if "skills" in config:
         try:
             TypeAdapter(list[SkillDefinition]).validate_python(config["skills"], strict=True)

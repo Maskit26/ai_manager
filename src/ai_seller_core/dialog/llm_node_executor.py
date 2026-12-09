@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
@@ -46,14 +47,20 @@ class LLMNodeExecutor(Protocol):
 class ProviderLLMNodeExecutor:
     def __init__(
         self,
-        provider: LLMProvider,
+        provider: LLMProvider | None = None,
         *,
+        provider_factory: Callable[[str], LLMProvider] | None = None,
+        default_model_id: str | None = None,
         tools: ToolExecutor | None = None,
         max_tool_rounds: int = 4,
     ) -> None:
         if max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must not be negative")
+        if (provider is None) == (provider_factory is None):
+            raise ValueError("Configure exactly one LLM provider or provider factory")
         self._provider = provider
+        self._provider_factory = provider_factory
+        self._default_model_id = default_model_id
         self._tools = tools
         self._max_tool_rounds = max_tool_rounds
 
@@ -70,6 +77,18 @@ class ProviderLLMNodeExecutor:
         session_id: str = "",
         skills: tuple[SkillDefinition, ...] = (),
     ) -> LLMNodeExecution:
+        model_id = node.model_id or self._default_model_id
+        if self._provider_factory is not None:
+            if model_id is None:
+                raise LLMNodeExecutionError(
+                    "LLM node has no model_id and the agent has no default model"
+                )
+            provider = self._provider_factory(model_id)
+        else:
+            provider = self._provider
+        if provider is None:
+            raise LLMNodeExecutionError("LLM node has no configured provider")
+
         if node.allowed_tools:
             if self._tools is None:
                 raise LLMNodeExecutionError(
@@ -121,7 +140,7 @@ class ProviderLLMNodeExecutor:
             {"role": "user", "content": safe_message},
         ]
         for round_number in range(self._max_tool_rounds + 1):
-            turn = await self._provider.generate(
+            turn = await provider.generate(
                 messages=model_messages,
                 tools=available_tools,
             )

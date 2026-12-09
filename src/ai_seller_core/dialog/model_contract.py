@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
 class ModelSettingsError(ValueError):
@@ -16,6 +16,23 @@ class ModelSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     temperature: float = Field(ge=0, le=2)
+
+
+class AgentModelSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    model_id: str | None = None
+    temperature: float | None = Field(default=None, ge=0, le=2)
+
+    @field_validator("model_id")
+    @classmethod
+    def validate_model_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("model_id must not be empty")
+        return value
 
 
 class TokenCounter(Protocol):

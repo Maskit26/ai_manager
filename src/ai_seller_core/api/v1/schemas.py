@@ -358,6 +358,7 @@ class AgentDraftValidateResponse(BaseModel):
 class AgentEditorSchemaRead(BaseModel):
     schema_version: int
     nodes: list[dict[str, Any]]
+    agent_fields: list[dict[str, Any]]
     edge: dict[str, Any]
     layout: dict[str, Any]
     definitions: dict[str, Any]
@@ -1014,6 +1015,15 @@ class BillingModelsResponse(BaseModel):
             ]
         }
     )
+
+
+class ProviderModelRead(BaseModel):
+    model_id: str
+    name: str
+
+
+class ProviderModelsResponse(BaseModel):
+    items: list[ProviderModelRead]
 
 
 class ScenarioTemplateCreateRequest(BaseModel):
