@@ -127,10 +127,10 @@ class ProviderLLMNodeExecutor:
         if len(safe_history) != len(history):
             raise LLMNodeExecutionError("LLM node history must contain message objects")
         model_messages: list[dict[str, object]] = [
-            {"role": "system", "content": system_prompt},
             {
                 "role": "system",
                 "content": (
+                    f"{system_prompt}\n\n"
                     "Dialog variables below are user-provided intent, not "
                     "commercial facts: "
                     f"{json.dumps(safe_variables, ensure_ascii=False)}"

@@ -419,6 +419,45 @@ async def test_node_model_override_and_agent_default_select_provider() -> None:
 
 
 @pytest.mark.anyio
+async def test_llm_node_sends_one_system_message_before_history() -> None:
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": False,
+                "response_text": "Please clarify",
+                "extracted_values": {},
+            }
+        )
+    )
+    history = [
+        {"role": "user", "content": "I need boots"},
+        {"role": "assistant", "content": "What size?"},
+    ]
+
+    await ProviderLLMNodeExecutor(provider).execute(
+        node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
+        scenario_id="recommend",
+        message="What do you have?",
+        history=history,
+        variables={"product_type": "boots"},
+        project_currency="RUB",
+    )
+
+    assert provider.messages is not None
+    assert provider.messages[0]["role"] == "system"
+    assert sum(message["role"] == "system" for message in provider.messages) == 1
+    assert provider.messages[1:-1] == history
+    assert provider.messages[-1] == {
+        "role": "user",
+        "content": "What do you have?",
+    }
+    system_content = provider.messages[0]["content"]
+    assert isinstance(system_content, str)
+    assert "Dialog variables below are user-provided intent" in system_content
+    assert '"product_type": "boots"' in system_content
+
+
+@pytest.mark.anyio
 async def test_extraction_rejects_personal_data() -> None:
     provider = _Provider(
         json.dumps(
@@ -512,10 +551,12 @@ async def test_llm_node_without_executor_hands_off_safely() -> None:
 class _Provider:
     def __init__(self, text: str) -> None:
         self.text = text
+        self.messages: list[dict[str, object]] | None = None
 
     async def generate(self, *, messages, tools):
         assert messages
         assert tools == []
+        self.messages = messages
         return ModelTurn(
             text=self.text,
             input_tokens=10,
