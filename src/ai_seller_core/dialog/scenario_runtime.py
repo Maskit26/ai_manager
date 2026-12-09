@@ -26,6 +26,7 @@ from ai_seller_core.scenarios.config import (
     Scenario,
     ScenarioEdge,
     ScenarioNode,
+    SkillDefinition,
     validate_scenario_graph,
 )
 
@@ -60,6 +61,10 @@ class ScenarioRuntime:
         settings = ResponseSettings.model_validate(response_settings)
         if settings.unmatched_action != "handoff_to_operator":
             raise ValueError("Unsupported scenario unmatched_action")
+        raw_skills = release_snapshot.get("skills", [])
+        if not isinstance(raw_skills, list):
+            raise ValueError("Agent release skills must be a list")
+        skills = tuple(SkillDefinition.model_validate(skill) for skill in raw_skills)
 
         self._scenarios = tuple(
             (
@@ -68,6 +73,7 @@ class ScenarioRuntime:
                     scenario,
                     embedding_provider=embedding_provider,
                     llm_node_executor=llm_node_executor,
+                    skills=skills,
                 ),
             )
             for scenario in sorted(
@@ -177,6 +183,7 @@ def _compile_scenario(
     entry_node_id: str | None = None,
     llm_node_executor: LLMNodeExecutor | None = None,
     embedding_provider: EmbeddingProvider | None = None,
+    skills: tuple[SkillDefinition, ...] = (),
 ):
     node_names = {node.id: f"node_{index}" for index, node in enumerate(scenario.nodes)}
     graph = StateGraph(_ScenarioState)
@@ -188,6 +195,7 @@ def _compile_scenario(
                 scenario_id=scenario.id,
                 llm_node_executor=llm_node_executor,
                 embedding_provider=embedding_provider,
+                skills=skills,
             ),
         )
     graph.add_edge(START, node_names[entry_node_id or scenario.entry_node_id])
@@ -228,6 +236,7 @@ def _build_node(
     scenario_id: str,
     llm_node_executor: LLMNodeExecutor | None,
     embedding_provider: EmbeddingProvider | None,
+    skills: tuple[SkillDefinition, ...],
 ):
     async def execute(state: _ScenarioState) -> dict[str, object]:
         if isinstance(node, ConditionNode):
@@ -258,6 +267,7 @@ def _build_node(
                 project_currency=state.get("project_currency"),
                 project_id=state.get("project_id", ""),
                 session_id=state.get("session_id", ""),
+                skills=skills,
             )
             if execution.stage_complete:
                 declared_outcomes = {outcome.id for outcome in node.outcomes}

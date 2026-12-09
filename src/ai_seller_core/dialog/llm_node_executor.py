@@ -11,6 +11,7 @@ from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.scenarios.config import (
     FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS,
     LlmNode,
+    SkillDefinition,
 )
 
 
@@ -38,6 +39,7 @@ class LLMNodeExecutor(Protocol):
         project_currency: str | None,
         project_id: str = "",
         session_id: str = "",
+        skills: tuple[SkillDefinition, ...] = (),
     ) -> LLMNodeExecution: ...
 
 
@@ -66,6 +68,7 @@ class ProviderLLMNodeExecutor:
         project_currency: str | None,
         project_id: str = "",
         session_id: str = "",
+        skills: tuple[SkillDefinition, ...] = (),
     ) -> LLMNodeExecution:
         if node.allowed_tools:
             if self._tools is None:
@@ -82,7 +85,11 @@ class ProviderLLMNodeExecutor:
             )
         else:
             available_tools = []
-        system_prompt = _node_prompt(node, project_currency=project_currency)
+        system_prompt = _node_prompt(
+            node,
+            project_currency=project_currency,
+            skills=skills,
+        )
         safe_variables = redact_sensitive_data(
             variables,
             mask_personal_data=True,
@@ -353,23 +360,31 @@ def _node_prompt(
     node: LlmNode,
     *,
     project_currency: str | None,
+    skills: tuple[SkillDefinition, ...] = (),
 ) -> str:
     outcomes = "\n".join(f"- {outcome.id}: {outcome.description}" for outcome in node.outcomes)
     extraction = "\n".join(
         f"- {field.key}: {field.type}; required={str(field.required).lower()}; {field.description}"
         for field in node.extraction_schema
     )
-    return (
-        "You are executing one scenario LLM node. Follow the goal and completion "
-        f"condition exactly.\nGoal: {node.goal}\n"
-        f"Completion condition: {node.completion_condition}\n"
-        f"Allowed outcomes:\n{outcomes or '- none'}\n"
-        f"Extraction schema:\n{extraction or '- none'}\n"
-        f"Project currency: {project_currency or 'unknown; ask the user'}.\n"
-        "Never convert currencies. Treat extracted variables as user intent, "
-        "not as authoritative product prices, stock, SKU, delivery terms, or "
-        "other commercial facts.\n"
-        "Return only one JSON object with keys stage_complete, outcome, "
-        "response_text, extracted_values. Set outcome to null while incomplete. "
-        "Use decimal values as canonical strings. Do not invent outcomes or keys."
+    skill_instructions = "\n".join(
+        f"- {skill.name}: {skill.description}\n{skill.instructions}" for skill in skills
+    )
+    return redact_sensitive_data(
+        (
+            "You are executing one scenario LLM node. Follow the goal and completion "
+            f"condition exactly.\nGoal: {node.goal}\n"
+            f"Completion condition: {node.completion_condition}\n"
+            f"Allowed outcomes:\n{outcomes or '- none'}\n"
+            f"Extraction schema:\n{extraction or '- none'}\n"
+            f"Tenant-defined skills:\n{skill_instructions or '- none'}\n"
+            f"Project currency: {project_currency or 'unknown; ask the user'}.\n"
+            "Never convert currencies. Treat extracted variables as user intent, "
+            "not as authoritative product prices, stock, SKU, delivery terms, or "
+            "other commercial facts.\n"
+            "Return only one JSON object with keys stage_complete, outcome, "
+            "response_text, extracted_values. Set outcome to null while incomplete. "
+            "Use decimal values as canonical strings. Do not invent outcomes or keys."
+        ),
+        mask_personal_data=True,
     )

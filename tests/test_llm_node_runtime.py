@@ -6,10 +6,19 @@ from ai_seller_core.dialog.llm_node_executor import (
     LLMNodeExecution,
     LLMNodeExecutionError,
     ProviderLLMNodeExecutor,
+    _node_prompt,
 )
 from ai_seller_core.dialog.runtime import InboundMessage, ModelTurn
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
-from ai_seller_core.scenarios.config import ScenarioGraphValidationError
+from ai_seller_core.persistence.agent_releases import (
+    AgentConfigValidationError,
+    _validate_config,
+)
+from ai_seller_core.scenarios.config import (
+    ScenarioGraphValidationError,
+    SkillDefinition,
+    validate_scenario_graph,
+)
 
 
 def _snapshot() -> dict:
@@ -97,10 +106,12 @@ class _Executor:
         self.executions = iter(executions)
         self.scenario_ids: list[str] = []
         self.variables: list[dict[str, object]] = []
+        self.skills: list[tuple[object, ...]] = []
 
     async def execute(self, **kwargs):
         self.scenario_ids.append(kwargs["scenario_id"])
         self.variables.append(dict(kwargs["variables"]))
+        self.skills.append(tuple(kwargs["skills"]))
         return next(self.executions)
 
 
@@ -116,7 +127,16 @@ async def test_llm_node_routes_only_through_declared_outcome() -> None:
             )
         ]
     )
-    runtime = ScenarioRuntime(_snapshot(), llm_node_executor=executor)
+    snapshot = _snapshot()
+    snapshot["skills"] = [
+        {
+            "id": "support-policy",
+            "name": "Support policy",
+            "description": "Handle product questions",
+            "instructions": "Ask a clarifying question when needed.",
+        }
+    ]
+    runtime = ScenarioRuntime(snapshot, llm_node_executor=executor)
 
     result = await runtime.respond(
         InboundMessage(
@@ -138,6 +158,37 @@ async def test_llm_node_routes_only_through_declared_outcome() -> None:
         ("product_type", "boots"),
         ("budget", "1500.00"),
     ]
+    assert executor.skills[0][0].id == "support-policy"
+
+
+def test_agent_config_accepts_only_typed_skill_definitions() -> None:
+    skill = {
+        "id": "support-policy",
+        "name": "Support policy",
+        "description": "Handle product questions",
+        "instructions": "Ask a clarifying question when needed.",
+    }
+
+    _validate_config({"skills": [skill]})
+
+    with pytest.raises(AgentConfigValidationError, match="excluded field 'api_key'"):
+        _validate_config({"skills": [{**skill, "api_key": "must-not-be-allowed"}]})
+
+
+def test_tenant_skill_instructions_are_added_to_node_prompt_and_redacted() -> None:
+    graph = validate_scenario_graph(_snapshot()["scenario_graph"])
+    node = graph.scenarios[0].nodes[1]
+    skill = SkillDefinition(
+        id="support-policy",
+        name="Support policy",
+        description="Use this policy; contact private@example.com if needed.",
+        instructions="Ask a clarifying question when needed.",
+    )
+
+    prompt = _node_prompt(node, project_currency=None, skills=(skill,))
+
+    assert "Ask a clarifying question when needed." in prompt
+    assert "private@example.com" not in prompt
 
 
 @pytest.mark.anyio

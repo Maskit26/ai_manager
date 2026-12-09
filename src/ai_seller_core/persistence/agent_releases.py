@@ -1,7 +1,7 @@
 from copy import deepcopy
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +16,7 @@ from ai_seller_core.persistence.models import Agent, AgentDraft, AgentRelease, P
 from ai_seller_core.scenarios.config import (
     ResponseSettings,
     ScenarioGraphValidationError,
+    SkillDefinition,
     validate_scenario_graph,
 )
 from ai_seller_core.scenarios.migration import (
@@ -49,8 +50,10 @@ RELEASE_CONFIG_KEYS = frozenset(
         "functions",
         "response_settings",
         "scenario_graph",
+        "skills",
     }
 )
+OPTIONAL_RELEASE_CONFIG_KEYS = frozenset({"skills"})
 EXCLUDED_CONFIG_KEYS = frozenset(
     {
         "api_key",
@@ -164,6 +167,21 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
                 ],
             ) from exc
 
+    if "skills" in config:
+        try:
+            TypeAdapter(list[SkillDefinition]).validate_python(config["skills"], strict=True)
+        except ValidationError as exc:
+            raise AgentConfigValidationError(
+                "Invalid skills configuration",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path("config", ("skills", *error["loc"])),
+                        reason=error["msg"],
+                    )
+                    for error in exc.errors(include_input=False)
+                ],
+            ) from exc
+
     response_settings = config.get("response_settings")
     if response_settings is not None or published:
         try:
@@ -192,7 +210,7 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
                     )
                 ],
             )
-    missing = RELEASE_CONFIG_KEYS - config.keys()
+    missing = RELEASE_CONFIG_KEYS - OPTIONAL_RELEASE_CONFIG_KEYS - config.keys()
     if published and missing:
         raise AgentConfigValidationError(
             f"Agent release is missing configuration fields: {sorted(missing)}",

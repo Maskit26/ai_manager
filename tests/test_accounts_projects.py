@@ -244,7 +244,7 @@ def test_accounts_projects_postgresql_migrations() -> None:
                 await connection.run_sync(upgrade)
                 assert await connection.scalar(text("SELECT count(*) FROM alembic_version")) == 1
                 assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-                    "20261216_scenario_templates"
+                    "20261226_typed_templates"
                 )
                 assert (
                     await connection.scalar(select(User.id).where(User.id == "user-1")) == "user-1"
@@ -1835,9 +1835,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     db.add(expired_test_message)
                     await db.flush()
-                    assert (
-                        await purge_expired_test_sessions(db, now=retention_now) == 1
-                    )
+                    assert await purge_expired_test_sessions(db, now=retention_now) == 1
                     assert (
                         await db.scalar(
                             select(AgentTestSession.id).where(
@@ -1865,9 +1863,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     db.add(retained_test_session)
                     await db.flush()
-                    assert (
-                        await purge_expired_test_sessions(db, now=retention_now) == 0
-                    )
+                    assert await purge_expired_test_sessions(db, now=retention_now) == 0
                     assert (
                         await db.scalar(
                             select(AgentTestSession.id).where(
@@ -1912,10 +1908,8 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             await db.execute(
                                 update(AgentReleaseRuntimeProjection)
                                 .where(
-                                    AgentReleaseRuntimeProjection.release_id
-                                    == release_1.id,
-                                    AgentReleaseRuntimeProjection.target_schema_version
-                                    == 2,
+                                    AgentReleaseRuntimeProjection.release_id == release_1.id,
+                                    AgentReleaseRuntimeProjection.target_schema_version == 2,
                                 )
                                 .values(status="failed")
                             )
@@ -1929,15 +1923,14 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     db.add(legacy_release)
                     await db.flush()
-                    legacy_projection = await prepare_release_runtime_projection(
-                        db, legacy_release
-                    )
+                    legacy_projection = await prepare_release_runtime_projection(db, legacy_release)
                     assert legacy_release.snapshot == config_for(1)
                     assert legacy_projection.status == "valid"
                     assert legacy_projection.migration_chain == ["v1->v2"]
-                    assert legacy_projection.projection == migrate_agent_snapshot(
-                        legacy_release.snapshot
-                    )[0]
+                    assert (
+                        legacy_projection.projection
+                        == migrate_agent_snapshot(legacy_release.snapshot)[0]
+                    )
                     release_1_id = release_1.id
 
             async with AsyncSession(engine) as db:
@@ -2439,9 +2432,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                 scopes=frozenset({"agents:read", "agents:write"}),
             )
             platform_api_key = "postgres-template-test-platform-key-32-chars"
-            api_settings = SimpleNamespace(
-                platform_admin_api_key=SecretStr(platform_api_key)
-            )
+            api_settings = SimpleNamespace(platform_admin_api_key=SecretStr(platform_api_key))
             app = FastAPI()
             register_exception_handlers(app)
             app.include_router(v1_router)
@@ -2449,9 +2440,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
             api_connection = await engine.connect()
             api_transaction = await api_connection.begin()
             try:
-                await api_connection.execute(
-                    text(f'SET LOCAL search_path TO "{schema}"')
-                )
+                await api_connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
 
                 async def override_session():
                     async with AsyncSession(
@@ -2630,8 +2619,9 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert response.status_code == 200, response.text
                     draft_b_v1 = response.json()["draft_config"]
                     assert draft_b_v1["scenario_graph"]["groups"][0]["name"] == "Greetings v1"
-                    assert draft_b_v1["scenario_graph"]["groups"][0]["id"] != (
-                        draft_v1["scenario_graph"]["groups"][0]["id"]
+                    assert (
+                        draft_b_v1["scenario_graph"]["groups"][0]["id"]
+                        != (draft_v1["scenario_graph"]["groups"][0]["id"])
                     )
                     assert set(installation_a["copied_scenario_ids"]).isdisjoint(
                         installation_b["copied_scenario_ids"]
@@ -2643,9 +2633,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         role=api_principal.role,
                         scopes=frozenset({"agents:read"}),
                     )
-                    app.dependency_overrides[get_current_principal] = (
-                        lambda: read_only_principal
-                    )
+                    app.dependency_overrides[get_current_principal] = lambda: read_only_principal
                     response = await client.post(
                         f"/api/v1/projects/{project_id}/scenario-templates",
                         json={"name": "Forbidden template"},
@@ -2669,8 +2657,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     project_template_id = response.json()["id"]
 
                     response = await client.patch(
-                        f"/api/v1/projects/{project_id}/scenario-templates/"
-                        f"{project_template_id}",
+                        f"/api/v1/projects/{project_id}/scenario-templates/{project_template_id}",
                         json={"name": "Private template A updated"},
                         headers={
                             **tenant_headers,
@@ -2723,8 +2710,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     }
 
                     response = await client.get(
-                        f"/api/v1/projects/{project_b_id}/scenario-templates/"
-                        f"{project_template_id}",
+                        f"/api/v1/projects/{project_b_id}/scenario-templates/{project_template_id}",
                         headers=tenant_headers,
                     )
                     assert response.status_code == 404, response.text
@@ -2740,6 +2726,134 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         },
                     )
                     assert response.status_code == 404, response.text
+
+                    agent_template_response = await client.post(
+                        "/api/v1/platform/templates",
+                        json={"name": "Complete agent", "template_type": "agent"},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "typed-agent-template-create",
+                        },
+                    )
+                    assert agent_template_response.status_code == 201, agent_template_response.text
+                    agent_template_id = agent_template_response.json()["id"]
+                    assert agent_template_response.json()["template_type"] == "agent"
+
+                    agent_version_response = await client.post(
+                        f"/api/v1/platform/templates/{agent_template_id}/versions",
+                        json={"payload": draft_v1},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "typed-agent-template-version",
+                        },
+                    )
+                    assert agent_version_response.status_code == 201, agent_version_response.text
+                    assert agent_version_response.json()["payload"] == draft_v1
+                    assert agent_version_response.json()["template_type"] == "agent"
+
+                    agent_publish_response = await client.post(
+                        f"/api/v1/platform/templates/{agent_template_id}/publish",
+                        json={"version": 1},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "typed-agent-template-publish",
+                        },
+                    )
+                    assert agent_publish_response.status_code == 200, agent_publish_response.text
+
+                    unconfirmed_install = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/draft/template-installations",
+                        json={"template_id": agent_template_id, "version": 1},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "typed-agent-install-unconfirmed",
+                        },
+                    )
+                    assert unconfirmed_install.status_code == 409, unconfirmed_install.text
+
+                    confirmed_install = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/draft/template-installations",
+                        json={
+                            "template_id": agent_template_id,
+                            "version": 1,
+                            "confirm_replace": True,
+                        },
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "typed-agent-install-confirmed",
+                        },
+                    )
+                    assert confirmed_install.status_code == 201, confirmed_install.text
+                    assert confirmed_install.json()["template_type"] == "agent"
+                    assert confirmed_install.json()["copied_entity_ids"] == []
+
+                    skill_template_response = await client.post(
+                        "/api/v1/platform/templates",
+                        json={"name": "Support skill", "template_type": "skill"},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "typed-skill-template-create",
+                        },
+                    )
+                    assert skill_template_response.status_code == 201, skill_template_response.text
+                    skill_template_id = skill_template_response.json()["id"]
+                    skill_payload = {
+                        "id": "support-policy-source",
+                        "name": "Support policy",
+                        "description": "Handle product questions",
+                        "instructions": "Ask a clarifying question when needed.",
+                    }
+                    skill_version_response = await client.post(
+                        f"/api/v1/platform/templates/{skill_template_id}/versions",
+                        json={"payload": skill_payload},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "typed-skill-template-version",
+                        },
+                    )
+                    assert skill_version_response.status_code == 201, skill_version_response.text
+                    skill_publish_response = await client.post(
+                        f"/api/v1/platform/templates/{skill_template_id}/publish",
+                        json={"version": 1},
+                        headers={
+                            "Authorization": f"Bearer {platform_api_key}",
+                            "Idempotency-Key": "typed-skill-template-publish",
+                        },
+                    )
+                    assert skill_publish_response.status_code == 200, skill_publish_response.text
+
+                    skill_install_response = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/draft/template-installations",
+                        json={"template_id": skill_template_id, "version": 1},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "typed-skill-install",
+                        },
+                    )
+                    assert skill_install_response.status_code == 201, skill_install_response.text
+                    copied_skill_id = skill_install_response.json()["copied_entity_ids"][0]
+                    assert copied_skill_id != skill_payload["id"]
+                    assert skill_install_response.json()["template_type"] == "skill"
+
+                    filtered_templates = await client.get(
+                        "/api/v1/templates",
+                        params={"type": "skill"},
+                        headers=tenant_headers,
+                    )
+                    assert filtered_templates.status_code == 200, filtered_templates.text
+                    assert {item["id"] for item in filtered_templates.json()["items"]} == {
+                        skill_template_id
+                    }
+
+                    installed_agent = await client.get(
+                        f"/api/v1/projects/{project_id}/agent",
+                        headers=tenant_headers,
+                    )
+                    assert installed_agent.status_code == 200, installed_agent.text
+                    assert (
+                        installed_agent.json()["draft_config"]["skills"][-1]["id"]
+                        == copied_skill_id
+                    )
 
                     response = await client.get(
                         f"/api/v1/projects/{project_b_id}/agent",
@@ -2853,11 +2967,21 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             "agent_b_id": agent_b_id,
                         },
                     )
-                    persisted_installations = [
-                        dict(row) for row in installation_rows.mappings()
-                    ]
+                    persisted_installations = [dict(row) for row in installation_rows.mappings()]
                     expected_installations = []
                     for installation in (installation_a, installation_b):
+                        expected_installations.append(
+                            {
+                                "project_id": installation["project_id"],
+                                "agent_id": installation["agent_id"],
+                                "installation_id": installation["installation_id"],
+                                "source_template_id": installation["source_template_id"],
+                                "source_version": installation["source_version"],
+                                "copied_scenario_ids": installation["copied_scenario_ids"],
+                            }
+                        )
+                    for response in (confirmed_install, skill_install_response):
+                        installation = response.json()
                         expected_installations.append(
                             {
                                 "project_id": installation["project_id"],

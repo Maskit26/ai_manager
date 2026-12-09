@@ -383,24 +383,24 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
     draft_path = f"{agent_path}/draft"
     validate_path = f"{draft_path}/validate"
     publish_path = f"{agent_path}/publish"
-    assert schema["paths"][agent_path]["get"]["responses"]["200"]["content"][
-        "application/json"
-    ]["schema"]["$ref"].endswith("/AgentStateRead")
-    assert schema["paths"][draft_path]["patch"]["requestBody"]["content"][
-        "application/json"
-    ]["schema"]["$ref"].endswith("/AgentDraftUpdateRequest")
-    assert schema["paths"][draft_path]["patch"]["responses"]["200"]["content"][
-        "application/json"
-    ]["schema"]["$ref"].endswith("/AgentStateRead")
-    assert schema["paths"][validate_path]["post"]["requestBody"]["content"][
-        "application/json"
-    ]["schema"]["$ref"].endswith("/AgentDraftValidateRequest")
+    assert schema["paths"][agent_path]["get"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ]["$ref"].endswith("/AgentStateRead")
+    assert schema["paths"][draft_path]["patch"]["requestBody"]["content"]["application/json"][
+        "schema"
+    ]["$ref"].endswith("/AgentDraftUpdateRequest")
+    assert schema["paths"][draft_path]["patch"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ]["$ref"].endswith("/AgentStateRead")
+    assert schema["paths"][validate_path]["post"]["requestBody"]["content"]["application/json"][
+        "schema"
+    ]["$ref"].endswith("/AgentDraftValidateRequest")
     assert schema["paths"][validate_path]["post"]["responses"]["200"]["content"][
         "application/json"
     ]["schema"]["$ref"].endswith("/AgentDraftValidateResponse")
-    assert schema["paths"][publish_path]["post"]["responses"]["201"]["content"][
-        "application/json"
-    ]["schema"]["$ref"].endswith("/AgentReleaseRead")
+    assert schema["paths"][publish_path]["post"]["responses"]["201"]["content"]["application/json"][
+        "schema"
+    ]["$ref"].endswith("/AgentReleaseRead")
     dialog_write_paths = (
         "/api/v1/projects/{project_id}/dialogs",
         "/api/v1/dialogs/{dialog_id}/messages",
@@ -420,22 +420,25 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
     assert error_schema["examples"][1]["error"]["code"] == "invalid_agent_config"
     error_body = schema["components"]["schemas"]["ErrorBody"]
     assert "details" in error_body["properties"]
-    draft_config_example = schema["components"]["schemas"]["AgentDraftUpdateRequest"][
-        "properties"
-    ]["config"]["examples"][0]
+    draft_config_example = schema["components"]["schemas"]["AgentDraftUpdateRequest"]["properties"][
+        "config"
+    ]["examples"][0]
     assert draft_config_example["scenario_graph"]["schema_version"] == 1
     assert draft_config_example["scenario_graph"]["groups"] == [
         {"id": "greetings", "name": "Greetings"}
     ]
-    assert schema["components"]["schemas"]["AgentDraftValidateRequest"]["properties"][
-        "config"
-    ]["examples"][0]["scenario_graph"]["scenarios"]
-    assert schema["components"]["schemas"]["AgentStateRead"]["properties"][
-        "draft_layout"
-    ]["description"]
-    assert schema["components"]["schemas"]["AgentReleaseRead"]["properties"][
-        "snapshot"
-    ]["examples"][0]["scenario_graph"]["schema_version"] == 1
+    assert schema["components"]["schemas"]["AgentDraftValidateRequest"]["properties"]["config"][
+        "examples"
+    ][0]["scenario_graph"]["scenarios"]
+    assert schema["components"]["schemas"]["AgentStateRead"]["properties"]["draft_layout"][
+        "description"
+    ]
+    assert (
+        schema["components"]["schemas"]["AgentReleaseRead"]["properties"]["snapshot"]["examples"][
+            0
+        ]["scenario_graph"]["schema_version"]
+        == 1
+    )
     project_responses = schema["paths"]["/api/v1/projects"]["get"]["responses"]
     assert {"400", "401", "402", "403", "404", "409", "413", "415", "422", "429", "500"} <= set(
         project_responses
@@ -477,11 +480,14 @@ def test_platform_template_api_key_is_separate_and_required(api_client, monkeypa
     async def execute_without_persistence(_session, *, action, **_kwargs):
         return await action(), False
 
-    async def create_platform_template_stub(_session, *, principal, name, description):
+    async def create_platform_template_stub(
+        _session, *, principal, name, description, template_type
+    ):
         captured_principal["value"] = principal
         now = datetime.now(UTC)
         return SimpleNamespace(
             id=str(uuid4()),
+            template_type=template_type,
             scope="platform",
             project_id=None,
             name=name,
@@ -541,7 +547,7 @@ def test_platform_template_api_key_is_separate_and_required(api_client, monkeypa
     assert unauthenticated.status_code == 401
     assert invalid.status_code == 401
     assert valid.status_code == 201
-    assert captured_principal["value"].scopes == frozenset({"platform:scenario_templates:write"})
+    assert captured_principal["value"].scopes == frozenset({"platform:templates:write"})
 
 
 def test_template_install_resolves_agent_for_project(monkeypatch):
@@ -562,7 +568,7 @@ def test_template_install_resolves_agent_for_project(monkeypatch):
         return await action(), False
 
     async def install_template_stub(
-        _session, *, principal, project_id, agent_id, template_id, version
+        _session, *, principal, project_id, agent_id, template_id, version, confirm_replace
     ):
         captured_agent_id["value"] = agent_id
         return SimpleNamespace(
@@ -571,6 +577,8 @@ def test_template_install_resolves_agent_for_project(monkeypatch):
             agent_id=agent_id,
             source_template_id=template_id,
             source_version=version,
+            template_type="scenario",
+            copied_entity_ids=["copied-scenario"],
             copied_scenario_ids=["copied-scenario"],
             installed_at=datetime.now(UTC),
         )
@@ -762,11 +770,14 @@ def test_project_create_route_delegates_to_service_and_is_idempotent(
 
 
 def test_project_currency_uses_iso_4217_contract() -> None:
-    assert ProjectCreateRequest(
-        locale="ru-RU",
-        timezone="Europe/Moscow",
-        currency="RUB",
-    ).currency == "RUB"
+    assert (
+        ProjectCreateRequest(
+            locale="ru-RU",
+            timezone="Europe/Moscow",
+            currency="RUB",
+        ).currency
+        == "RUB"
+    )
     with pytest.raises(ValueError, match="pattern"):
         ProjectCreateRequest(
             locale="ru-RU",
@@ -964,14 +975,7 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
         "viewport": {"x": 0, "y": 0, "zoom": 1},
     }
     config = {"prompt": "updated", "scenario_graph": _valid_scenario_graph()}
-    response_config = {
-        **config,
-        "response_settings": {
-            "operator_accept_timeout_seconds": 30,
-            "operator_search_window_minutes": 5,
-            "after_missed_action": "pause",
-        },
-    }
+    response_config = config
     draft = AgentDraft(
         project_id=project.id,
         agent_id=agent.id,
@@ -1026,9 +1030,7 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     assert save_calls[0]["config"] == config
     assert request_data[0]["layout"] is None
 
-    cleared = _run(
-        request({"config": config, "layout": {}}, "layout-clear")
-    )
+    cleared = _run(request({"config": config, "layout": {}}, "layout-clear"))
     assert cleared.status_code == 200
     assert cleared.json()["draft_layout"] == {}
     assert cleared.json()["draft_config"] == response_config

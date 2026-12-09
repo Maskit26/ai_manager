@@ -1319,6 +1319,10 @@ class ScenarioTemplate(Base):
     __tablename__ = "scenario_templates"
     __table_args__ = (
         CheckConstraint(
+            "template_type IN ('agent', 'scenario', 'skill')",
+            name="ck_scenario_templates_template_type",
+        ),
+        CheckConstraint(
             "scope IN ('platform', 'project')",
             name="ck_scenario_templates_scope",
         ),
@@ -1337,6 +1341,9 @@ class ScenarioTemplate(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    template_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="scenario", server_default=text("'scenario'")
+    )
     scope: Mapped[str] = mapped_column(String(16), nullable=False)
     project_id: Mapped[str | None] = mapped_column(String(100))
     name: Mapped[str] = mapped_column(String(200), nullable=False)
@@ -1368,6 +1375,10 @@ class ScenarioTemplateVersion(Base):
             name="ck_scenario_template_versions_status",
         ),
         CheckConstraint(
+            "template_type IN ('agent', 'scenario', 'skill')",
+            name="ck_scenario_template_versions_template_type",
+        ),
+        CheckConstraint(
             "jsonb_typeof(scenario_graph) = 'object'",
             name="ck_scenario_template_versions_graph_object",
         ),
@@ -1388,6 +1399,9 @@ class ScenarioTemplateVersion(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     template_id: Mapped[str] = mapped_column(String(36), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
+    template_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="scenario", server_default=text("'scenario'")
+    )
     scenario_graph: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     kind: Mapped[str] = mapped_column(
         String(16), nullable=False, default="single", server_default=text("'single'")
@@ -1400,13 +1414,25 @@ class ScenarioTemplateVersion(Base):
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+    @property
+    def payload(self) -> dict[str, Any]:
+        return self.scenario_graph
+
 
 class ScenarioTemplateInstallation(Base):
     __tablename__ = "scenario_template_installations"
     __table_args__ = (
         CheckConstraint(
+            "template_type IN ('agent', 'scenario', 'skill')",
+            name="ck_scenario_template_installations_template_type",
+        ),
+        CheckConstraint(
             "jsonb_typeof(copied_scenario_ids) = 'array'",
             name="ck_scenario_template_installations_scenario_ids_array",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(copied_entity_ids) = 'array'",
+            name="ck_scenario_template_installations_entity_ids_array",
         ),
         ForeignKeyConstraint(
             ["project_id", "agent_id"],
@@ -1437,7 +1463,13 @@ class ScenarioTemplateInstallation(Base):
     agent_id: Mapped[str] = mapped_column(String(36), nullable=False)
     source_template_id: Mapped[str] = mapped_column(String(36), nullable=False)
     source_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    template_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="scenario", server_default=text("'scenario'")
+    )
     copied_scenario_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    copied_entity_ids: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     installed_at: Mapped[datetime] = mapped_column(

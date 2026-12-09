@@ -1019,6 +1019,7 @@ class BillingModelsResponse(BaseModel):
 class ScenarioTemplateCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str | None = None
+    template_type: Literal["agent", "scenario", "skill"] = "scenario"
 
     @field_validator("name")
     @classmethod
@@ -1057,15 +1058,19 @@ class ScenarioTemplateUpdateRequest(BaseModel):
 
 
 class ScenarioTemplateVersionCreateRequest(BaseModel):
-    scenario_graph: dict[str, Any]
+    payload: dict[str, Any] | None = None
+    scenario_graph: dict[str, Any] | None = None
     kind: Literal["single", "bundle"] = "single"
 
     @model_validator(mode="after")
-    def validate_graph(self) -> "ScenarioTemplateVersionCreateRequest":
-        try:
-            validate_scenario_graph(self.scenario_graph)
-        except ScenarioGraphValidationError as error:
-            raise ValueError(f"Invalid scenario_graph: {error}") from error
+    def validate_payload(self) -> "ScenarioTemplateVersionCreateRequest":
+        if (self.payload is None) == (self.scenario_graph is None):
+            raise ValueError("Provide exactly one of payload or scenario_graph")
+        if self.scenario_graph is not None:
+            try:
+                validate_scenario_graph(self.scenario_graph)
+            except ScenarioGraphValidationError as error:
+                raise ValueError(f"Invalid scenario_graph: {error}") from error
         return self
 
     model_config = ConfigDict(extra="forbid")
@@ -1080,12 +1085,14 @@ class ScenarioTemplatePublishRequest(BaseModel):
 class ScenarioTemplateInstallRequest(BaseModel):
     template_id: UUID
     version: int = Field(gt=0)
+    confirm_replace: bool = False
 
     model_config = ConfigDict(extra="forbid")
 
 
 class ScenarioTemplateRead(BaseModel):
     id: UUID
+    template_type: Literal["agent", "scenario", "skill"]
     scope: Literal["platform", "project"]
     project_id: UUID | None
     name: str
@@ -1100,6 +1107,8 @@ class ScenarioTemplateVersionRead(BaseModel):
     id: UUID
     template_id: UUID
     version: int
+    template_type: Literal["agent", "scenario", "skill"]
+    payload: dict[str, Any]
     scenario_graph: dict[str, Any]
     kind: Literal["single", "bundle"]
     status: Literal["draft", "published"]
@@ -1128,6 +1137,8 @@ class ScenarioTemplateInstallationRead(BaseModel):
     agent_id: UUID
     source_template_id: UUID
     source_version: int
+    template_type: Literal["agent", "scenario", "skill"]
+    copied_entity_ids: list[str]
     copied_scenario_ids: list[str]
     installed_at: datetime
 

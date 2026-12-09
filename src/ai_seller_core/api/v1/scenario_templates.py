@@ -1,8 +1,8 @@
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
 from ai_seller_core.api.dependencies import (
@@ -28,6 +28,7 @@ from ai_seller_core.api.v1.schemas import (
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import Agent
 from ai_seller_core.persistence.scenario_template_service import (
+    TemplateReplacementConfirmationRequired,
     create_platform_template,
     create_platform_template_version,
     create_project_template,
@@ -49,6 +50,11 @@ router = APIRouter(
 platform_router = APIRouter(
     prefix="/platform/scenario-templates",
     tags=["platform scenario templates"],
+    responses=COMMON_ERROR_RESPONSES,
+)
+catalog_platform_router = APIRouter(
+    prefix="/platform/templates",
+    tags=["platform templates"],
     responses=COMMON_ERROR_RESPONSES,
 )
 
@@ -95,6 +101,14 @@ async def _execute_platform_write(
 
 
 @router.get(
+    "/templates",
+    response_model=ScenarioTemplateListResponse,
+    summary="Список общих шаблонов",
+    description=(
+        "Возвращает опубликованные шаблоны общего каталога, с необязательным фильтром type."
+    ),
+)
+@router.get(
     "/scenario-templates",
     response_model=ScenarioTemplateListResponse,
     summary="Список общих шаблонов",
@@ -105,13 +119,27 @@ async def _execute_platform_write(
 async def list_shared_scenario_templates(
     principal: AgentReader,
     session: DatabaseSession,
+    template_type: Literal["agent", "scenario", "skill"] | None = Query(
+        default=None,
+        alias="type",
+    ),
 ) -> ScenarioTemplateListResponse:
-    templates = await list_platform_templates(session, principal=principal)
+    templates = await list_platform_templates(
+        session,
+        principal=principal,
+        template_type=template_type,
+    )
     return ScenarioTemplateListResponse(
         items=[ScenarioTemplateRead.model_validate(template) for template in templates]
     )
 
 
+@router.get(
+    "/templates/{template_id}",
+    response_model=ScenarioTemplateDetailResponse,
+    summary="Общий шаблон и опубликованные версии",
+    description="Возвращает метаданные общего шаблона и только опубликованные версии.",
+)
 @router.get(
     "/scenario-templates/{template_id}",
     response_model=ScenarioTemplateDetailResponse,
@@ -169,6 +197,12 @@ async def create_project_scenario_template(
     session: DatabaseSession,
     idempotency_key: IdempotencyKey,
 ) -> ScenarioTemplateRead:
+    if request.template_type != "scenario":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Project-scoped templates currently support only scenario templates.",
+        )
+
     async def action() -> dict[str, Any]:
         template = await create_project_template(
             session,
@@ -176,6 +210,7 @@ async def create_project_scenario_template(
             project_id=str(project_id),
             name=request.name,
             description=request.description,
+            template_type=request.template_type,
         )
         return ScenarioTemplateRead.model_validate(template).model_dump(mode="json")
 
@@ -282,6 +317,7 @@ async def create_project_scenario_template_version(
             project_id=str(project_id),
             template_id=str(template_id),
             scenario_graph=request.scenario_graph,
+            payload=request.payload,
             kind=request.kind,
         )
         return ScenarioTemplateVersionRead.model_validate(version).model_dump(mode="json")
@@ -306,8 +342,7 @@ async def create_project_scenario_template_version(
     response_model=ScenarioTemplateVersionRead,
     summary="Опубликовать версию шаблона проекта",
     description=(
-        "Публикует draft-версию проектного шаблона; требуется agents:write "
-        "и Idempotency-Key."
+        "Публикует draft-версию проектного шаблона; требуется agents:write и Idempotency-Key."
     ),
 )
 async def publish_project_scenario_template_version(
@@ -344,6 +379,13 @@ async def publish_project_scenario_template_version(
 
 
 @router.post(
+    "/projects/{project_id}/agent/draft/template-installations",
+    response_model=ScenarioTemplateInstallationRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Установить шаблон в draft агента",
+    description="Устанавливает опубликованную типизированную копию шаблона в draft агента.",
+)
+@router.post(
     "/projects/{project_id}/agent/draft/scenario-template-installations",
     response_model=ScenarioTemplateInstallationRead,
     status_code=status.HTTP_201_CREATED,
@@ -364,14 +406,21 @@ async def install_project_scenario_template(
         agent_id = await session.scalar(select(Agent.id).where(Agent.project_id == str(project_id)))
         if agent_id is None:
             raise LookupError("Agent not found")
-        installation = await install_scenario_template(
-            session,
-            principal=principal,
-            project_id=str(project_id),
-            agent_id=agent_id,
-            template_id=str(request.template_id),
-            version=request.version,
-        )
+        try:
+            installation = await install_scenario_template(
+                session,
+                principal=principal,
+                project_id=str(project_id),
+                agent_id=agent_id,
+                template_id=str(request.template_id),
+                version=request.version,
+                confirm_replace=request.confirm_replace,
+            )
+        except TemplateReplacementConfirmationRequired as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "confirmation_required", "message": str(exc)},
+            ) from exc
         return ScenarioTemplateInstallationRead.model_validate(installation).model_dump(mode="json")
 
     response_data = await _execute_project_write(
@@ -388,6 +437,13 @@ async def install_project_scenario_template(
     return ScenarioTemplateInstallationRead.model_validate(response_data)
 
 
+@catalog_platform_router.post(
+    "",
+    response_model=ScenarioTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Создать общий шаблон",
+    description="Создаёт шаблон общего каталога; доступен только platform admin.",
+)
 @platform_router.post(
     "",
     response_model=ScenarioTemplateRead,
@@ -410,6 +466,7 @@ async def create_shared_scenario_template(
             principal=principal,
             name=request.name,
             description=request.description,
+            template_type=request.template_type,
         )
         return ScenarioTemplateRead.model_validate(template).model_dump(mode="json")
 
@@ -423,6 +480,13 @@ async def create_shared_scenario_template(
     return ScenarioTemplateRead.model_validate(response_data)
 
 
+@catalog_platform_router.post(
+    "/{template_id}/versions",
+    response_model=ScenarioTemplateVersionRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Создать версию общего шаблона",
+    description="Создаёт draft-версию общего шаблона; доступен только platform admin.",
+)
 @platform_router.post(
     "/{template_id}/versions",
     response_model=ScenarioTemplateVersionRead,
@@ -443,6 +507,7 @@ async def create_shared_scenario_template_version(
             principal=principal,
             template_id=str(template_id),
             scenario_graph=request.scenario_graph,
+            payload=request.payload,
             kind=request.kind,
         )
         return ScenarioTemplateVersionRead.model_validate(version).model_dump(mode="json")
@@ -460,6 +525,12 @@ async def create_shared_scenario_template_version(
     return ScenarioTemplateVersionRead.model_validate(response_data)
 
 
+@catalog_platform_router.post(
+    "/{template_id}/publish",
+    response_model=ScenarioTemplateVersionRead,
+    summary="Опубликовать версию общего шаблона",
+    description="Публикует draft-версию в общем каталоге; доступен только platform admin.",
+)
 @platform_router.post(
     "/{template_id}/publish",
     response_model=ScenarioTemplateVersionRead,
@@ -496,3 +567,4 @@ async def publish_shared_scenario_template_version(
 
 
 router.include_router(platform_router)
+router.include_router(catalog_platform_router)

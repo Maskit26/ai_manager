@@ -22,7 +22,7 @@ from ai_seller_core.persistence.payment_service import (
 )
 
 _platform_admin_bearer_scheme = HTTPBearer(auto_error=False)
-_PLATFORM_TEMPLATE_WRITE_SCOPE = "platform:scenario_templates:write"
+_PLATFORM_TEMPLATE_WRITE_SCOPE = "platform:templates:write"
 
 
 def get_max_api_client(request: Request) -> httpx.AsyncClient:

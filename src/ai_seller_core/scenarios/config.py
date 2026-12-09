@@ -143,6 +143,13 @@ class LlmNode(_StrictModel):
         return values
 
 
+class SkillDefinition(_StrictModel):
+    id: NonEmptyString
+    name: NonEmptyString
+    description: NonEmptyString
+    instructions: NonEmptyString
+
+
 ScenarioNode = Annotated[
     TriggerNode | ConditionNode | ActionNode | EndNode | LlmNode,
     Field(discriminator="type"),
