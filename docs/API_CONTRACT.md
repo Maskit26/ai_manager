@@ -867,15 +867,16 @@ Endpoints для leads и analytics фиксируются в соответст
 
 ### LLM API
 
-Обе модели каталога имеют Swagger-тег `LLM`. `GET /llm/models` возвращает активный tenant-каталог с ценами; `GET /llm/provider-models` доступен только platform admin и возвращает необработанный список моделей настроенного провайдера.
+LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращает активный tenant-каталог; provider discovery и синхронизация доступны только platform admin.
 
 | Method | Path |
 |---|---|
 | `GET` | `/api/v1/llm/models` |
 | `GET` | `/api/v1/llm/provider-models` |
+| `POST` | `/api/v1/llm/models/sync` |
 | `GET` | `/api/v1/billing/usage` |
 
-`GET /llm/models` требует `billing:read` и active account membership. `GET /llm/provider-models` требует `PLATFORM_ADMIN_API_KEY`; обнаружение модели не включает её в tenant-каталог. `GET /billing/usage` остаётся в разделе billing и дополнительно показывается в Swagger-разделе `LLM`, поскольку включает учёт токенов и стоимости моделей.
+`GET /llm/models` требует `billing:read` и active account membership. `GET /llm/provider-models` требует `PLATFORM_ADMIN_API_KEY`; обнаружение модели не включает её в tenant-каталог. `POST /llm/models/sync` с тем же ключом синхронизирует и активирует все найденные модели для пользователей. Для новых моделей задаются нулевые внутренние цены, существующие цены сохраняются; балансы пользователей не меняются. `GET /billing/usage` остаётся в разделе billing и дополнительно показывается в Swagger-разделе `LLM`, поскольку включает учёт токенов и стоимости моделей.
 
 Проверки тарифов и баланса выполняются через Entitlements Engine; тарифные значения и коммерческие параметры не фиксируются этим API draft. Внешний payment adapter на локальных проверках заменяется fake.
 

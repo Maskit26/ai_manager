@@ -1017,6 +1017,12 @@ class LlmModelsResponse(BaseModel):
     )
 
 
+class LlmModelsSyncResponse(BaseModel):
+    items: list[LlmModelRead]
+    created_count: int
+    activated_count: int
+
+
 class ProviderModelRead(BaseModel):
     model_id: str
     name: str
