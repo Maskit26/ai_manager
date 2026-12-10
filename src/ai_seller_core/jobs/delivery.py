@@ -1,10 +1,16 @@
+import logging
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.jobs.repository import enqueue_job
+from ai_seller_core.persistence.application_models import Escalation
+from ai_seller_core.persistence.escalation_service import (
+    OPERATOR_REPLY_IDLE_TIMEOUT_SECONDS,
+)
 from ai_seller_core.persistence.models import (
     ChatMessage,
     DialogSession,
@@ -215,6 +221,14 @@ class OutboxDelivery:
                 idempotency_key=key,
             )
         except DeliveryUnknownError as error:
+            logging.getLogger(__name__).warning(
+                "MAX delivery outcome is unknown",
+                extra={
+                    "outbox_id": outbox_id,
+                    "status": "delivery_unknown",
+                    "error_type": type(error).__name__,
+                },
+            )
             await self._set_status(
                 project_id,
                 outbox_id,
@@ -224,6 +238,14 @@ class OutboxDelivery:
             )
             return
         except DeliveryPermanentError as error:
+            logging.getLogger(__name__).warning(
+                "MAX delivery failed permanently",
+                extra={
+                    "outbox_id": outbox_id,
+                    "status": "failed",
+                    "error_type": type(error).__name__,
+                },
+            )
             await self._set_status(
                 project_id,
                 outbox_id,
@@ -233,6 +255,14 @@ class OutboxDelivery:
             )
             return
         except Exception as error:
+            logging.getLogger(__name__).warning(
+                "MAX delivery attempt will be retried",
+                extra={
+                    "outbox_id": outbox_id,
+                    "status": "retrying",
+                    "error_type": type(error).__name__,
+                },
+            )
             await self._set_status(
                 project_id,
                 outbox_id,
@@ -277,6 +307,50 @@ class OutboxDelivery:
                 remote_id,
                 session_id=session_id,
             )
+            if status != "delivered" or message.chat_message_id is None:
+                return
+
+            chat_message = await session.scalar(
+                select(ChatMessage).where(
+                    ChatMessage.id == message.chat_message_id,
+                    ChatMessage.project_id == project_id,
+                    ChatMessage.session_id == session_id,
+                    ChatMessage.role == "operator",
+                )
+            )
+            if chat_message is None:
+                return
+
+            escalation = await session.scalar(
+                select(Escalation)
+                .where(
+                    Escalation.project_id == project_id,
+                    Escalation.session_id == session_id,
+                    Escalation.status.in_(("open", "searching", "missed")),
+                    Escalation.assignee_membership_id.is_not(None),
+                )
+                .with_for_update()
+            )
+            if escalation is None:
+                return
+
+            await enqueue_job(
+                session,
+                project_id=project_id,
+                queue="inbound_dialog",
+                kind="close_escalation_after_operator_idle",
+                payload={
+                    "account_id": escalation.account_id,
+                    "dialog_id": session_id,
+                    "escalation_id": escalation.id,
+                    "operator_message_id": chat_message.id,
+                    "assignee_membership_id": escalation.assignee_membership_id,
+                },
+                idempotency_key=f"escalation-operator-idle:{escalation.id}:{chat_message.id}",
+                correlation_id=chat_message.id,
+                available_at=datetime.now(UTC)
+                + timedelta(seconds=OPERATOR_REPLY_IDLE_TIMEOUT_SECONDS),
+            )
 
     @staticmethod
     async def _record_status(
@@ -289,6 +363,11 @@ class OutboxDelivery:
         session_id: str | None = None,
     ) -> None:
         message.status = status
+        log_extra = {"outbox_id": message.id, "status": status}
+        logging.getLogger(__name__).debug(
+            "Outbox delivery status recorded",
+            extra=log_extra,
+        )
         message.last_error = error[:2000] if error else None
         if remote_id is not None:
             message.remote_message_id = remote_id

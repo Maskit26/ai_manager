@@ -1457,10 +1457,12 @@ async def resolve_open_escalation(
     session: AsyncSession,
     *,
     account_id: str,
-    actor_user_id: str,
+    actor_user_id: str | None,
     escalation_id: str,
+    allow_owner_admin: bool = False,
+    system_actor: str | None = None,
 ) -> Escalation:
-    """Resolve an open escalation only for its currently assigned operator."""
+    """Resolve an open escalation for its assignee, an authorized admin, or a system task."""
     _require_transaction(session)
     await _lock_account(session, account_id)
     scope = (
@@ -1491,31 +1493,52 @@ async def resolve_open_escalation(
     )
     if escalation is None or escalation.status not in ("open", "searching", "missed"):
         raise MembershipError("Escalation is not open")
-    operator = await _require_active_operator(session, account_id=account_id, user_id=actor_user_id)
-    await _require_active_project_operator(
-        session,
-        account_id=account_id,
-        project_id=project_id,
-        membership_id=operator.id,
-    )
-    if escalation.assignee_membership_id != operator.id:
-        raise AuthorizationError("Only the assigned operator can resolve this escalation")
-    assignment = await session.scalar(
-        select(DialogOperatorAssignment)
-        .where(
-            DialogOperatorAssignment.account_id == account_id,
-            DialogOperatorAssignment.project_id == project_id,
-            DialogOperatorAssignment.session_id == session_id,
-            DialogOperatorAssignment.membership_id == operator.id,
+    if actor_user_id is None and system_actor is None:
+        raise AuthorizationError("An actor is required to resolve this escalation")
+
+    owner_admin = (
+        actor_user_id is not None
+        and allow_owner_admin
+        and await has_owner_admin_project_access(
+            session,
+            account_id=account_id,
+            project_id=project_id,
+            user_id=actor_user_id,
         )
-        .with_for_update()
     )
-    if assignment is None:
-        raise MembershipError("Open escalation assignment is inconsistent")
+    operator = None
+    if actor_user_id is not None and not owner_admin:
+        operator = await _require_active_operator(
+            session, account_id=account_id, user_id=actor_user_id
+        )
+        await _require_active_project_operator(
+            session,
+            account_id=account_id,
+            project_id=project_id,
+            membership_id=operator.id,
+        )
+        if escalation.assignee_membership_id != operator.id:
+            raise AuthorizationError("Only the assigned operator can resolve this escalation")
+
+    assignment = None
+    if escalation.assignee_membership_id is not None:
+        assignment = await session.scalar(
+            select(DialogOperatorAssignment)
+            .where(
+                DialogOperatorAssignment.account_id == account_id,
+                DialogOperatorAssignment.project_id == project_id,
+                DialogOperatorAssignment.session_id == session_id,
+                DialogOperatorAssignment.membership_id == escalation.assignee_membership_id,
+            )
+            .with_for_update()
+        )
+        if assignment is None:
+            raise MembershipError("Open escalation assignment is inconsistent")
 
     escalation.status = "resolved"
     escalation.assignee_membership_id = None
-    await session.delete(assignment)
+    if assignment is not None:
+        await session.delete(assignment)
     dialog.version += 1
     await session.flush()
     _audit(
@@ -1523,9 +1546,13 @@ async def resolve_open_escalation(
         account_id=account_id,
         project_id=project_id,
         actor_id=actor_user_id,
+        system_actor=system_actor,
         action="escalation.resolved",
         entity_type="escalation",
         entity_id=escalation.id,
-        diff={"user_id": operator.user_id, "status": "resolved"},
+        diff={
+            "user_id": operator.user_id if operator is not None else actor_user_id or "system",
+            "status": "resolved",
+        },
     )
     return escalation

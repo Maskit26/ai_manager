@@ -9,6 +9,9 @@ from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.models import DialogSession
 
+ESCALATION_CLOSING_TEXT = "Спасибо за обращение!"
+OPERATOR_REPLY_IDLE_TIMEOUT_SECONDS = 5 * 60
+
 
 async def handoff_dialog_to_operator(
     session: AsyncSession,

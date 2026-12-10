@@ -50,6 +50,7 @@ from ai_seller_core.persistence.authorization_service import (
     require_project_access,
     require_project_belongs_to_account,
 )
+from ai_seller_core.persistence.escalation_service import ESCALATION_CLOSING_TEXT
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.membership_service import (
     accept_escalation_offer,
@@ -694,7 +695,7 @@ async def finish_dialog_escalation(
         principal: DialogWriter,
         idempotency_key: IdempotencyKey,
 ) -> DialogEscalationFinishResponse:
-        closing_text = "Спасибо за обращение!"
+        closing_text = ESCALATION_CLOSING_TEXT
 
         async with session.begin():
             dialog = await _get_dialog(
@@ -726,6 +727,7 @@ async def finish_dialog_escalation(
                     account_id=principal.account_id,
                     actor_user_id=principal.user_id,
                     escalation_id=escalation_id,
+                    allow_owner_admin=True,
                 )
                 lease = await acquire_session_lease(
                     session,

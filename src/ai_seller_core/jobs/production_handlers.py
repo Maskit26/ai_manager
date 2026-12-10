@@ -17,6 +17,9 @@ from ai_seller_core.jobs.development_handlers import (
     IdentityMessageSanitizer,
 )
 from ai_seller_core.jobs.dialog_write_handler import build_dialog_write_handler
+from ai_seller_core.jobs.escalation_idle_timeout_handler import (
+    build_escalation_idle_timeout_handler,
+)
 from ai_seller_core.jobs.escalation_offer_handler import (
     build_escalation_accept_handler,
     build_escalation_offer_handler,
@@ -72,6 +75,11 @@ def build_production_handlers(
             session_factory=session_factory,
         ),
         "process_escalation_offer": build_escalation_offer_handler(
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            session_factory=session_factory,
+        ),
+        "close_escalation_after_operator_idle": build_escalation_idle_timeout_handler(
             worker_id=worker_id,
             lease_seconds=lease_seconds,
             session_factory=session_factory,

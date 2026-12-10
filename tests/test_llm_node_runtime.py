@@ -273,7 +273,13 @@ async def test_llm_result_rejects_unknown_outcome() -> None:
 
 
 @pytest.mark.anyio
-async def test_llm_result_rejects_unknown_extraction_key() -> None:
+async def test_llm_result_rejects_unknown_extraction_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(
+        "DEBUG",
+        logger="ai_seller_core.dialog.llm_node_executor",
+    )
     provider = _Provider(
         json.dumps(
             {
@@ -289,7 +295,10 @@ async def test_llm_result_rejects_unknown_extraction_key() -> None:
     )
     executor = ProviderLLMNodeExecutor(provider)
 
-    with pytest.raises(LLMNodeExecutionError, match="Unknown extracted values"):
+    with pytest.raises(
+        LLMNodeExecutionError,
+        match="Unknown extracted values",
+    ) as exc_info:
         await executor.execute(
             node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
             scenario_id="recommend",
@@ -298,6 +307,12 @@ async def test_llm_result_rejects_unknown_extraction_key() -> None:
             variables={},
             project_currency="RUB",
         )
+
+    assert "secret" not in str(exc_info.value)
+    assert "must-not-persist" not in str(exc_info.value)
+    assert "LLM provider returned a turn" in caplog.text
+    assert "secret" not in caplog.text
+    assert "must-not-persist" not in caplog.text
 
 
 @pytest.mark.anyio

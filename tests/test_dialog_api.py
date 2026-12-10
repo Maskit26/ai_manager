@@ -567,9 +567,9 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 )
 
             current_principal[0] = Principal(
-                user_id=operator_user_id,
+                user_id=principal_user_id,
                 account_id=account_id,
-                role=AccountRole.OPERATOR,
+                role=AccountRole.ADMIN,
                 scopes=frozenset({"dialogs:read", "dialogs:write"}),
             )
             async with AsyncClient(
@@ -637,6 +637,227 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 )
                 assert unauthorized_operation_status.status_code == 404
             current_principal[0] = principal
+
+            async with session_factory() as session, session.begin():
+                timeout_escalation = await handoff_dialog_to_operator(
+                    session,
+                    account_id=account_id,
+                    project_id=project_id,
+                    session_id=dialog_id,
+                    reason="operator_requested",
+                    summary="The customer requested an operator.",
+                    occurred_at=datetime.now(UTC),
+                )
+                timeout_escalation.assignee_membership_id = operator_membership_id
+                timeout_escalation.offer_accepted_at = datetime.now(UTC)
+                session.add(
+                    DialogOperatorAssignment(
+                        session_id=dialog_id,
+                        account_id=account_id,
+                        project_id=project_id,
+                        membership_id=operator_membership_id,
+                    )
+                )
+                timeout_escalation_id = timeout_escalation.id
+
+            current_principal[0] = Principal(
+                user_id=operator_user_id,
+                account_id=account_id,
+                role=AccountRole.OPERATOR,
+                scopes=frozenset({"dialogs:read", "dialogs:write"}),
+            )
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as operator_client:
+                operator_reply = await operator_client.post(
+                    f"/api/v1/dialogs/{dialog_id}/messages",
+                    json={"text": "Operator reply"},
+                    headers={"Idempotency-Key": "operator-idle-reply-1"},
+                )
+            assert operator_reply.status_code == 202
+            await run_worker("inbound_dialog", operation_id=operator_reply.json()["job_id"])
+            async with session_factory() as session:
+                operator_message_row = await session.scalar(
+                    select(ChatMessage).where(
+                        ChatMessage.session_id == dialog_id,
+                        ChatMessage.role == "operator",
+                        ChatMessage.content["text"].astext == "Operator reply",
+                    )
+                )
+                assert operator_message_row is not None
+                operator_outbox = await session.scalar(
+                    select(OutboxMessage).where(
+                        OutboxMessage.chat_message_id == operator_message_row.id
+                    )
+                )
+                assert operator_outbox is not None
+                operator_delivery_job = await session.scalar(
+                    select(BackgroundJob).where(
+                        BackgroundJob.kind == "deliver_outbox_message",
+                        BackgroundJob.payload["outbox_id"].astext
+                        == operator_outbox.id,
+                    )
+                )
+                assert operator_delivery_job is not None
+                operator_delivery_job_id = operator_delivery_job.id
+            await run_worker(
+                "outbound_delivery", operation_id=operator_delivery_job_id
+            )
+
+            async with session_factory() as session, session.begin():
+                timeout_jobs = (
+                    await session.scalars(
+                        select(BackgroundJob).where(
+                            BackgroundJob.kind == "close_escalation_after_operator_idle"
+                        )
+                    )
+                ).all()
+                first_timeout_job = next(
+                    job
+                    for job in timeout_jobs
+                    if job.payload.get("escalation_id") == timeout_escalation_id
+                )
+                timeout_delay_seconds = (
+                    first_timeout_job.available_at - first_timeout_job.created_at
+                ).total_seconds()
+                assert 295 <= timeout_delay_seconds <= 305
+                first_timeout_job_id = first_timeout_job.id
+                first_timeout_job.available_at = datetime.now(UTC)
+                session.add(
+                    ChatMessage(
+                        project_id=project_id,
+                        session_id=dialog_id,
+                        channel_id=channel_id,
+                        role="user",
+                        content={"text": "Customer replied"},
+                        created_at=datetime.now(UTC),
+                    )
+                )
+            await run_worker("inbound_dialog", operation_id=first_timeout_job_id)
+
+            async with session_factory() as session:
+                still_open = await session.scalar(
+                    select(Escalation).where(Escalation.id == timeout_escalation_id)
+                )
+                assert still_open is not None and still_open.status == "open"
+
+            current_principal[0] = Principal(
+                user_id=operator_user_id,
+                account_id=account_id,
+                role=AccountRole.OPERATOR,
+                scopes=frozenset({"dialogs:read", "dialogs:write"}),
+            )
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as operator_client:
+                second_operator_reply = await operator_client.post(
+                    f"/api/v1/dialogs/{dialog_id}/messages",
+                    json={"text": "Operator replied again"},
+                    headers={"Idempotency-Key": "operator-idle-reply-2"},
+                )
+            assert second_operator_reply.status_code == 202
+            await run_worker(
+                "inbound_dialog",
+                operation_id=second_operator_reply.json()["job_id"],
+            )
+            async with session_factory() as session:
+                second_operator_message_row = await session.scalar(
+                    select(ChatMessage).where(
+                        ChatMessage.session_id == dialog_id,
+                        ChatMessage.role == "operator",
+                        ChatMessage.content["text"].astext
+                        == "Operator replied again",
+                    )
+                )
+                assert second_operator_message_row is not None
+                second_operator_outbox = await session.scalar(
+                    select(OutboxMessage).where(
+                        OutboxMessage.chat_message_id
+                        == second_operator_message_row.id
+                    )
+                )
+                assert second_operator_outbox is not None
+                second_operator_delivery_job = await session.scalar(
+                    select(BackgroundJob).where(
+                        BackgroundJob.kind == "deliver_outbox_message",
+                        BackgroundJob.payload["outbox_id"].astext
+                        == second_operator_outbox.id,
+                    )
+                )
+                assert second_operator_delivery_job is not None
+                second_operator_delivery_job_id = second_operator_delivery_job.id
+            await run_worker(
+                "outbound_delivery",
+                operation_id=second_operator_delivery_job_id,
+            )
+
+            async with session_factory() as session, session.begin():
+                timeout_jobs = (
+                    await session.scalars(
+                        select(BackgroundJob).where(
+                            BackgroundJob.kind == "close_escalation_after_operator_idle"
+                        )
+                    )
+                ).all()
+                second_timeout_job = next(
+                    job
+                    for job in timeout_jobs
+                    if job.payload.get("escalation_id") == timeout_escalation_id
+                    and job.id != first_timeout_job_id
+                )
+                second_timeout_job_id = second_timeout_job.id
+                second_timeout_job.available_at = datetime.now(UTC)
+            await run_worker("inbound_dialog", operation_id=second_timeout_job_id)
+            async with session_factory() as session:
+                automatic_outbox = await session.scalar(
+                    select(OutboxMessage).where(
+                        OutboxMessage.idempotency_key
+                        == f"escalation-auto-finish:{timeout_escalation_id}"
+                    )
+                )
+                assert automatic_outbox is not None
+                automatic_delivery_job = await session.scalar(
+                    select(BackgroundJob).where(
+                        BackgroundJob.kind == "deliver_outbox_message",
+                        BackgroundJob.payload["outbox_id"].astext
+                        == automatic_outbox.id,
+                    )
+                )
+                assert automatic_delivery_job is not None
+                automatic_delivery_job_id = automatic_delivery_job.id
+            await run_worker(
+                "outbound_delivery", operation_id=automatic_delivery_job_id
+            )
+
+            current_principal[0] = principal
+            async with session_factory() as session:
+                automatically_closed = await session.scalar(
+                    select(Escalation).where(Escalation.id == timeout_escalation_id)
+                )
+                dialog = await session.scalar(
+                    select(DialogSession).where(DialogSession.id == dialog_id)
+                )
+                automatic_message = await session.scalar(
+                    select(ChatMessage).where(
+                        ChatMessage.session_id == dialog_id,
+                        ChatMessage.role == "system",
+                        ChatMessage.content["text"].astext == "Спасибо за обращение!",
+                    )
+                )
+                automatic_outbox = await session.scalar(
+                    select(OutboxMessage).where(
+                        OutboxMessage.idempotency_key
+                        == f"escalation-auto-finish:{timeout_escalation_id}"
+                    )
+                )
+                assert automatically_closed is not None
+                assert automatically_closed.status == "resolved"
+                assert dialog is not None and not dialog.automation_paused
+                assert automatic_message is not None
+                assert automatic_outbox is not None
+                assert automatic_outbox.status == "delivered"
         finally:
             await engine.dispose()
             async with admin_engine.begin() as connection:

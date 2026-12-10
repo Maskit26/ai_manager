@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -280,6 +281,17 @@ def build_inbound_event_handler(
                         after_missed_action=response_settings.after_missed_action,
                         correlation_id=event.correlation_id,
                     )
+                logging.getLogger(__name__).debug(
+                    "Dialog turn ready for commit",
+                    extra={
+                        "inbox_event_id": inbox_event_id,
+                        "correlation_id": event.correlation_id,
+                        "session_id": context.session_id,
+                        "outbound_count": len(outbound),
+                        "outbox_count": len(outbox),
+                        "handoff": result.handoff_reason is not None,
+                    },
+                )
                 await commit_turn(
                     db,
                     lease=context.lease,
@@ -308,6 +320,15 @@ def build_inbound_event_handler(
                 reason="commit_failed",
             )
             raise
+        logging.getLogger(__name__).debug(
+            "Dialog turn committed",
+            extra={
+                "inbox_event_id": inbox_event_id,
+                "correlation_id": correlation_id,
+                "session_id": context.session_id,
+                "status": "processed",
+            },
+        )
 
     return process
 

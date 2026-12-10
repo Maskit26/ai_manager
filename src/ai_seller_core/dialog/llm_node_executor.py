@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -144,12 +145,21 @@ class ProviderLLMNodeExecutor:
                 messages=model_messages,
                 tools=available_tools,
             )
+            logging.getLogger(__name__).debug(
+                "LLM provider returned a turn",
+                extra={
+                    "scenario_id": scenario_id,
+                    "node_id": node.id,
+                    "model_id": model_id,
+                    "has_text": bool(turn.text),
+                    "tool_call_count": len(turn.tool_calls),
+                },
+            )
             if not turn.tool_calls:
                 break
             if self._tools is None:
-                unknown = ", ".join(sorted({call.name for call in turn.tool_calls}))
                 raise LLMNodeExecutionError(
-                    f"LLM node requested unsupported tool call(s): {unknown}"
+                    "LLM node requested unsupported tool call(s)"
                 )
             if round_number == self._max_tool_rounds:
                 raise LLMNodeExecutionError(
@@ -220,9 +230,7 @@ def parse_llm_node_execution(
     }
     unknown_keys = set(raw) - allowed_keys
     if unknown_keys:
-        raise LLMNodeExecutionError(
-            f"LLM node response contains unknown keys: {sorted(unknown_keys)}"
-        )
+        raise LLMNodeExecutionError("LLM node response contains unknown keys")
 
     stage_complete = raw.get("stage_complete")
     if not isinstance(stage_complete, bool):
@@ -237,13 +245,13 @@ def parse_llm_node_execution(
     declared_fields = {field.key: field for field in node.extraction_schema}
     unknown_extractions = set(extracted_raw) - set(declared_fields)
     if unknown_extractions:
-        raise LLMNodeExecutionError(f"Unknown extracted values: {sorted(unknown_extractions)}")
+        raise LLMNodeExecutionError("Unknown extracted values in LLM node response")
     commercial_keys = sorted(
         key for key in extracted_raw if key.casefold() in FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS
     )
     if commercial_keys:
         raise LLMNodeExecutionError(
-            f"Commercial facts must come from authoritative tools: {commercial_keys}"
+            "LLM node response contains unsupported commercial extractions"
         )
     extracted = {
         key: _validate_extracted_value(value, declared_fields[key].type)
@@ -265,7 +273,9 @@ def parse_llm_node_execution(
     declared_outcomes = {item.id for item in node.outcomes}
     if stage_complete:
         if not isinstance(outcome, str) or outcome not in declared_outcomes:
-            raise LLMNodeExecutionError(f"Completed LLM node selected unknown outcome {outcome!r}")
+            raise LLMNodeExecutionError(
+                "Completed LLM node selected an unknown outcome"
+            )
         if missing_required:
             raise LLMNodeExecutionError(
                 f"Completed LLM node is missing required values: {missing_required}"

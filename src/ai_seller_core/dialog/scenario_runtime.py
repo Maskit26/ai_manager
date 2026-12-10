@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import random
 from math import isfinite, sqrt
 from typing import TypedDict
@@ -130,7 +131,15 @@ class ScenarioRuntime:
                 },
                 config={"recursion_limit": 66},
             )
-        except LLMNodeExecutionError:
+        except LLMNodeExecutionError as exc:
+            logging.getLogger(__name__).warning(
+                "LLM node response rejected; handing off to operator",
+                extra={
+                    "scenario_id": scenario.id,
+                    "error_reason": str(exc),
+                    "handoff_reason": f"invalid_llm_result:{scenario.id}",
+                },
+            )
             return DialogRuntimeResult(handoff_reason=f"invalid_llm_result:{scenario.id}")
         outbound_texts = tuple(result.get("outbound_texts", []))
         if not outbound_texts:
@@ -273,7 +282,7 @@ def _build_node(
                 declared_outcomes = {outcome.id for outcome in node.outcomes}
                 if execution.outcome not in declared_outcomes:
                     raise LLMNodeExecutionError(
-                        f"LLM node selected unknown outcome {execution.outcome!r}"
+                        "LLM node selected an unknown outcome"
                     )
             elif execution.outcome is not None:
                 raise LLMNodeExecutionError("Incomplete LLM node must not select an outcome")
