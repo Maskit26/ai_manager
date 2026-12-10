@@ -68,7 +68,7 @@ def test_logging_settings_are_shared_by_api_and_worker() -> None:
         _restore_logging(root_logger, root_handlers, root_level, named_logger_state)
 
 
-def test_json_logging_redacts_secrets_and_omits_unapproved_extras() -> None:
+def test_json_logging_redacts_secrets_and_includes_safe_diagnostic_extras() -> None:
     root_logger = logging.getLogger()
     root_handlers = root_logger.handlers[:]
     root_level = root_logger.level
@@ -103,6 +103,21 @@ def test_json_logging_redacts_secrets_and_omits_unapproved_extras() -> None:
                         "queue": "inbound_dialog",
                         "kind": "process_event",
                         "payload": "private-payload",
+                        "inbox_event_id": "inbox-456",
+                        "session_id": "session-789",
+                        "outbound_count": 1,
+                        "outbox_count": 1,
+                        "handoff": False,
+                        "status": "delivered",
+                        "outbox_id": "outbox-321",
+                        "error_type": "DeliveryError",
+                        "scenario_id": "scenario-1",
+                        "node_id": "llm-1",
+                        "model_id": "test-model",
+                        "has_text": True,
+                        "tool_call_count": 0,
+                        "error_reason": "invalid_json",
+                        "handoff_reason": "invalid_llm_result:scenario-1",
                     },
                 )
 
@@ -112,6 +127,21 @@ def test_json_logging_redacts_secrets_and_omits_unapproved_extras() -> None:
         assert record["job_id"] == "job-123"
         assert record["queue"] == "inbound_dialog"
         assert record["kind"] == "process_event"
+        assert record["inbox_event_id"] == "inbox-456"
+        assert record["session_id"] == "session-789"
+        assert record["outbound_count"] == 1
+        assert record["outbox_count"] == 1
+        assert record["handoff"] is False
+        assert record["status"] == "delivered"
+        assert record["outbox_id"] == "outbox-321"
+        assert record["error_type"] == "DeliveryError"
+        assert record["scenario_id"] == "scenario-1"
+        assert record["node_id"] == "llm-1"
+        assert record["model_id"] == "test-model"
+        assert record["has_text"] is True
+        assert record["tool_call_count"] == 0
+        assert record["error_reason"] == "invalid_json"
+        assert record["handoff_reason"] == "invalid_llm_result:scenario-1"
         assert "qdrant-secret" not in rendered
         assert "standalone-secret" not in rendered
         assert "private-payload" not in rendered

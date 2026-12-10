@@ -8,7 +8,27 @@ from typing import Any, Literal
 from ai_seller_core.core.config import Settings
 from ai_seller_core.core.redaction import redact_personal_data
 
-_CONTEXT_FIELDS = ("queue", "job_id", "kind", "correlation_id")
+_CONTEXT_FIELDS = (
+    "queue",
+    "job_id",
+    "kind",
+    "correlation_id",
+    "inbox_event_id",
+    "session_id",
+    "outbound_count",
+    "outbox_count",
+    "handoff",
+    "status",
+    "outbox_id",
+    "error_type",
+    "scenario_id",
+    "node_id",
+    "model_id",
+    "has_text",
+    "tool_call_count",
+    "error_reason",
+    "handoff_reason",
+)
 _SECRET_ENV_NAME = re.compile(
     r"(?i)(?:PASSWORD|PASSWD|TOKEN|API[_-]?KEY|SECRET|CREDENTIAL|PRIVATE[_-]?KEY|DATABASE_URL)"
 )
@@ -64,7 +84,12 @@ class _BaseFormatter(logging.Formatter):
         for name in _CONTEXT_FIELDS:
             value = getattr(record, name, None)
             if value is not None:
-                fields[name] = self.redact(str(value))
+                if isinstance(value, str):
+                    fields[name] = self.redact(value)
+                elif isinstance(value, (int, float, bool)):
+                    fields[name] = value
+                else:
+                    fields[name] = self.redact(str(value))
         if record.exc_info:
             fields["exception"] = self.redact(self.formatException(record.exc_info))
         return fields
