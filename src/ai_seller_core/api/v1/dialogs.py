@@ -112,6 +112,7 @@ async def _get_dialog(
     principal: DialogReader | DialogWriter,
     dialog_id: str,
     required_scope: str,
+    allow_project_members: bool = False,
 ) -> DialogSession:
     project_id = await session.scalar(
         select(DialogSession.project_id).where(DialogSession.id == dialog_id)
@@ -124,6 +125,7 @@ async def _get_dialog(
         project_id=project_id,
         session_id=dialog_id,
         required_scopes=(required_scope,),
+        allow_project_members=allow_project_members,
     )
 
 
@@ -419,6 +421,7 @@ async def _submit_dialog_write(
             principal=principal,
             dialog_id=dialog_id,
             required_scope="dialogs:write",
+            allow_project_members=True,
         )
         if dialog.state != "active":
             raise HTTPException(
@@ -469,6 +472,7 @@ async def accept_dialog_escalation(
             principal=principal,
             dialog_id=dialog_id,
             required_scope="dialogs:write",
+            allow_project_members=True,
         )
         if dialog.state != "active":
             raise HTTPException(
@@ -703,6 +707,7 @@ async def finish_dialog_escalation(
                 principal=principal,
                 dialog_id=dialog_id,
                 required_scope="dialogs:write",
+                allow_project_members=True,
             )
             if dialog.state != "active":
                 raise HTTPException(
@@ -728,6 +733,7 @@ async def finish_dialog_escalation(
                     actor_user_id=principal.user_id,
                     escalation_id=escalation_id,
                     allow_owner_admin=True,
+                    allow_project_operators=True,
                 )
                 lease = await acquire_session_lease(
                     session,

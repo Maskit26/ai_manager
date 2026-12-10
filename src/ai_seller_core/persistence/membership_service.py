@@ -19,10 +19,11 @@ from ai_seller_core.persistence.access_policy import (
 )
 from ai_seller_core.persistence.application_models import AuditLog, Escalation
 from ai_seller_core.persistence.authorization_service import (
-    has_assigned_dialog_access as _has_assigned_dialog_access,
+    _has_active_project_operator_access,
+    require_project_belongs_to_account,
 )
 from ai_seller_core.persistence.authorization_service import (
-    require_project_belongs_to_account,
+    has_assigned_dialog_access as _has_assigned_dialog_access,
 )
 from ai_seller_core.persistence.identity_service import (
     IdentityConflictError,
@@ -583,19 +584,12 @@ async def has_active_project_operator_access(
 ) -> bool:
     """True only when the user is an active operator and the assignment to the project is active."""
     _require_transaction(session)
-    row = await session.scalar(
-        select(ProjectOperator.id)
-        .join(AccountMembership, AccountMembership.id == ProjectOperator.membership_id)
-        .where(
-            ProjectOperator.account_id == account_id,
-            ProjectOperator.project_id == project_id,
-            ProjectOperator.status == AccessStatus.ACTIVE.value,
-            AccountMembership.user_id == user_id,
-            AccountMembership.role == AccountRole.OPERATOR.value,
-            AccountMembership.status == AccessStatus.ACTIVE.value,
-        )
+    return await _has_active_project_operator_access(
+        session,
+        account_id=account_id,
+        project_id=project_id,
+        user_id=user_id,
     )
-    return row is not None
 
 
 async def has_owner_admin_project_access(
@@ -1460,6 +1454,7 @@ async def resolve_open_escalation(
     actor_user_id: str | None,
     escalation_id: str,
     allow_owner_admin: bool = False,
+    allow_project_operators: bool = False,
     system_actor: str | None = None,
 ) -> Escalation:
     """Resolve an open escalation for its assignee, an authorized admin, or a system task."""
@@ -1517,7 +1512,10 @@ async def resolve_open_escalation(
             project_id=project_id,
             membership_id=operator.id,
         )
-        if escalation.assignee_membership_id != operator.id:
+        if (
+            not allow_project_operators
+            and escalation.assignee_membership_id != operator.id
+        ):
             raise AuthorizationError("Only the assigned operator can resolve this escalation")
 
     assignment = None

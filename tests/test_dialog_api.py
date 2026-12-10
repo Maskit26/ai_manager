@@ -519,14 +519,26 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                     ) == "failed"
             operator_user_id = str(uuid4())
             operator_membership_id = str(uuid4())
+            project_member_user_id = str(uuid4())
+            project_member_membership_id = str(uuid4())
             async with session_factory() as session, session.begin():
                 session.add(User(id=operator_user_id))
+                session.add(User(id=project_member_user_id))
                 await session.flush()
                 session.add(
                     AccountMembership(
                         id=operator_membership_id,
                         account_id=account_id,
                         user_id=operator_user_id,
+                        role="operator",
+                        status="active",
+                    )
+                )
+                session.add(
+                    AccountMembership(
+                        id=project_member_membership_id,
+                        account_id=account_id,
+                        user_id=project_member_user_id,
                         role="operator",
                         status="active",
                     )
@@ -538,6 +550,15 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                         account_id=account_id,
                         project_id=project_id,
                         membership_id=operator_membership_id,
+                        status="active",
+                    )
+                )
+                session.add(
+                    ProjectOperator(
+                        id=str(uuid4()),
+                        account_id=account_id,
+                        project_id=project_id,
+                        membership_id=project_member_membership_id,
                         status="active",
                     )
                 )
@@ -567,9 +588,25 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 )
 
             current_principal[0] = Principal(
-                user_id=principal_user_id,
+                user_id=str(uuid4()),
                 account_id=account_id,
-                role=AccountRole.ADMIN,
+                role=AccountRole.OPERATOR,
+                scopes=frozenset({"dialogs:read", "dialogs:write"}),
+            )
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as outsider_client:
+                outsider_resolve = await outsider_client.post(
+                    f"/api/v1/dialogs/{dialog_id}/escalation/resolve",
+                    headers={"Idempotency-Key": "escalation-finish-outsider-1"},
+                )
+            assert outsider_resolve.status_code == 403
+
+            current_principal[0] = Principal(
+                user_id=project_member_user_id,
+                account_id=account_id,
+                role=AccountRole.OPERATOR,
                 scopes=frozenset({"dialogs:read", "dialogs:write"}),
             )
             async with AsyncClient(
@@ -580,6 +617,12 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                     f"/api/v1/dialogs/{dialog_id}/escalation/resolve",
                     headers={"Idempotency-Key": "escalation-finish-1"},
                 )
+            current_principal[0] = Principal(
+                user_id=principal_user_id,
+                account_id=account_id,
+                role=AccountRole.ADMIN,
+                scopes=frozenset({"dialogs:read", "dialogs:write"}),
+            )
             assert finished.status_code == 202
             operation_id = finished.json()["operation_id"]
             await run_worker("outbound_delivery", operation_id=operation_id)

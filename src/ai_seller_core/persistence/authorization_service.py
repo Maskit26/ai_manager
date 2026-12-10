@@ -85,6 +85,30 @@ async def has_assigned_dialog_access(
     return assignment_id is not None
 
 
+async def _has_active_project_operator_access(
+    session: AsyncSession,
+    *,
+    account_id: str,
+    project_id: str,
+    user_id: str,
+) -> bool:
+    if not session.in_transaction():
+        raise RuntimeError("Authorization checks require an active database transaction")
+    membership_id = await session.scalar(
+        select(ProjectOperator.membership_id)
+        .join(AccountMembership, AccountMembership.id == ProjectOperator.membership_id)
+        .where(
+            ProjectOperator.account_id == account_id,
+            ProjectOperator.project_id == project_id,
+            ProjectOperator.status == "active",
+            AccountMembership.user_id == user_id,
+            AccountMembership.role == AccountRole.OPERATOR.value,
+            AccountMembership.status == "active",
+        )
+    )
+    return membership_id is not None
+
+
 async def require_dialog_access(
     session: AsyncSession,
     principal: Principal,
@@ -92,6 +116,7 @@ async def require_dialog_access(
     project_id: str,
     session_id: str,
     required_scopes: Iterable[str] = (),
+    allow_project_members: bool = False,
 ) -> DialogSession:
     require_scopes(principal, required_scopes)
     await require_project_belongs_to_account(
@@ -106,6 +131,17 @@ async def require_dialog_access(
     if dialog is None:
         raise LookupError("Dialog session not found")
     if can_access_project(principal.role, ProjectPermission.READ):
+        return dialog
+    if (
+        principal.role == AccountRole.OPERATOR
+        and allow_project_members
+        and await _has_active_project_operator_access(
+            session,
+            account_id=principal.account_id,
+            project_id=project_id,
+            user_id=principal.user_id,
+        )
+    ):
         return dialog
     if principal.role == AccountRole.OPERATOR and await has_assigned_dialog_access(
         session,

@@ -715,6 +715,58 @@ def test_dialog_operator_access_and_assignment_are_account_scoped() -> None:
                     project_id=project.id,
                     session_id=second_dialog.id,
                 )
+            project_member_dialog = await require_dialog_access(
+                session,
+                operator_principal,
+                project_id=project.id,
+                session_id=second_dialog.id,
+                allow_project_members=True,
+            )
+            assert project_member_dialog.id == second_dialog.id
+
+            other_project_operator = await provision_user(
+                session, identity_provider=PROVIDER, external_user_id=str(uuid4())
+            )
+            await add_member(
+                session,
+                account_id=seed.account_id,
+                actor_user_id=seed.owner_id,
+                target_user_id=other_project_operator.id,
+                role=OPERATOR,
+            )
+            other_project, other_project_dialog = await _add_dialog(
+                session, seed.account_id
+            )
+            await assign_operator_to_project(
+                session,
+                account_id=seed.account_id,
+                actor_user_id=seed.owner_id,
+                project_id=other_project.id,
+                target_user_id=other_project_operator.id,
+            )
+            other_project_principal = Principal(
+                user_id=other_project_operator.id,
+                account_id=seed.account_id,
+                role=AccountRole.OPERATOR,
+                scopes=frozenset({"dialogs:read"}),
+            )
+            assert (
+                await require_dialog_access(
+                    session,
+                    other_project_principal,
+                    project_id=other_project.id,
+                    session_id=other_project_dialog.id,
+                    allow_project_members=True,
+                )
+            ).id == other_project_dialog.id
+            with pytest.raises(AuthorizationError, match="dialog"):
+                await require_dialog_access(
+                    session,
+                    other_project_principal,
+                    project_id=project.id,
+                    session_id=first_dialog.id,
+                    allow_project_members=True,
+                )
             with pytest.raises(LookupError, match="Project not found"):
                 await require_dialog_access(
                     session,
@@ -945,6 +997,31 @@ def test_open_escalation_route_claim_release_and_resolution() -> None:
                 await session.scalar(select(func.count()).select_from(DialogOperatorAssignment))
                 == 0
             )
+
+            _, unassigned_dialog = await _add_dialog(
+                session, seed.account_id, project=project
+            )
+            unassigned_escalation = await _add_open_escalation(
+                session,
+                account_id=seed.account_id,
+                project_id=project.id,
+                session_id=unassigned_dialog.id,
+            )
+            with pytest.raises(AuthorizationError, match="assigned"):
+                await resolve_open_escalation(
+                    session,
+                    account_id=seed.account_id,
+                    actor_user_id=seed.operator_id,
+                    escalation_id=unassigned_escalation.id,
+                )
+            resolved = await resolve_open_escalation(
+                session,
+                account_id=seed.account_id,
+                actor_user_id=seed.operator_id,
+                escalation_id=unassigned_escalation.id,
+                allow_project_operators=True,
+            )
+            assert resolved.status == "resolved"
 
     _run_in_schema(scenario)
 
