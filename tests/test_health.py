@@ -23,7 +23,7 @@ def test_health_endpoint_returns_ok() -> None:
     assert response.json() == {"status": "ok"}
 
 
-def test_readiness_returns_service_unavailable_when_qdrant_is_not_configured(
+def test_readiness_succeeds_when_qdrant_is_not_configured(
     monkeypatch,
 ) -> None:
     async def postgresql_ok() -> str:
@@ -48,9 +48,9 @@ def test_readiness_returns_service_unavailable_when_qdrant_is_not_configured(
             return await client.get("/ready")
 
     response = asyncio.run(request_readiness())
-    assert response.status_code == 503
+    assert response.status_code == 200
     assert response.json() == {
-        "status": "not_ready",
+        "status": "ready",
         "checks": {"postgresql": "ok", "qdrant": "not_configured"},
     }
 

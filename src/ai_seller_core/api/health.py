@@ -69,7 +69,10 @@ async def readiness(request: Request, response: Response) -> dict[str, object]:
         "postgresql": await _check_postgresql(),
         "qdrant": await _check_qdrant(request, settings),
     }
-    is_ready = all(status == "ok" for status in checks.values())
+    is_ready = (
+        checks["postgresql"] == "ok"
+        and checks["qdrant"] in {"ok", "not_configured"}
+    )
     if not is_ready:
         response.status_code = 503
     return {

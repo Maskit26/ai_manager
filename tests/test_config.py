@@ -159,14 +159,17 @@ def test_standalone_secret_cannot_be_configured_when_mode_is_disabled() -> None:
 @pytest.mark.parametrize(
     ("overrides", "missing_setting"),
     [
-        ({"app_env": "production", "secret_encryption_key": "test-key"}, "QDRANT_URL"),
+        (
+            {"app_env": "production", "secret_encryption_key": "test-key"},
+            "JWT_PUBLIC_KEYS",
+        ),
         (
             {"app_env": "staging", "qdrant_url": "https://qdrant.example.com"},
             "SECRET_ENCRYPTION_KEY",
         ),
     ],
 )
-def test_production_profiles_require_qdrant_and_encryption_key(
+def test_deployment_profiles_require_auth_and_encryption_settings(
     overrides: dict[str, object],
     missing_setting: str,
 ) -> None:
@@ -177,7 +180,6 @@ def test_production_profiles_require_qdrant_and_encryption_key(
 def test_production_profile_accepts_required_configuration() -> None:
     settings = make_settings(
         app_env="production",
-        qdrant_url="https://qdrant.example.com",
         secret_encryption_key="secret-key",
         jwt_private_key="private-key",
         jwt_active_kid="issuer-2026",
@@ -189,6 +191,7 @@ def test_production_profile_accepts_required_configuration() -> None:
 
     assert isinstance(settings.database_url, SecretStr)
     assert isinstance(settings.secret_encryption_key, SecretStr)
+    assert settings.qdrant_url is None
     assert str(settings.database_url) == "**********"
 
 

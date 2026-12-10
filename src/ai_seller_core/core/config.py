@@ -219,8 +219,6 @@ class Settings(BaseSettings):
             raise ValueError("JWT_STANDALONE_SECRET requires JWT_STANDALONE_ENABLED")
 
         if self.app_env in {"staging", "production"}:
-            if self.qdrant_url is None:
-                raise ValueError(f"QDRANT_URL is required for the {self.app_env} profile")
             if self.secret_encryption_key is None:
                 raise ValueError(
                     f"SECRET_ENCRYPTION_KEY is required for the {self.app_env} profile"
