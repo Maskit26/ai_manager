@@ -1023,6 +1023,29 @@ def test_open_escalation_route_claim_release_and_resolution() -> None:
             )
             assert resolved.status == "resolved"
 
+            _, owner_dialog = await _add_dialog(
+                session, seed.account_id, project=project
+            )
+            inconsistent_escalation = await _add_open_escalation(
+                session,
+                account_id=seed.account_id,
+                project_id=project.id,
+                session_id=owner_dialog.id,
+            )
+            inconsistent_escalation.assignee_membership_id = memberships[
+                seed.operator_id
+            ].id
+            await session.flush()
+            owner_resolved = await resolve_open_escalation(
+                session,
+                account_id=seed.account_id,
+                actor_user_id=seed.owner_id,
+                escalation_id=inconsistent_escalation.id,
+                allow_owner_admin=True,
+            )
+            assert owner_resolved.status == "resolved"
+            assert owner_resolved.assignee_membership_id is None
+
     _run_in_schema(scenario)
 
 

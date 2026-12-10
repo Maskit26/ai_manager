@@ -1518,20 +1518,26 @@ async def resolve_open_escalation(
         ):
             raise AuthorizationError("Only the assigned operator can resolve this escalation")
 
-    assignment = None
-    if escalation.assignee_membership_id is not None:
-        assignment = await session.scalar(
-            select(DialogOperatorAssignment)
-            .where(
-                DialogOperatorAssignment.account_id == account_id,
-                DialogOperatorAssignment.project_id == project_id,
-                DialogOperatorAssignment.session_id == session_id,
-                DialogOperatorAssignment.membership_id == escalation.assignee_membership_id,
-            )
-            .with_for_update()
+    assignment = await session.scalar(
+        select(DialogOperatorAssignment)
+        .where(
+            DialogOperatorAssignment.account_id == account_id,
+            DialogOperatorAssignment.project_id == project_id,
+            DialogOperatorAssignment.session_id == session_id,
         )
-        if assignment is None:
-            raise MembershipError("Open escalation assignment is inconsistent")
+        .with_for_update()
+    )
+    assignment_matches_escalation = (
+        assignment is None and escalation.assignee_membership_id is None
+    ) or (
+        assignment is not None
+        and assignment.membership_id == escalation.assignee_membership_id
+    )
+    can_recover_assignment = owner_admin or (
+        allow_project_operators and operator is not None
+    )
+    if not assignment_matches_escalation and not can_recover_assignment:
+        raise MembershipError("Open escalation assignment is inconsistent")
 
     escalation.status = "resolved"
     escalation.assignee_membership_id = None
