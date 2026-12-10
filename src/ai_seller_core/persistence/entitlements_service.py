@@ -74,6 +74,7 @@ class EntitlementConsistencyError(RuntimeError):
 class EntitlementSnapshot:
     account_id: str
     subscription_status: str | None
+    current_period_start: datetime | None
     current_period_end: datetime | None
     grace_until: datetime | None
     features: dict[str, bool]
@@ -179,6 +180,7 @@ def _snapshot_from_row(row: AccountEntitlement) -> EntitlementSnapshot:
     return EntitlementSnapshot(
         account_id=row.account_id,
         subscription_status=raw.get("subscription_status"),
+        current_period_start=_datetime_from_snapshot(raw.get("current_period_start")),
         current_period_end=_datetime_from_snapshot(raw.get("current_period_end")),
         grace_until=_datetime_from_snapshot(raw.get("grace_until")),
         features=features,
@@ -326,6 +328,11 @@ async def get_entitlements(
             expires_at = min(expires_at, pending_start)
     snapshot = {
         "subscription_status": subscription.status if subscription is not None else None,
+        "current_period_start": (
+            _utc(subscription.current_period_start).isoformat()
+            if subscription is not None
+            else None
+        ),
         "current_period_end": (
             _utc(subscription.current_period_end).isoformat()
             if subscription is not None and subscription.current_period_end is not None

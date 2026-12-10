@@ -18,6 +18,7 @@ from ai_seller_core.persistence.models import (
     AgentDraft,
     AgentRelease,
     DialogSession,
+    LlmModel,
     Project,
 )
 from ai_seller_core.scenarios.config import (
@@ -108,6 +109,116 @@ def _canonicalize_config(config: dict[str, Any]) -> dict[str, Any]:
         raise AgentConfigValidationError(str(exc)) from exc
     canonical["scenario_graph"] = canonical_graph
     return canonical
+
+
+def _configured_model_ids(config: dict[str, Any]) -> set[str]:
+    model_ids: set[str] = set()
+    model_settings = config.get("model_settings")
+    default_model_id = (
+        model_settings.get("model_id")
+        if isinstance(model_settings, dict)
+        else None
+    )
+    if isinstance(default_model_id, str) and default_model_id:
+        model_ids.add(default_model_id)
+
+    scenario_graph = config.get("scenario_graph")
+    scenarios = scenario_graph.get("scenarios") if isinstance(scenario_graph, dict) else None
+    if not isinstance(scenarios, list):
+        return model_ids
+    for scenario in scenarios:
+        nodes = scenario.get("nodes") if isinstance(scenario, dict) else None
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("type") != "llm":
+                continue
+            model_id = node.get("model_id") or default_model_id
+            if isinstance(model_id, str) and model_id:
+                model_ids.add(model_id)
+    return model_ids
+
+
+def _has_semantic_conditions(config: dict[str, Any]) -> bool:
+    scenario_graph = config.get("scenario_graph")
+    scenarios = scenario_graph.get("scenarios") if isinstance(scenario_graph, dict) else None
+    if not isinstance(scenarios, list):
+        return False
+    for scenario in scenarios:
+        nodes = scenario.get("nodes") if isinstance(scenario, dict) else None
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            conditions = node.get("conditions") if isinstance(node, dict) else None
+            if not isinstance(conditions, list):
+                continue
+            if any(
+                isinstance(condition, dict)
+                and condition.get("match_type") == "semantic"
+                for condition in conditions
+            ):
+                return True
+    return False
+
+
+async def _pin_model_price_versions(
+    db: AsyncSession,
+    model_ids: set[str],
+    *,
+    include_embedding_model: bool = False,
+) -> dict[str, int]:
+    if not model_ids and not include_embedding_model:
+        return {}
+    active_models = list(
+        (
+            await db.scalars(
+                select(LlmModel)
+                .where(LlmModel.is_active.is_(True))
+                .with_for_update()
+            )
+        ).all()
+    )
+    if include_embedding_model:
+        embedding_models = [
+            model
+            for model in active_models
+            if model.capabilities.get("embeddings") is True
+        ]
+        if len(embedding_models) != 1:
+            raise AgentConfigValidationError(
+                "A release with semantic conditions requires one active "
+                "embedding price model"
+            )
+        embedding_model = embedding_models[0]
+        context_window = embedding_model.capabilities.get("context_window_tokens")
+        if (
+            not isinstance(context_window, int)
+            or isinstance(context_window, bool)
+            or context_window <= 0
+        ):
+            raise AgentConfigValidationError(
+                f"Embedding model {embedding_model.model_id!r} must configure "
+                "a positive context_window_tokens"
+            )
+        model_ids.add(embedding_model.model_id)
+    if not model_ids:
+        return {}
+    versions: dict[str, int] = {}
+    for model in active_models:
+        if model.model_id not in model_ids:
+            continue
+        if model.model_id in versions:
+            raise AgentConfigValidationError(
+                f"More than one active price version exists for model {model.model_id!r}"
+            )
+        versions[model.model_id] = model.version
+    missing = model_ids - versions.keys()
+    if missing:
+        raise AgentConfigValidationError(
+            "An active price version is required for every model in a published release: "
+            + ", ".join(sorted(missing))
+        )
+    return versions
 
 
 async def validate_agent_draft_config(
@@ -449,6 +560,11 @@ async def publish_agent_release(
         raise LookupError(f"No draft exists for agent {agent.id!r}")
     canonical_config = _canonicalize_config(draft.config)
     _validate_config(canonical_config, published=True)
+    model_price_versions = await _pin_model_price_versions(
+        db,
+        _configured_model_ids(canonical_config),
+        include_embedding_model=_has_semantic_conditions(canonical_config),
+    )
     draft.config = canonical_config
 
     latest_version = await db.scalar(
@@ -460,6 +576,7 @@ async def publish_agent_release(
         version=(latest_version or 0) + 1,
         snapshot={
             **deepcopy(canonical_config),
+            "model_price_versions": model_price_versions,
             "response_settings": ResponseSettings.model_validate(
                 canonical_config.get("response_settings", {})
             ).model_dump(exclude_none=True),

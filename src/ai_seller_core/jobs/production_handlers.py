@@ -3,8 +3,9 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.llm_node_executor import LLMNodeExecutor
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.jobs.agent_test_chat_handler import (
@@ -34,11 +35,12 @@ def build_production_handlers(
     worker_id: str,
     lease_seconds: int,
     max_api_client: httpx.AsyncClient,
-    session_factory: Callable[[], AsyncSession],
+    session_factory: async_sessionmaker[AsyncSession],
     llm_node_executor: LLMNodeExecutor | None = None,
     llm_node_executor_factory: Callable[
         [dict[str, object]], LLMNodeExecutor
     ] | None = None,
+    embedding_provider_factory: Callable[[], EmbeddingProvider] | None = None,
 ) -> dict[str, JobHandler]:
     def _scenario_runtime(
         _project_id: str,
@@ -50,9 +52,26 @@ def build_production_handlers(
             if llm_node_executor_factory is not None
             else llm_node_executor
         )
+        embedding_provider = None
+        if _release_requires_semantic_embeddings(release_snapshot):
+            if embedding_provider_factory is None:
+                raise RuntimeError(
+                    "Semantic scenario matching requires a configured embedding provider"
+                )
+            embedding_provider = embedding_provider_factory()
+            raw_price_versions = release_snapshot.get("model_price_versions")
+            if (
+                isinstance(raw_price_versions, dict)
+                and embedding_provider.model_id not in raw_price_versions
+            ):
+                raise RuntimeError(
+                    "Published release has no pinned price version for its embedding model"
+                )
         return ScenarioRuntime(
             release_snapshot,
             llm_node_executor=selected_executor,
+            embedding_provider=embedding_provider,
+            session_factory=session_factory,
         )
 
     return {
@@ -99,3 +118,25 @@ def build_production_handlers(
             session_factory=session_factory,
         ),
     }
+
+
+def _release_requires_semantic_embeddings(release_snapshot: dict[str, object]) -> bool:
+    scenario_graph = release_snapshot.get("scenario_graph")
+    scenarios = scenario_graph.get("scenarios") if isinstance(scenario_graph, dict) else None
+    if not isinstance(scenarios, list):
+        return False
+    for scenario in scenarios:
+        nodes = scenario.get("nodes") if isinstance(scenario, dict) else None
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            conditions = node.get("conditions") if isinstance(node, dict) else None
+            if not isinstance(conditions, list):
+                continue
+            if any(
+                isinstance(condition, dict)
+                and condition.get("match_type") == "semantic"
+                for condition in conditions
+            ):
+                return True
+    return False

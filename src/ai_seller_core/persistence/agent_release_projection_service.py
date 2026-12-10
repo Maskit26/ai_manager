@@ -62,6 +62,10 @@ async def prepare_release_runtime_projection(
     except ScenarioGraphMigrationError as exc:
         raise AgentReleaseProjectionError(str(exc)) from exc
 
+    model_price_versions = release.snapshot.get("model_price_versions")
+    if isinstance(model_price_versions, dict):
+        migrated_snapshot["model_price_versions"] = dict(model_price_versions)
+
     if projection is None:
         projection = AgentReleaseRuntimeProjection(
             release_id=release.id,

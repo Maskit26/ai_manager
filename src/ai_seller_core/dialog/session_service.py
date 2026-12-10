@@ -16,6 +16,7 @@ from ai_seller_core.persistence.models import (
     DialogVariable,
     DomainEvent,
 )
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.persistence.session_lease import (
     SessionLease,
     acquire_session_lease,
@@ -338,7 +339,10 @@ async def commit_turn(
             "session_id": dialog.id,
             "channel_id": dialog.channel_id,
             "role": inbound.role,
-            "content": inbound.content,
+            "content": redact_sensitive_data(
+                inbound.content,
+                mask_personal_data=True,
+            ),
             "external_message_id": inbound.external_message_id,
             "delivery_status": "received",
         }
@@ -369,7 +373,10 @@ async def commit_turn(
             session_id=dialog.id,
             channel_id=dialog.channel_id,
             role=message_input.role,
-            content=message_input.content,
+            content=redact_sensitive_data(
+                message_input.content,
+                mask_personal_data=True,
+            ),
             external_message_id=message_input.external_message_id,
             delivery_status="pending",
         )
@@ -396,6 +403,10 @@ async def commit_turn(
         dialog.active_scenario_id = active_scenario_id
         dialog.active_node_id = active_node_id
     for update in variable_updates:
+        safe_value = redact_sensitive_data(
+            update.value,
+            mask_personal_data=True,
+        )
         statement = (
             insert(DialogVariable)
             .values(
@@ -404,7 +415,7 @@ async def commit_turn(
                 session_id=dialog.id,
                 key=update.key,
                 value_type=update.value_type,
-                value_jsonb=update.value,
+                value_jsonb=safe_value,
                 source_scenario_id=update.source_scenario_id,
                 source_node_id=update.source_node_id,
             )
@@ -412,7 +423,7 @@ async def commit_turn(
                 constraint="uq_dialog_variables_project_session_key",
                 set_={
                     "value_type": update.value_type,
-                    "value_jsonb": update.value,
+                    "value_jsonb": safe_value,
                     "source_scenario_id": update.source_scenario_id,
                     "source_node_id": update.source_node_id,
                     "updated_at": committed_at,
@@ -423,7 +434,13 @@ async def commit_turn(
     if variable_updates:
         dialog.variables = {
             **(dialog.variables or {}),
-            **{update.key: update.value for update in variable_updates},
+            **{
+                update.key: redact_sensitive_data(
+                    update.value,
+                    mask_personal_data=True,
+                )
+                for update in variable_updates
+            },
         }
     dialog.last_activity_at = committed_at
     dialog.version += 1
@@ -487,7 +504,10 @@ async def commit_internal_message(
         session_id=dialog.id,
         channel_id=dialog.channel_id,
         role="system",
-        content=message.content,
+        content=redact_sensitive_data(
+            message.content,
+            mask_personal_data=True,
+        ),
         external_message_id=message.external_message_id,
         delivery_status="not_required",
     )

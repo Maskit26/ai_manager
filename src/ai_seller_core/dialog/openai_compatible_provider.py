@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -154,6 +155,74 @@ class OpenAICompatibleProvider:
         )
         payload = self._json_payload(response, "completion")
         return _parse_completion(payload)
+
+    async def count_request(
+        self,
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
+    ) -> int:
+        host = urlsplit(self._base_url).hostname or ""
+        if not (host == "giga.chat" or host.endswith(".giga.chat") or "gigachat" in host):
+            raise LLMProviderCallError(
+                "Exact token counting is only available for GigaChat providers"
+            )
+        if self._model_id is None:
+            raise LLMProviderCallError("A model_id is required for GigaChat token counting")
+
+        inputs = [
+            json.dumps(
+                _normalize_message(message),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            for message in messages
+        ]
+        inputs.extend(
+            json.dumps(
+                _normalize_tool(tool),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            for tool in tools
+        )
+        if response_format is not None:
+            inputs.append(
+                json.dumps(
+                    response_format,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        if not inputs:
+            return 0
+
+        response = await self._request(
+            "POST",
+            f"{self._base_url}/tokens/count",
+            json={"model": self._model_id, "input": inputs},
+        )
+        payload = self._json_payload(response, "token count")
+        token_rows = payload.get("tokens")
+        if not isinstance(token_rows, list) or len(token_rows) != len(inputs):
+            raise LLMProviderAmbiguousError(
+                "GigaChat token count response does not match the submitted inputs"
+            )
+
+        counts: list[int] = []
+        for token_row in token_rows:
+            if not isinstance(token_row, Mapping):
+                raise LLMProviderAmbiguousError(
+                    "GigaChat token count response contains an invalid entry"
+                )
+            count = token_row.get("tokens")
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise LLMProviderAmbiguousError(
+                    "GigaChat token count response contains an invalid token count"
+                )
+            counts.append(count)
+        return sum(counts)
 
     async def _request(
         self,

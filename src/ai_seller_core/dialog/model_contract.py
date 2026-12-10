@@ -36,11 +36,12 @@ class AgentModelSettings(BaseModel):
 
 
 class TokenCounter(Protocol):
-    def count_request(
+    async def count_request(
         self,
         *,
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
     ) -> int: ...
 
 

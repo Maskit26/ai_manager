@@ -8,7 +8,7 @@ from ai_seller_core.dialog.llm_node_executor import (
     ProviderLLMNodeExecutor,
     _node_prompt,
 )
-from ai_seller_core.dialog.runtime import InboundMessage, ModelTurn
+from ai_seller_core.dialog.runtime import InboundMessage, ModelTurn, ToolCall
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.persistence.agent_releases import (
     AgentConfigValidationError,
@@ -107,11 +107,13 @@ class _Executor:
         self.scenario_ids: list[str] = []
         self.variables: list[dict[str, object]] = []
         self.skills: list[tuple[object, ...]] = []
+        self.correlation_ids: list[str] = []
 
     async def execute(self, **kwargs):
         self.scenario_ids.append(kwargs["scenario_id"])
         self.variables.append(dict(kwargs["variables"]))
         self.skills.append(tuple(kwargs["skills"]))
+        self.correlation_ids.append(kwargs["correlation_id"])
         return next(self.executions)
 
 
@@ -159,6 +161,7 @@ async def test_llm_node_routes_only_through_declared_outcome() -> None:
         ("budget", "1500.00"),
     ]
     assert executor.skills[0][0].id == "support-policy"
+    assert executor.correlation_ids == ["correlation"]
 
 
 def test_agent_config_accepts_only_typed_skill_definitions() -> None:
@@ -587,3 +590,167 @@ def validate_graph(graph):
     from ai_seller_core.scenarios.config import validate_scenario_graph
 
     return validate_scenario_graph(graph)
+
+
+@pytest.mark.anyio
+async def test_provider_executor_routes_each_model_call_through_billing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ai_seller_core.dialog import llm_node_executor
+
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": True,
+                "outcome": "ready",
+                "response_text": "Done",
+                "extracted_values": {"product_type": "boots"},
+            }
+        )
+    )
+    provider.model_id = "agent-model"
+    provider.maximum_output_tokens = 20
+    provider.model_settings = {}
+
+    async def count_request(
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
+    ) -> int:
+        assert messages
+        assert tools == []
+        assert response_format is None
+        return 10
+
+    provider.count_request = count_request
+    captured: dict[str, object] = {}
+
+    async def fake_billed_call(
+        session_factory: object,
+        token_counters: object,
+        **kwargs: object,
+    ) -> SimpleNamespace:
+        assert session_factory is sentinel
+        counter = token_counters.get("agent-model")
+        await counter.count_request(
+            messages=kwargs["messages"],
+            tools=kwargs["tools"],
+            response_format=kwargs["response_format"],
+        )
+        captured.update(kwargs)
+        turn = await provider.generate(
+            messages=kwargs["messages"],
+            tools=kwargs["tools"],
+        )
+        return SimpleNamespace(response=turn)
+
+    sentinel = object()
+    monkeypatch.setattr(llm_node_executor, "run_billed_llm_call", fake_billed_call)
+    executor = ProviderLLMNodeExecutor(
+        provider,
+        session_factory=sentinel,
+        model_price_versions={"agent-model": 3},
+    )
+
+    result = await executor.execute(
+        node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
+        scenario_id="recommend",
+        message="I need boots",
+        history=(),
+        variables={},
+        project_currency="RUB",
+        project_id="project",
+        session_id="session",
+        correlation_id="correlation",
+    )
+
+    assert result.response_text == "Done"
+    assert captured["model_id"] == "agent-model"
+    assert captured["price_version"] == 3
+    assert captured["project_id"] == "project"
+    assert len(captured["operation_id"]) == 64
+
+
+@pytest.mark.anyio
+async def test_llm_node_answers_without_tools_when_executor_is_unavailable() -> None:
+    snapshot = _snapshot()
+    collect_node = next(
+        node
+        for node in snapshot["scenario_graph"]["scenarios"][0]["nodes"]
+        if node["id"] == "collect"
+    )
+    collect_node["allowed_tools"] = ["lookup"]
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": False,
+                "outcome": None,
+                "response_text": "I can answer without tools.",
+                "extracted_values": {},
+            }
+        )
+    )
+    runtime = ScenarioRuntime(
+        snapshot,
+        llm_node_executor=ProviderLLMNodeExecutor(provider),
+    )
+
+    result = await runtime.respond(
+        InboundMessage(
+            project_id="project",
+            session_id="session",
+            text="Hello",
+            correlation_id="correlation",
+        )
+    )
+
+    assert result.handoff_reason is None
+    assert result.outbound_texts == ("I can answer without tools.",)
+    assert provider.messages is not None
+    system_content = provider.messages[0]["content"]
+    assert isinstance(system_content, str)
+    assert "Tools are not available in this runtime" in system_content
+    assert "Never claim to have used a tool" in system_content
+
+
+@pytest.mark.anyio
+async def test_unavailable_tool_call_returns_user_visible_message() -> None:
+    class ToolCallingProvider:
+        async def generate(self, *, messages, tools):
+            assert messages
+            assert tools == []
+            return ModelTurn(
+                text=None,
+                tool_calls=(
+                    ToolCall(
+                        name="lookup",
+                        arguments={},
+                        call_id="call-1",
+                    ),
+                ),
+                input_tokens=10,
+                output_tokens=0,
+            )
+
+    runtime = ScenarioRuntime(
+        _snapshot(),
+        llm_node_executor=ProviderLLMNodeExecutor(ToolCallingProvider()),
+    )
+
+    result = await runtime.respond(
+        InboundMessage(
+            project_id="project",
+            session_id="session",
+            text="Find boots",
+            correlation_id="correlation",
+        )
+    )
+
+    assert result.handoff_reason is None
+    assert result.outbound_texts == (
+        "Инструменты для этого запроса не подключены. "
+        "Добавьте их в конфигурацию агента и попробуйте снова.",
+    )

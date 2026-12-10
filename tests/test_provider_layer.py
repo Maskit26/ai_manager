@@ -11,9 +11,12 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from ai_seller_core.dialog.embedding_provider import BegetEmbeddingProvider
+from ai_seller_core.dialog import provider_service
+from ai_seller_core.dialog.embedding_provider import (
+    BegetEmbeddingProvider,
+    EmbeddingResult,
+)
 from ai_seller_core.dialog.model_contract import (
-    EmbeddingTokenCounterRegistry,
     ModelSettingsError,
     TokenCounterConfigurationError,
     TokenCounterRegistry,
@@ -29,6 +32,7 @@ from ai_seller_core.dialog.provider_service import (
     _redact_provider_messages,
     prepare_embedding_call,
     prepare_llm_call,
+    run_billed_embedding_call,
     run_billed_llm_call,
 )
 from ai_seller_core.dialog.resilient_provider import (
@@ -36,7 +40,6 @@ from ai_seller_core.dialog.resilient_provider import (
     ResilientLLMProvider,
 )
 from ai_seller_core.dialog.runtime import ModelTurn
-from ai_seller_core.persistence.usage_service import PricingConfigurationError
 
 
 class _Provider:
@@ -86,24 +89,19 @@ class _Counter:
     def __init__(self, value: int) -> None:
         self.value = value
 
-    def count_request(
+    async def count_request(
         self,
         *,
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
     ) -> int:
-        assert messages
+        assert messages or response_format is not None
         assert tools == []
         return self.value
 
 
-class _EmbeddingCounter:
-    def __init__(self, value: int) -> None:
-        self.value = value
 
-    def count_texts(self, *, texts: list[str]) -> int:
-        assert texts
-        return self.value
 
 
 def test_model_settings_reject_unsupported_or_unknown_values() -> None:
@@ -206,22 +204,33 @@ async def test_preflight_blocks_call_without_exact_counter() -> None:
 
 
 @pytest.mark.anyio
-async def test_preflight_blocks_inactive_price_before_billing() -> None:
+async def test_preflight_accepts_pinned_inactive_price_version() -> None:
     counters = TokenCounterRegistry()
     counters.register("beget/model", _Counter(10))
-    model = SimpleNamespace(is_active=False)
+    model = SimpleNamespace(
+        is_active=False,
+        model_id="beget/model",
+        version=1,
+        capabilities={"temperature": True},
+        input_price_per_1k=Decimal("1.00"),
+        output_price_per_1k=Decimal("1.00"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+    )
 
-    with pytest.raises(PricingConfigurationError, match="not active"):
-        await prepare_llm_call(
-            _session_factory(model),
-            counters,
-            model_id="beget/model",
-            price_version=1,
-            model_settings={},
-            messages=[{"role": "user", "content": "hello"}],
-            tools=[],
-            maximum_output_tokens=100,
-        )
+    prepared = await prepare_llm_call(
+        _session_factory(model),
+        counters,
+        model_id="beget/model",
+        price_version=1,
+        model_settings={},
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[],
+        maximum_output_tokens=100,
+    )
+
+    assert prepared.price_version == 1
 
 
 @pytest.mark.anyio
@@ -345,28 +354,131 @@ async def test_beget_embedding_provider_redacts_at_provider_boundary() -> None:
 @pytest.mark.anyio
 async def test_embedding_preflight_redacts_and_calculates_maximum_cost() -> None:
     model = SimpleNamespace(
-        is_active=True,
+        model_id="beget/model",
+        version=1,
+        is_active=False,
         input_price_per_1k=Decimal("0.50"),
         output_price_per_1k=Decimal("0.00"),
         long_context_threshold_tokens=None,
         long_context_input_price_per_1k=None,
         long_context_output_price_per_1k=None,
-        capabilities={"embeddings": True},
+        capabilities={"embeddings": True, "context_window_tokens": 100},
     )
-    counters = EmbeddingTokenCounterRegistry()
-    counters.register("beget/embedding", _EmbeddingCounter(100))
 
     safe_texts, prepared = await prepare_embedding_call(
         _session_factory(model),
-        counters,
         model_id="beget/embedding",
         price_version=1,
         texts=["Contact buyer@example.com"],
     )
 
     assert safe_texts == ["Contact [REDACTED_EMAIL]"]
-    assert prepared.input_tokens == 100
+    assert prepared.maximum_input_tokens == 100
     assert prepared.maximum_cost == Decimal("0.05")
+
+
+@pytest.mark.anyio
+async def test_billed_llm_call_uses_provider_reported_input_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = SimpleNamespace(
+        model_id="beget/model",
+        version=1,
+        input_price_per_1k=Decimal("0.50"),
+        output_price_per_1k=Decimal("0.06"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+        capabilities={"tools": True, "context_window_tokens": 100},
+    )
+    provider = _Provider(
+        [ModelTurn(text="answer", input_tokens=11, output_tokens=4)]
+    )
+    provider.model_id = "beget/model"
+    provider.maximum_output_tokens = 20
+    provider.model_settings = {}
+    captured: dict[str, object] = {}
+
+    async def fake_handoff(session_factory: object, **kwargs: object) -> SimpleNamespace:
+        del session_factory
+        captured["maximum_cost"] = kwargs["maximum_cost"]
+        provider_result = await kwargs["provider_call"]()
+        captured["input_tokens"] = provider_result.input_tokens
+        captured["output_tokens"] = provider_result.output_tokens
+        return SimpleNamespace(response=provider_result.response)
+
+    monkeypatch.setattr(provider_service, "run_llm_handoff", fake_handoff)
+    counters = TokenCounterRegistry()
+    counters.register("beget/model", _Counter(10))
+
+    result = await run_billed_llm_call(
+        _session_factory(model),
+        counters,
+        provider=provider,
+        account_id="account",
+        project_id="project",
+        operation_id="operation",
+        model_id="beget/model",
+        price_version=1,
+        model_settings={},
+        maximum_output_tokens=20,
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[],
+        period_start=datetime.now(UTC),
+    )
+
+    assert result.response.text == "answer"
+    assert captured["input_tokens"] == 11
+    assert captured["output_tokens"] == 4
+    assert captured["maximum_cost"] > Decimal("0")
+
+
+@pytest.mark.anyio
+async def test_billed_embedding_uses_provider_usage_under_reserved_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = SimpleNamespace(
+        version=1,
+        is_active=False,
+        input_price_per_1k=Decimal("0.50"),
+        output_price_per_1k=Decimal("0.00"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+        capabilities={"embeddings": True, "context_window_tokens": 100},
+    )
+
+    class _EmbeddingProvider:
+        model_id = "beget/embedding"
+
+        async def embed(self, *, texts: list[str]) -> EmbeddingResult:
+            assert texts == ["hello"]
+            return EmbeddingResult(vectors=((0.1, 0.2),), input_tokens=7)
+
+    captured: dict[str, object] = {}
+
+    async def fake_handoff(session_factory: object, **kwargs: object) -> SimpleNamespace:
+        del session_factory
+        captured["maximum_cost"] = kwargs["maximum_cost"]
+        provider_result = await kwargs["provider_call"]()
+        captured["input_tokens"] = provider_result.input_tokens
+        return SimpleNamespace(response=provider_result.response)
+
+    monkeypatch.setattr(provider_service, "run_llm_handoff", fake_handoff)
+    result = await run_billed_embedding_call(
+        _session_factory(model),
+        provider=_EmbeddingProvider(),
+        account_id=None,
+        project_id="project",
+        operation_id="operation",
+        model_id="beget/embedding",
+        price_version=1,
+        texts=["hello"],
+    )
+
+    assert result.response.input_tokens == 7
+    assert captured["input_tokens"] == 7
+    assert captured["maximum_cost"] == Decimal("0.05")
 
 
 def test_provider_messages_are_redacted_before_dispatch() -> None:

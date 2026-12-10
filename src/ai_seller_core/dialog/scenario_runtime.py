@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import random
+from collections.abc import Mapping
 from math import isfinite, sqrt
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.llm_node_executor import (
@@ -13,6 +17,7 @@ from ai_seller_core.dialog.llm_node_executor import (
     LLMNodeExecutor,
     to_variable_updates,
 )
+from ai_seller_core.dialog.provider_service import run_billed_embedding_call
 from ai_seller_core.dialog.runtime import (
     DialogRuntimeResult,
     DialogVariableUpdate,
@@ -46,6 +51,7 @@ class _ScenarioState(TypedDict, total=False):
     project_currency: str | None
     project_id: str
     session_id: str
+    correlation_id: str
 
 
 class ScenarioRuntime:
@@ -55,6 +61,7 @@ class ScenarioRuntime:
         *,
         llm_node_executor: LLMNodeExecutor | None = None,
         embedding_provider: EmbeddingProvider | None = None,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
         scenario_graph = release_snapshot.get("scenario_graph")
         graph = validate_scenario_graph(scenario_graph)
@@ -66,6 +73,17 @@ class ScenarioRuntime:
         if not isinstance(raw_skills, list):
             raise ValueError("Agent release skills must be a list")
         skills = tuple(SkillDefinition.model_validate(skill) for skill in raw_skills)
+        raw_price_versions = release_snapshot.get("model_price_versions", {})
+        if not isinstance(raw_price_versions, dict) or any(
+            not isinstance(model_id, str)
+            or not isinstance(version, int)
+            or isinstance(version, bool)
+            or version <= 0
+            for model_id, version in raw_price_versions.items()
+        ):
+            raise ValueError("Agent release model_price_versions must map model IDs to versions")
+        model_price_versions: Mapping[str, int] = raw_price_versions
+        legacy_unpinned_prices = "model_price_versions" not in release_snapshot
 
         self._scenarios = tuple(
             (
@@ -75,6 +93,9 @@ class ScenarioRuntime:
                     embedding_provider=embedding_provider,
                     llm_node_executor=llm_node_executor,
                     skills=skills,
+                    session_factory=session_factory,
+                    model_price_versions=model_price_versions,
+                    legacy_unpinned_prices=legacy_unpinned_prices,
                 ),
             )
             for scenario in sorted(
@@ -84,6 +105,8 @@ class ScenarioRuntime:
         )
         self._llm_node_executor = llm_node_executor
         self._embedding_provider = embedding_provider
+        self._session_factory = session_factory
+        self._model_price_versions = model_price_versions
 
     async def respond(self, message: InboundMessage) -> DialogRuntimeResult:
         if (message.active_scenario_id is None) != (message.active_node_id is None):
@@ -128,6 +151,7 @@ class ScenarioRuntime:
                     "project_currency": message.project_currency,
                     "project_id": message.project_id,
                     "session_id": message.session_id,
+                    "correlation_id": message.correlation_id,
                 },
                 config={"recursion_limit": 66},
             )
@@ -193,6 +217,9 @@ def _compile_scenario(
     llm_node_executor: LLMNodeExecutor | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     skills: tuple[SkillDefinition, ...] = (),
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    model_price_versions: Mapping[str, int] | None = None,
+    legacy_unpinned_prices: bool = False,
 ):
     node_names = {node.id: f"node_{index}" for index, node in enumerate(scenario.nodes)}
     graph = StateGraph(_ScenarioState)
@@ -205,6 +232,9 @@ def _compile_scenario(
                 llm_node_executor=llm_node_executor,
                 embedding_provider=embedding_provider,
                 skills=skills,
+                session_factory=session_factory,
+                model_price_versions=model_price_versions or {},
+                legacy_unpinned_prices=legacy_unpinned_prices,
             ),
         )
     graph.add_edge(START, node_names[entry_node_id or scenario.entry_node_id])
@@ -246,6 +276,9 @@ def _build_node(
     llm_node_executor: LLMNodeExecutor | None,
     embedding_provider: EmbeddingProvider | None,
     skills: tuple[SkillDefinition, ...],
+    session_factory: async_sessionmaker[AsyncSession] | None,
+    model_price_versions: Mapping[str, int],
+    legacy_unpinned_prices: bool,
 ):
     async def execute(state: _ScenarioState) -> dict[str, object]:
         if isinstance(node, ConditionNode):
@@ -254,6 +287,12 @@ def _build_node(
                     state.get("event_text", ""),
                     node,
                     embedding_provider,
+                    session_factory=session_factory,
+                    model_price_versions=model_price_versions,
+                    project_id=state.get("project_id", ""),
+                    scenario_id=scenario_id,
+                    correlation_id=state.get("correlation_id", ""),
+                    legacy_unpinned_prices=legacy_unpinned_prices,
                 )
             }
         if isinstance(node, ActionNode):
@@ -276,6 +315,7 @@ def _build_node(
                 project_currency=state.get("project_currency"),
                 project_id=state.get("project_id", ""),
                 session_id=state.get("session_id", ""),
+                correlation_id=state.get("correlation_id", ""),
                 skills=skills,
             )
             if execution.stage_complete:
@@ -323,14 +363,62 @@ async def _matches_conditions(
     text: str,
     node: ConditionNode,
     embedding_provider: EmbeddingProvider | None,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    model_price_versions: Mapping[str, int],
+    project_id: str,
+    scenario_id: str,
+    correlation_id: str,
+    legacy_unpinned_prices: bool,
 ) -> bool:
     normalized_text = text.casefold()
     matches: list[bool] = []
-    for condition in node.conditions:
+    for condition_index, condition in enumerate(node.conditions):
         if condition.match_type == "semantic":
             if embedding_provider is None:
                 raise RuntimeError("Semantic scenario matching requires an embedding provider")
-            embedding = await embedding_provider.embed(texts=[text, *condition.value])
+            texts = [text, *condition.value]
+            if session_factory is None:
+                embedding = await embedding_provider.embed(texts=texts)
+            else:
+                price_version = model_price_versions.get(embedding_provider.model_id)
+                if price_version is None and not legacy_unpinned_prices:
+                    raise LLMNodeExecutionError(
+                        "Published release has no pinned price version for its embedding model"
+                    )
+                if price_version is None:
+                    logging.getLogger(__name__).warning(
+                        "Legacy release has no pinned embedding price; using the active price",
+                        extra={"model_id": embedding_provider.model_id},
+                    )
+                if not project_id or not correlation_id:
+                    raise LLMNodeExecutionError(
+                        "Billed semantic matching requires project and correlation context"
+                    )
+                operation_id = hashlib.sha256(
+                    json.dumps(
+                        [
+                            correlation_id,
+                            project_id,
+                            scenario_id,
+                            node.id,
+                            condition_index,
+                        ],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                billed = await run_billed_embedding_call(
+                    session_factory,
+                    provider=embedding_provider,
+                    account_id=None,
+                    project_id=project_id,
+                    operation_id=operation_id,
+                    model_id=embedding_provider.model_id,
+                    price_version=price_version,
+                    texts=texts,
+                )
+                embedding = billed.response
             scores = _semantic_scores(embedding.vectors)
             matches.append(max(scores, default=0.0) >= condition.threshold)
         else:

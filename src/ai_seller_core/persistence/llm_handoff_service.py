@@ -14,6 +14,7 @@ from ai_seller_core.dialog.provider_errors import (
 )
 from ai_seller_core.persistence.billing_models import (
     DancoinTransaction,
+    Subscription,
     UsageRecord,
 )
 from ai_seller_core.persistence.billing_service import (
@@ -22,6 +23,7 @@ from ai_seller_core.persistence.billing_service import (
     reserve_dancoin,
 )
 from ai_seller_core.persistence.entitlements_service import check_access
+from ai_seller_core.persistence.models import Project
 from ai_seller_core.persistence.usage_service import record_llm_usage_and_settle
 
 __all__ = [
@@ -52,23 +54,32 @@ class LLMHandoffResult[ResponseT]:
     settlement: DancoinTransaction | None
 
 
+class LLMBillingPeriodError(RuntimeError):
+    """Raised when an LLM call has no active subscription billing period."""
+
+
 async def run_llm_handoff[ResponseT](
     session_factory: async_sessionmaker[AsyncSession],
     *,
     provider_call: Callable[[], Awaitable[LLMProviderResult[ResponseT]]],
-    account_id: str,
+    account_id: str | None,
     project_id: str,
     operation_id: str,
     maximum_cost: Decimal,
     model_id: str,
     price_version: int,
-    period_start: datetime,
+    period_start: datetime | None = None,
     period_end: datetime | None = None,
     usage_metric: str = "llm_calls",
 ) -> LLMHandoffResult[ResponseT]:
     """Reserve funds, call the provider outside a transaction, and settle usage."""
     async with session_factory() as db:
         async with db.begin():
+            if account_id is None:
+                project = await db.get(Project, project_id)
+                if project is None:
+                    raise LookupError(f"Project {project_id!r} does not exist")
+                account_id = project.account_id
             existing = await db.scalar(
                 select(UsageRecord).where(UsageRecord.idempotency_key == operation_id)
             )
@@ -76,12 +87,33 @@ async def run_llm_handoff[ResponseT](
                 raise LLMOperationAlreadyCompletedError(
                     f"LLM operation {operation_id!r} is already completed"
                 )
-            await check_access(
+            entitlement = await check_access(
                 db,
                 account_id=account_id,
                 action="llm_call",
                 project_id=project_id,
             )
+            if entitlement.current_period_start is not None:
+                period_start = entitlement.current_period_start
+                period_end = entitlement.current_period_end
+            elif entitlement.subscription_status is not None:
+                subscription = await db.scalar(
+                    select(Subscription)
+                    .where(
+                        Subscription.account_id == account_id,
+                        Subscription.status.in_(
+                            ("trial", "active", "grace_period", "parking")
+                        ),
+                    )
+                    .with_for_update()
+                )
+                if subscription is not None:
+                    period_start = subscription.current_period_start
+                    period_end = subscription.current_period_end
+            if period_start is None:
+                raise LLMBillingPeriodError(
+                    "An active subscription billing period is required for LLM usage"
+                )
             await reserve_dancoin(
                 db,
                 account_id=account_id,

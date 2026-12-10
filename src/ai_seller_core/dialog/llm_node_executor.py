@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ai_seller_core.dialog.model_contract import TokenCounterRegistry
+from ai_seller_core.dialog.provider_service import run_billed_llm_call
 from ai_seller_core.dialog.runtime import DialogVariableUpdate, LLMProvider, ToolExecutor
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.scenarios.config import (
@@ -63,6 +68,34 @@ class LLMNodeExecution:
     extracted_values: dict[str, object]
 
 
+_TOOLS_UNAVAILABLE_RESPONSE = (
+    "Инструменты для этого запроса не подключены. "
+    "Добавьте их в конфигурацию агента и попробуйте снова."
+)
+
+
+def _tools_unavailable_execution(
+    *,
+    scenario_id: str,
+    node_id: str,
+    tool_names: list[str],
+) -> LLMNodeExecution:
+    logging.getLogger(__name__).warning(
+        "LLM node requested tools but no tool executor is configured",
+        extra={
+            "scenario_id": scenario_id,
+            "node_id": node_id,
+            "tool_names": tool_names,
+        },
+    )
+    return LLMNodeExecution(
+        response_text=_TOOLS_UNAVAILABLE_RESPONSE,
+        stage_complete=False,
+        outcome=None,
+        extracted_values={},
+    )
+
+
 class LLMNodeExecutor(Protocol):
     async def execute(
         self,
@@ -75,6 +108,7 @@ class LLMNodeExecutor(Protocol):
         project_currency: str | None,
         project_id: str = "",
         session_id: str = "",
+        correlation_id: str = "",
         skills: tuple[SkillDefinition, ...] = (),
     ) -> LLMNodeExecution: ...
 
@@ -88,6 +122,9 @@ class ProviderLLMNodeExecutor:
         default_model_id: str | None = None,
         tools: ToolExecutor | None = None,
         max_tool_rounds: int = 4,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
+        model_price_versions: Mapping[str, int] | None = None,
+        legacy_unpinned_prices: bool = False,
     ) -> None:
         if max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must not be negative")
@@ -98,6 +135,9 @@ class ProviderLLMNodeExecutor:
         self._default_model_id = default_model_id
         self._tools = tools
         self._max_tool_rounds = max_tool_rounds
+        self._session_factory = session_factory
+        self._model_price_versions = dict(model_price_versions or {})
+        self._legacy_unpinned_prices = legacy_unpinned_prices
 
     async def execute(
         self,
@@ -110,6 +150,7 @@ class ProviderLLMNodeExecutor:
         project_currency: str | None,
         project_id: str = "",
         session_id: str = "",
+        correlation_id: str = "",
         skills: tuple[SkillDefinition, ...] = (),
     ) -> LLMNodeExecution:
         model_id = node.model_id or self._default_model_id
@@ -123,12 +164,14 @@ class ProviderLLMNodeExecutor:
             provider = self._provider
         if provider is None:
             raise LLMNodeExecutionError("LLM node has no configured provider")
+        if model_id is None and self._session_factory is not None:
+            provider_model_id = getattr(provider, "model_id", None)
+            if not isinstance(provider_model_id, str) or not provider_model_id:
+                raise LLMNodeExecutionError("LLM provider has no model_id")
+            model_id = provider_model_id
 
-        if node.allowed_tools:
-            if self._tools is None:
-                raise LLMNodeExecutionError(
-                    "LLM node declares tools but no tool executor is configured"
-                )
+        tools_unavailable = bool(node.allowed_tools and self._tools is None)
+        if node.allowed_tools and self._tools is not None:
             if not project_id or not session_id:
                 raise LLMNodeExecutionError(
                     "Tool-enabled LLM node requires project and session context"
@@ -139,11 +182,29 @@ class ProviderLLMNodeExecutor:
             )
         else:
             available_tools = []
+        if tools_unavailable:
+            logging.getLogger(__name__).warning(
+                "LLM node declares tools but no executor is configured; "
+                "continuing without tools",
+                extra={
+                    "scenario_id": scenario_id,
+                    "node_id": node.id,
+                    "tool_names": node.allowed_tools,
+                },
+            )
         system_prompt = _node_prompt(
             node,
             project_currency=project_currency,
             skills=skills,
         )
+        if tools_unavailable:
+            system_prompt += (
+                "\n\nTools are not available in this runtime. If the user's request "
+                "can be answered without tools, answer normally. If it requires a "
+                "tool, explain in the user's language that the tools are not "
+                "connected and need to be added. Never claim to have used a tool "
+                "or invent tool results."
+            )
         safe_variables = redact_sensitive_data(
             variables,
             mask_personal_data=True,
@@ -186,17 +247,77 @@ class ProviderLLMNodeExecutor:
                 else {"type": "json_object"}
             )
         for round_number in range(self._max_tool_rounds + 1):
-            if response_format is None:
-                turn = await provider.generate(
-                    messages=model_messages,
-                    tools=available_tools,
-                )
+            if self._session_factory is None:
+                if response_format is None:
+                    turn = await provider.generate(
+                        messages=model_messages,
+                        tools=available_tools,
+                    )
+                else:
+                    turn = await provider.generate(
+                        messages=model_messages,
+                        tools=available_tools,
+                        response_format=response_format,
+                    )
             else:
-                turn = await provider.generate(
+                price_version = self._model_price_versions.get(model_id or "")
+                if price_version is None and not self._legacy_unpinned_prices:
+                    raise LLMNodeExecutionError(
+                        f"Published release has no pinned price version for model {model_id!r}"
+                    )
+                if price_version is None:
+                    logging.getLogger(__name__).warning(
+                        "Legacy release has no pinned price version; using the active price",
+                        extra={"model_id": model_id},
+                    )
+                count_request = getattr(provider, "count_request", None)
+                if not callable(count_request):
+                    raise LLMNodeExecutionError(
+                        f"Provider has no exact token counter for model {model_id!r}"
+                    )
+                token_counters = TokenCounterRegistry()
+                token_counters.register(
+                    model_id or "",
+                    _ProviderTokenCounter(count_request),
+                )
+                maximum_output_tokens = getattr(
+                    provider,
+                    "maximum_output_tokens",
+                    None,
+                )
+                if not isinstance(maximum_output_tokens, int) or maximum_output_tokens <= 0:
+                    raise LLMNodeExecutionError(
+                        "Provider maximum_output_tokens must be a positive integer"
+                    )
+                operation_id = hashlib.sha256(
+                    json.dumps(
+                        [
+                            correlation_id,
+                            project_id,
+                            scenario_id,
+                            node.id,
+                            round_number,
+                        ],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                billed = await run_billed_llm_call(
+                    self._session_factory,
+                    token_counters,
+                    provider=provider,
+                    account_id=None,
+                    project_id=project_id,
+                    operation_id=operation_id,
+                    model_id=model_id or "",
+                    price_version=price_version,
+                    model_settings=getattr(provider, "model_settings", None),
+                    maximum_output_tokens=maximum_output_tokens,
                     messages=model_messages,
                     tools=available_tools,
                     response_format=response_format,
                 )
+                turn = billed.response
             logging.getLogger(__name__).debug(
                 "LLM provider returned a turn",
                 extra={
@@ -210,8 +331,10 @@ class ProviderLLMNodeExecutor:
             if not turn.tool_calls:
                 break
             if self._tools is None:
-                raise LLMNodeExecutionError(
-                    "LLM node requested unsupported tool call(s)"
+                return _tools_unavailable_execution(
+                    scenario_id=scenario_id,
+                    node_id=node.id,
+                    tool_names=sorted({call.name for call in turn.tool_calls}),
                 )
             if round_number == self._max_tool_rounds:
                 raise LLMNodeExecutionError(
@@ -259,6 +382,30 @@ class ProviderLLMNodeExecutor:
             node,
             project_currency=project_currency,
         )
+
+
+class _ProviderTokenCounter:
+    def __init__(
+        self,
+        count_request: Callable[..., Awaitable[object]],
+    ) -> None:
+        self._count_request = count_request
+
+    async def count_request(
+        self,
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
+    ) -> int:
+        result = await self._count_request(
+            messages=messages,
+            tools=tools,
+            response_format=response_format,
+        )
+        if not isinstance(result, int) or isinstance(result, bool) or result < 0:
+            raise LLMNodeExecutionError("Provider token counter returned an invalid token count")
+        return result
 
 
 def parse_llm_node_execution(

@@ -158,3 +158,70 @@ async def test_client_error_includes_redacted_provider_diagnostics():
     assert "messages" in message
     assert "req-123" in message
     assert "very-secret-token" not in message
+
+
+@pytest.mark.anyio
+async def test_count_request_uses_gigachat_tokens_count() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/tokens/count"
+        payload = json.loads(request.content)
+        assert payload["model"] == "model-a"
+        assert [json.loads(item) for item in payload["input"]] == [
+            {"role": "user", "content": "Привет"},
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {"type": "json_object"},
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "tokens": [
+                    {"tokens": 3},
+                    {"tokens": 5},
+                    {"tokens": 7},
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(
+        client=client,
+        base_url="https://gigachat.example/v1",
+        api_key=SecretStr("test-secret"),
+        model_id="model-a",
+    )
+    async with client:
+        count = await provider.count_request(
+            messages=[{"role": "user", "content": "Привет"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+            response_format={"type": "json_object"},
+        )
+
+    assert count == 15
+
+
+@pytest.mark.anyio
+async def test_count_request_rejects_non_gigachat_host() -> None:
+    provider, client = _provider(
+        lambda request: pytest.fail(f"Unexpected request: {request.url}")
+    )
+    async with client:
+        with pytest.raises(
+            LLMProviderCallError,
+            match="only available for GigaChat",
+        ):
+            await provider.count_request(messages=[], tools=[])

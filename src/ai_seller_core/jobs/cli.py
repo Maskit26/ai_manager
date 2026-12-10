@@ -25,11 +25,24 @@ def build_handlers(
     max_api_client: httpx.AsyncClient,
     llm_api_client: httpx.AsyncClient,
 ) -> dict[str, JobHandler]:
+    from ai_seller_core.dialog.embedding_provider import BegetEmbeddingProvider
     from ai_seller_core.dialog.llm_node_executor import (
         LLMNodeExecutionError,
         ProviderLLMNodeExecutor,
     )
     from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+    from ai_seller_core.dialog.resilient_provider import (
+        CircuitBreaker,
+        ResilientLLMProvider,
+    )
+
+    session_factory = get_session_factory()
+    billing_session_factory = (
+        session_factory
+        if settings.app_env not in {"local", "development", "test"}
+        else None
+    )
+    circuit_breakers: dict[str, CircuitBreaker] = {}
 
     def _llm_node_executor_factory(
         release_snapshot: dict[str, object],
@@ -44,13 +57,13 @@ def build_handlers(
             if key != "model_id" and value is not None
         }
 
-        def _provider_factory(model_id: str) -> OpenAICompatibleProvider:
+        def _provider_factory(model_id: str) -> ResilientLLMProvider:
             if settings.llm_base_url is None or settings.llm_api_key is None:
                 raise LLMNodeExecutionError(
                     "LLM_BASE_URL and LLM_API_KEY must be configured to execute LLM nodes"
                 )
             try:
-                return OpenAICompatibleProvider(
+                provider = OpenAICompatibleProvider(
                     client=llm_api_client,
                     base_url=str(settings.llm_base_url),
                     api_key=settings.llm_api_key,
@@ -67,13 +80,48 @@ def build_handlers(
                 )
             except ValueError as exc:
                 raise LLMNodeExecutionError("LLM REST client configuration is invalid") from exc
+            circuit_breaker = circuit_breakers.get(model_id)
+            if circuit_breaker is None:
+                circuit_breaker = CircuitBreaker()
+                circuit_breakers[model_id] = circuit_breaker
+            return ResilientLLMProvider(
+                provider,
+                circuit_breaker=circuit_breaker,
+                temporary_retries=1,
+                retry_delay_seconds=0.2,
+            )
 
         if default_model_id is not None and not isinstance(default_model_id, str):
             raise LLMNodeExecutionError("Agent default model_id must be a string")
+        raw_price_versions = release_snapshot.get("model_price_versions", {})
+        if not isinstance(raw_price_versions, dict) or any(
+            not isinstance(model_id, str)
+            or not isinstance(version, int)
+            or isinstance(version, bool)
+            or version <= 0
+            for model_id, version in raw_price_versions.items()
+        ):
+            raise LLMNodeExecutionError(
+                "Agent release model_price_versions must map model IDs to versions"
+            )
         return ProviderLLMNodeExecutor(
             provider_factory=_provider_factory,
             default_model_id=default_model_id,
+            session_factory=billing_session_factory,
+            model_price_versions=raw_price_versions,
+            legacy_unpinned_prices="model_price_versions" not in release_snapshot,
         )
+
+    def _embedding_provider_factory() -> BegetEmbeddingProvider:
+        try:
+            return BegetEmbeddingProvider.from_settings(
+                client=llm_api_client,
+                settings=settings,
+            )
+        except ValueError as exc:
+            raise LLMNodeExecutionError(
+                "Beget embedding provider configuration is incomplete"
+            ) from exc
 
     if settings.app_env in {"local", "development", "test"}:
         from ai_seller_core.jobs.development_handlers import (
@@ -84,7 +132,7 @@ def build_handlers(
         return build_development_handlers(
             worker_id=worker_id,
             lease_seconds=settings.job_lease_seconds,
-            session_factory=get_session_factory(),
+            session_factory=session_factory,
             max_api_client=max_api_client,
             llm_node_executor_factory=_llm_node_executor_factory,
         )
@@ -95,8 +143,9 @@ def build_handlers(
         worker_id=worker_id,
         lease_seconds=settings.job_lease_seconds,
         max_api_client=max_api_client,
-        session_factory=get_session_factory(),
+        session_factory=session_factory,
         llm_node_executor_factory=_llm_node_executor_factory,
+        embedding_provider_factory=_embedding_provider_factory,
     )
 
 

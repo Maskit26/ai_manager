@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingProvider, EmbeddingResult
 from ai_seller_core.dialog.model_contract import (
-    EmbeddingTokenCounterRegistry,
     ModelSettingsError,
     TokenCounterRegistry,
     ValidatedModel,
@@ -40,30 +39,41 @@ async def prepare_llm_call(
     token_counters: TokenCounterRegistry,
     *,
     model_id: str,
-    price_version: int,
+    price_version: int | None,
     model_settings: Mapping[str, object] | None,
     messages: list[dict[str, object]],
     tools: list[dict[str, object]],
     maximum_output_tokens: int,
+    response_format: dict[str, object] | None = None,
 ) -> ValidatedModel:
     if maximum_output_tokens < 1:
         raise ProviderConfigurationError("maximum_output_tokens must be positive")
 
     counter = token_counters.get(model_id)
     async with session_factory() as db:
-        model = await db.scalar(
-            select(LlmModel).where(
-                LlmModel.model_id == model_id,
-                LlmModel.version == price_version,
+        statement = select(LlmModel).where(LlmModel.model_id == model_id)
+        if price_version is None:
+            models = list(
+                (
+                    await db.scalars(
+                        statement.where(LlmModel.is_active.is_(True))
+                    )
+                ).all()
             )
-        )
+            if len(models) > 1:
+                raise PricingConfigurationError(
+                    f"Model {model_id!r} has more than one active price version"
+                )
+            model = models[0] if models else None
+        else:
+            model = await db.scalar(statement.where(LlmModel.version == price_version))
     if model is None:
+        if price_version is None:
+            raise PricingConfigurationError(
+                f"Model {model_id!r} has no active price version"
+            )
         raise PricingConfigurationError(
             f"Price version {model_id!r} v{price_version} does not exist"
-        )
-    if not model.is_active:
-        raise PricingConfigurationError(
-            f"Price version {model_id!r} v{price_version} is not active"
         )
     if model.input_price_per_1k is None or model.output_price_per_1k is None:
         raise PricingConfigurationError(
@@ -80,7 +90,11 @@ async def prepare_llm_call(
 
     if tools and model.capabilities.get("tools") is not True:
         raise ModelSettingsError("The selected model does not support tools")
-    input_tokens = counter.count_request(messages=messages, tools=tools)
+    input_tokens = await counter.count_request(
+        messages=messages,
+        tools=tools,
+        response_format=response_format,
+    )
     if isinstance(input_tokens, bool) or not isinstance(input_tokens, int) or input_tokens < 0:
         raise ProviderConfigurationError(
             "Exact token counter returned an invalid input token count"
@@ -123,17 +137,18 @@ async def run_billed_llm_call(
     token_counters: TokenCounterRegistry,
     *,
     provider: LLMProvider,
-    account_id: str,
+    account_id: str | None,
     project_id: str,
     operation_id: str,
     model_id: str,
-    price_version: int,
+    price_version: int | None,
     model_settings: Mapping[str, object] | None,
     maximum_output_tokens: int,
     messages: list[dict[str, object]],
     tools: list[dict[str, object]],
-    period_start: datetime,
+    period_start: datetime | None = None,
     period_end: datetime | None = None,
+    response_format: dict[str, object] | None = None,
 ) -> LLMHandoffResult[ModelTurn]:
     if getattr(provider, "model_id", None) != model_id:
         raise ProviderConfigurationError("Provider model_id must equal the billed model_id")
@@ -152,6 +167,7 @@ async def run_billed_llm_call(
         messages=safe_messages,
         tools=tools,
         maximum_output_tokens=maximum_output_tokens,
+        response_format=response_format,
     )
     if getattr(provider, "model_settings", None) != prepared.settings:
         raise ProviderConfigurationError(
@@ -159,14 +175,17 @@ async def run_billed_llm_call(
         )
 
     async def call_provider() -> LLMProviderResult[ModelTurn]:
-        turn = await provider.generate(messages=safe_messages, tools=tools)
+        if response_format is None:
+            turn = await provider.generate(messages=safe_messages, tools=tools)
+        else:
+            turn = await provider.generate(
+                messages=safe_messages,
+                tools=tools,
+                response_format=response_format,
+            )
         if turn.input_tokens is None or turn.output_tokens is None:
             raise LLMProviderAmbiguousError(
                 "Provider response did not contain required token usage"
-            )
-        if turn.input_tokens != prepared.input_tokens:
-            raise LLMProviderAmbiguousError(
-                "Provider input usage does not match the exact pre-call token count"
             )
         if turn.output_tokens > maximum_output_tokens:
             raise LLMProviderAmbiguousError(
@@ -196,16 +215,15 @@ async def run_billed_llm_call(
 class ValidatedEmbeddingModel:
     model_id: str
     price_version: int
-    input_tokens: int
+    maximum_input_tokens: int
     maximum_cost: Decimal
 
 
 async def prepare_embedding_call(
     session_factory: async_sessionmaker[AsyncSession],
-    token_counters: EmbeddingTokenCounterRegistry,
     *,
     model_id: str,
-    price_version: int,
+    price_version: int | None,
     texts: list[str],
 ) -> tuple[list[str], ValidatedEmbeddingModel]:
     if not texts:
@@ -214,52 +232,68 @@ async def prepare_embedding_call(
     if any(not isinstance(text, str) for text in safe_texts):
         raise ProviderConfigurationError("Embedding input must be a string")
     async with session_factory() as session:
-        model = await session.scalar(
-            select(LlmModel).where(
-                LlmModel.model_id == model_id,
-                LlmModel.version == price_version,
+        statement = select(LlmModel).where(LlmModel.model_id == model_id)
+        if price_version is None:
+            models = list(
+                (
+                    await session.scalars(
+                        statement.where(LlmModel.is_active.is_(True))
+                    )
+                ).all()
             )
-        )
+            if len(models) > 1:
+                raise PricingConfigurationError(
+                    f"Embedding model {model_id!r} has more than one active price version"
+                )
+            model = models[0] if models else None
+        else:
+            model = await session.scalar(statement.where(LlmModel.version == price_version))
     if model is None:
+        if price_version is None:
+            raise PricingConfigurationError(
+                f"Embedding model {model_id!r} has no active price version"
+            )
         raise PricingConfigurationError(
             f"Price version {model_id!r} v{price_version} does not exist"
         )
-    if not model.is_active:
-        raise PricingConfigurationError(
-            f"Price version {model_id!r} v{price_version} is not active"
-        )
     if model.input_price_per_1k is None or model.output_price_per_1k is None:
-        raise PricingConfigurationError("Active embedding model requires complete pricing")
+        raise PricingConfigurationError("Embedding model requires complete pricing")
     if model.capabilities.get("embeddings") is not True:
         raise ProviderConfigurationError(f"Model {model_id!r} is not configured for embeddings")
-    input_tokens = token_counters.get(model_id).count_texts(texts=safe_texts)
-    if isinstance(input_tokens, bool) or not isinstance(input_tokens, int) or input_tokens < 0:
-        raise ProviderConfigurationError("Embedding token counter returned an invalid count")
+    context_window = model.capabilities.get("context_window_tokens")
+    if (
+        not isinstance(context_window, int)
+        or isinstance(context_window, bool)
+        or context_window <= 0
+    ):
+        raise PricingConfigurationError(
+            f"Embedding model {model_id!r} must configure a positive context_window_tokens"
+        )
+    maximum_input_tokens = context_window * len(safe_texts)
     maximum_cost = calculate_llm_cost(
         model,
-        input_tokens=input_tokens,
+        input_tokens=maximum_input_tokens,
         output_tokens=0,
     )
     return safe_texts, ValidatedEmbeddingModel(
         model_id=model_id,
-        price_version=price_version,
-        input_tokens=input_tokens,
+        price_version=model.version,
+        maximum_input_tokens=maximum_input_tokens,
         maximum_cost=maximum_cost,
     )
 
 
 async def run_billed_embedding_call(
     session_factory: async_sessionmaker[AsyncSession],
-    token_counters: EmbeddingTokenCounterRegistry,
     *,
     provider: EmbeddingProvider,
-    account_id: str,
+    account_id: str | None,
     project_id: str,
     operation_id: str,
     model_id: str,
-    price_version: int,
+    price_version: int | None,
     texts: list[str],
-    period_start: datetime,
+    period_start: datetime | None = None,
     period_end: datetime | None = None,
 ) -> LLMHandoffResult[EmbeddingResult]:
     if provider.model_id != model_id:
@@ -268,7 +302,6 @@ async def run_billed_embedding_call(
         )
     safe_texts, prepared = await prepare_embedding_call(
         session_factory,
-        token_counters,
         model_id=model_id,
         price_version=price_version,
         texts=texts,
@@ -276,9 +309,9 @@ async def run_billed_embedding_call(
 
     async def call_provider() -> LLMProviderResult[EmbeddingResult]:
         result = await provider.embed(texts=safe_texts)
-        if result.input_tokens != prepared.input_tokens:
-            raise ProviderConfigurationError(
-                "Embedding provider usage does not match the exact preflight token count"
+        if result.input_tokens > prepared.maximum_input_tokens:
+            raise LLMProviderAmbiguousError(
+                "Embedding provider usage exceeds the reserved maximum token bound"
             )
         return LLMProviderResult(
             response=result,

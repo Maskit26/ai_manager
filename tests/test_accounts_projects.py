@@ -1491,6 +1491,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
         MessageInput,
         OutboundIntent,
         close_session,
+        commit_internal_message,
         commit_turn,
         open_or_resume_session,
     )
@@ -1892,6 +1893,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         project_id="agent-test-project",
                     )
                     expected_release_1, _ = migrate_agent_snapshot(config_for(1))
+                    expected_release_1["model_price_versions"] = {}
                     assert release_1.snapshot == expected_release_1
                     release_1_projection = await db.scalar(
                         select(AgentReleaseRuntimeProjection).where(
@@ -2065,9 +2067,11 @@ def test_agent_release_lifecycle_postgresql() -> None:
             async with AsyncSession(engine) as db:
                 async with db.begin():
                     await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                    expected_release_2, _ = migrate_agent_snapshot(config_for(2))
+                    expected_release_2["model_price_versions"] = {}
                     for release_id, expected_snapshot in (
                         (release_1_id, expected_release_1),
-                        (release_2_id, migrate_agent_snapshot(config_for(2))[0]),
+                        (release_2_id, expected_release_2),
                     ):
                         release = await db.scalar(
                             select(AgentRelease).where(AgentRelease.id == release_id)
@@ -2345,10 +2349,22 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         active_scenario_id=None,
                         active_node_id=None,
                         update_llm_cursor=True,
+                        variable_updates=(
+                            DialogVariableUpdate(
+                                key="product_type",
+                                value_type="string",
+                                value="buyer@example.com",
+                                source_scenario_id="scenario-llm",
+                                source_node_id="llm-collect",
+                            ),
+                        ),
                     )
                     committed_dialog = await db.get(DialogSession, stale_session_id)
                     assert committed_dialog is not None
-                    assert committed_dialog.variables["product_type"] == "boots"
+                    assert (
+                        committed_dialog.variables["product_type"]
+                        == "[REDACTED_EMAIL]"
+                    )
                     remaining_variable = await db.scalar(
                         select(DialogVariable).where(
                             DialogVariable.session_id == stale_session_id,
@@ -2356,7 +2372,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         )
                     )
                     assert remaining_variable is not None
-                    assert remaining_variable.value_jsonb == "boots"
+                    assert remaining_variable.value_jsonb == "[REDACTED_EMAIL]"
 
             async with AsyncSession(engine) as db:
                 async with db.begin():
@@ -2426,6 +2442,33 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert dialog is not None
                     assert dialog.reopen_count == 1
                     assert dialog.version == 4
+            async with AsyncSession(engine) as db:
+                async with db.begin():
+                    await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                    internal_context = await open_or_resume_session(
+                        db,
+                        project_id="agent-test-project",
+                        channel_id="agent-test-channel",
+                        customer_id="fence-test-customer",
+                        external_chat_id="fence-test-chat",
+                        worker_id="fence-worker-internal",
+                        lease_seconds=60,
+                        correlation_id="fence-internal-message",
+                    )
+                    assert internal_context is not None
+                    internal_message = await commit_internal_message(
+                        db,
+                        lease=internal_context.lease,
+                        message=MessageInput(
+                            role="system",
+                            content={"text": "Contact buyer@example.com"},
+                            external_message_id="fence-internal-redaction",
+                        ),
+                        correlation_id="fence-internal-message",
+                    )
+                    assert internal_message.content == {
+                        "text": "Contact [REDACTED_EMAIL]"
+                    }
 
             from copy import deepcopy
             from types import SimpleNamespace
