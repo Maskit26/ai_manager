@@ -17,6 +17,40 @@ from ai_seller_core.scenarios.config import (
 )
 
 
+def _llm_node_output_schema(node: LlmNode) -> dict[str, object]:
+    extraction_properties = {
+        field.key: {
+            "type": "string" if field.type == "decimal" else field.type,
+            "description": field.description,
+        }
+        for field in node.extraction_schema
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "stage_complete": {"type": "boolean"},
+            "outcome": {
+                "type": ["string", "null"],
+                "enum": [*(outcome.id for outcome in node.outcomes), None],
+            },
+            "response_text": {"type": "string", "minLength": 1},
+            "extracted_values": {
+                "type": "object",
+                "properties": extraction_properties,
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+        "required": [
+            "stage_complete",
+            "outcome",
+            "response_text",
+            "extracted_values",
+        ],
+        "additionalProperties": False,
+    }
+
+
 class LLMNodeExecutionError(ValueError):
     pass
 
@@ -140,11 +174,29 @@ class ProviderLLMNodeExecutor:
             *safe_history,
             {"role": "user", "content": safe_message},
         ]
-        for round_number in range(self._max_tool_rounds + 1):
-            turn = await provider.generate(
-                messages=model_messages,
-                tools=available_tools,
+        response_format = None
+        if getattr(provider, "supports_structured_output", False):
+            output_schema = _llm_node_output_schema(node)
+            response_format_builder = getattr(
+                provider, "build_structured_output_response_format", None
             )
+            response_format = (
+                response_format_builder(output_schema)
+                if callable(response_format_builder)
+                else {"type": "json_object"}
+            )
+        for round_number in range(self._max_tool_rounds + 1):
+            if response_format is None:
+                turn = await provider.generate(
+                    messages=model_messages,
+                    tools=available_tools,
+                )
+            else:
+                turn = await provider.generate(
+                    messages=model_messages,
+                    tools=available_tools,
+                    response_format=response_format,
+                )
             logging.getLogger(__name__).debug(
                 "LLM provider returned a turn",
                 extra={
@@ -215,8 +267,9 @@ def parse_llm_node_execution(
     *,
     project_currency: str | None = None,
 ) -> LLMNodeExecution:
+    json_text = _extract_json_text(text)
     try:
-        raw = json.loads(text)
+        raw = json.loads(json_text)
     except json.JSONDecodeError as exc:
         raise LLMNodeExecutionError("LLM node response is not valid JSON") from exc
     if not isinstance(raw, dict):
@@ -289,6 +342,44 @@ def parse_llm_node_execution(
         outcome=outcome,
         extracted_values=extracted,
     )
+
+
+def _extract_json_text(text: str) -> str:
+    stripped = text.strip().lstrip("\ufeff")
+    fenced = re.fullmatch(
+        r"```(?:json)?\s*(.*?)\s*```",
+        stripped,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if fenced is not None:
+        return fenced.group(1).strip()
+
+    start = stripped.find("{")
+    if start < 0:
+        return stripped
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(stripped)):
+        character = stripped[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return stripped[start : index + 1]
+    return stripped
 
 
 def to_variable_updates(

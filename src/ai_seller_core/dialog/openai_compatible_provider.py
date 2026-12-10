@@ -4,6 +4,7 @@ import asyncio
 import time
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -24,6 +25,16 @@ from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 
 class OpenAICompatibleProvider:
+    supports_structured_output = True
+
+    def build_structured_output_response_format(
+        self, schema: dict[str, object]
+    ) -> dict[str, object]:
+        host = (urlsplit(self._base_url).hostname or "").lower()
+        if host == "giga.chat" or host.endswith(".giga.chat") or "gigachat" in host:
+            return {"type": "json_schema", "schema": schema, "strict": True}
+        return {"type": "json_object"}
+
     def __init__(
         self,
         *,
@@ -108,6 +119,7 @@ class OpenAICompatibleProvider:
         *,
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
     ) -> ModelTurn:
         if self._model_id is None:
             raise LLMProviderCallError("LLM model ID is not configured")
@@ -132,6 +144,8 @@ class OpenAICompatibleProvider:
             request_body["max_tokens"] = self._maximum_output_tokens
         if safe_tools:
             request_body["tools"] = [_normalize_tool(tool) for tool in safe_tools]
+        if response_format is not None:
+            request_body["response_format"] = response_format
 
         response = await self._request(
             "POST",

@@ -94,6 +94,7 @@ class BegetOpenAIProvider:
         *,
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
     ) -> ModelTurn:
         safe_messages = redact_sensitive_data(messages, mask_personal_data=True)
         safe_tools = redact_sensitive_data(tools, mask_personal_data=True)
@@ -115,6 +116,8 @@ class BegetOpenAIProvider:
             request_body["max_tokens"] = self._maximum_output_tokens
         if tools:
             request_body["tools"] = [_normalize_tool(tool) for tool in safe_tools]
+        if response_format is not None:
+            request_body["response_format"] = response_format
 
         try:
             response = await self._client.post(

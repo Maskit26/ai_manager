@@ -58,6 +58,7 @@ class LLMProvider(Protocol):
         *,
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
     ) -> ModelTurn: ...
 
 

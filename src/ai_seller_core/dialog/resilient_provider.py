@@ -103,19 +103,41 @@ class ResilientLLMProvider:
     def model_settings(self) -> dict[str, object] | None:
         return getattr(self._provider, "model_settings", None)
 
+    @property
+    def supports_structured_output(self) -> bool:
+        return bool(getattr(self._provider, "supports_structured_output", False))
+
+    def build_structured_output_response_format(
+        self, schema: dict[str, object]
+    ) -> dict[str, object]:
+        builder = getattr(
+            self._provider, "build_structured_output_response_format", None
+        )
+        if callable(builder):
+            return builder(schema)
+        return {"type": "json_object"}
+
     async def generate(
         self,
         *,
         messages: list[dict[str, object]],
         tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
     ) -> ModelTurn:
         await self._circuit_breaker.before_call()
         for attempt in range(self._temporary_retries + 1):
             try:
-                turn = await self._provider.generate(
-                    messages=messages,
-                    tools=tools,
-                )
+                if response_format is None:
+                    turn = await self._provider.generate(
+                        messages=messages,
+                        tools=tools,
+                    )
+                else:
+                    turn = await self._provider.generate(
+                        messages=messages,
+                        tools=tools,
+                        response_format=response_format,
+                    )
             except LLMProviderTemporaryError:
                 if attempt == self._temporary_retries:
                     await self._circuit_breaker.after_failure()
