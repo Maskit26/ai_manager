@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.runtime import (
@@ -23,6 +23,7 @@ from ai_seller_core.dialog.session_service import (
 from ai_seller_core.persistence.agent_release_projection_service import (
     get_verified_release_runtime_snapshot,
 )
+from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.base import SessionFactory
 from ai_seller_core.persistence.escalation_service import (
     handoff_dialog_to_operator,
@@ -40,6 +41,33 @@ from ai_seller_core.persistence.session_lease import (
     renew_session_lease,
 )
 from ai_seller_core.scenarios.config import ResponseSettings
+
+
+async def _unpause_if_missed(
+    db: AsyncSession,
+    context: SessionContext,
+) -> bool:
+    latest_status = await db.scalar(
+        select(Escalation.status)
+        .where(
+            Escalation.project_id == context.project_id,
+            Escalation.session_id == context.session_id,
+        )
+        .order_by(Escalation.created_at.desc(), Escalation.id.desc())
+        .limit(1)
+    )
+    if latest_status != "missed":
+        return False
+    await db.execute(
+        update(DialogSession)
+        .where(
+            DialogSession.id == context.session_id,
+            DialogSession.project_id == context.project_id,
+            DialogSession.automation_paused.is_(True),
+        )
+        .values(automation_paused=False)
+    )
+    return True
 
 
 @dataclass(frozen=True)
@@ -180,6 +208,8 @@ def build_inbound_event_handler(
             )
             if automation_paused is None:
                 raise RuntimeError("Dialog session could not be loaded")
+            if automation_paused:
+                automation_paused = not await _unpause_if_missed(db, context)
             history = await _load_history(
                 db,
                 session_id=context.session_id,

@@ -566,7 +566,7 @@ def test_timed_escalation_offers_repeat_and_accept():
             assert transition.missed
             assert escalation.status == "missed"
             assert escalation.missed_at == now + timedelta(minutes=5)
-            assert dialog.automation_paused
+            assert not dialog.automation_paused
             assert transition.notification == "Все операторы заняты, обратитесь чуть позже"
 
             second_dialog = DialogSession(

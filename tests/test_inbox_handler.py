@@ -38,6 +38,39 @@ def _lease() -> SessionLease:
     )
 
 
+@pytest.mark.parametrize(
+    ("latest_status", "expected_unpaused"),
+    [
+        ("missed", True),
+        ("open", False),
+        ("searching", False),
+        ("resolved", False),
+    ],
+)
+def test_unpause_if_missed(latest_status, expected_unpaused):
+    class _Db:
+        def __init__(self):
+            self.updated = False
+
+        async def scalar(self, statement):
+            return latest_status
+
+        async def execute(self, statement):
+            self.updated = True
+
+    async def scenario():
+        db = _Db()
+        unpaused = await inbox_handler._unpause_if_missed(
+            db,
+            SimpleNamespace(project_id="project-1", session_id="session-1"),
+        )
+        return db.updated, unpaused
+
+    updated, unpaused = asyncio.run(scenario())
+    assert updated is expected_unpaused
+    assert unpaused is expected_unpaused
+
+
 def test_retry_reset_releases_lease_and_restores_received_status(monkeypatch):
     event = SimpleNamespace(
         id="event-1",

@@ -1214,7 +1214,7 @@ async def advance_escalation_offer(
         await release_current_offer()
         escalation.status = "missed"
         escalation.missed_at = now
-        dialog.automation_paused = True
+        dialog.automation_paused = False
         _audit(
             session,
             account_id=account_id,
