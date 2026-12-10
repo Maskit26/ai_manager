@@ -1,5 +1,7 @@
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -19,6 +21,7 @@ from ai_seller_core.api.v1 import realtime as realtime_api
 from ai_seller_core.api.v1.realtime import RealtimeHub, RealtimePoller
 from ai_seller_core.api.v1.router import router as v1_router
 from ai_seller_core.core.config import Settings
+from ai_seller_core.dialog.runtime import LLMUsage
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.jobs.development_handlers import build_development_handlers
 from ai_seller_core.jobs.worker import Worker
@@ -219,7 +222,15 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
 
             async def record_history(runtime, message):
                 captured_history.append(message.history)
-                return await original_respond(runtime, message)
+                result = await original_respond(runtime, message)
+                return replace(
+                    result,
+                    llm_usage=LLMUsage(
+                        input_tokens=8,
+                        output_tokens=3,
+                        dancoin_cost=Decimal("0.02"),
+                    ),
+                )
 
             monkeypatch.setattr(ScenarioRuntime, "respond", record_history)
 
@@ -341,6 +352,10 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     ("user", "edited question"),
                     ("assistant", "edited answer"),
                 ]
+                assert items[0]["input_tokens"] is None
+                assert items[-1]["input_tokens"] == 8
+                assert items[-1]["output_tokens"] == 3
+                assert items[-1]["dancoin_cost"] == "0.02"
                 assert items[-1]["draft_revision"] == 7
                 assert captured_history[-1] == (
                     {"role": "user", "content": "first question"},

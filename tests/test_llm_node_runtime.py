@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 
 import pytest
 
@@ -8,7 +9,13 @@ from ai_seller_core.dialog.llm_node_executor import (
     ProviderLLMNodeExecutor,
     _node_prompt,
 )
-from ai_seller_core.dialog.runtime import InboundMessage, ModelTurn, ToolCall
+from ai_seller_core.dialog.runtime import (
+    InboundMessage,
+    LLMUsage,
+    ModelTurn,
+    ToolCall,
+    aggregate_llm_usage,
+)
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.persistence.agent_releases import (
     AgentConfigValidationError,
@@ -126,6 +133,7 @@ async def test_llm_node_routes_only_through_declared_outcome() -> None:
                 stage_complete=True,
                 outcome="ready",
                 extracted_values={"product_type": "boots", "budget": "1500.00"},
+                usage=LLMUsage(12, 5, Decimal("0.03")),
             )
         ]
     )
@@ -156,6 +164,7 @@ async def test_llm_node_routes_only_through_declared_outcome() -> None:
     assert result.stage_complete is True
     assert result.active_scenario_id is None
     assert result.active_node_id is None
+    assert result.llm_usage == LLMUsage(12, 5, Decimal("0.03"))
     assert [(item.key, item.value) for item in result.variable_updates] == [
         ("product_type", "boots"),
         ("budget", "1500.00"),
@@ -645,7 +654,14 @@ async def test_provider_executor_routes_each_model_call_through_billing(
             messages=kwargs["messages"],
             tools=kwargs["tools"],
         )
-        return SimpleNamespace(response=turn)
+        return SimpleNamespace(
+            response=turn,
+            usage_record=SimpleNamespace(
+                input_tokens=12,
+                output_tokens=4,
+                dancoin_cost=Decimal("0.05"),
+            ),
+        )
 
     sentinel = object()
     monkeypatch.setattr(llm_node_executor, "run_billed_llm_call", fake_billed_call)
@@ -668,10 +684,32 @@ async def test_provider_executor_routes_each_model_call_through_billing(
     )
 
     assert result.response_text == "Done"
+    assert result.usage is not None
+    assert result.usage.input_tokens == 12
+    assert result.usage.output_tokens == 4
+    assert result.usage.dancoin_cost == Decimal("0.05")
     assert captured["model_id"] == "agent-model"
     assert captured["price_version"] == 3
     assert captured["project_id"] == "project"
     assert len(captured["operation_id"]) == 64
+
+
+def test_aggregate_llm_usage_sums_calls_without_inventing_missing_values() -> None:
+    usage = aggregate_llm_usage(
+        [
+            LLMUsage(12, 4, Decimal("0.03")),
+            LLMUsage(8, 3, Decimal("0.02")),
+        ]
+    )
+    assert usage == LLMUsage(20, 7, Decimal("0.05"))
+
+    incomplete = aggregate_llm_usage(
+        [
+            LLMUsage(12, None, None),
+            LLMUsage(8, 3, Decimal("0.02")),
+        ]
+    )
+    assert incomplete == LLMUsage(20, None, None)
 
 
 @pytest.mark.anyio

@@ -1,5 +1,6 @@
 from collections.abc import Collection
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Protocol
 
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
@@ -19,6 +20,43 @@ class InboundMessage:
 
 
 @dataclass(frozen=True)
+class LLMUsage:
+    input_tokens: int | None
+    output_tokens: int | None
+    dancoin_cost: Decimal | None
+
+
+def aggregate_llm_usage(usages: Collection[LLMUsage]) -> LLMUsage | None:
+    items = tuple(usages)
+    if not items:
+        return None
+
+    input_tokens = [usage.input_tokens for usage in items]
+    output_tokens = [usage.output_tokens for usage in items]
+    costs = [usage.dancoin_cost for usage in items]
+    return LLMUsage(
+        input_tokens=(
+            sum(value for value in input_tokens if value is not None)
+            if all(value is not None for value in input_tokens)
+            else None
+        ),
+        output_tokens=(
+            sum(value for value in output_tokens if value is not None)
+            if all(value is not None for value in output_tokens)
+            else None
+        ),
+        dancoin_cost=(
+            sum(
+                (value for value in costs if value is not None),
+                start=Decimal("0"),
+            )
+            if all(value is not None for value in costs)
+            else None
+        ),
+    )
+
+
+@dataclass(frozen=True)
 class DialogRuntimeResult:
     outbound_texts: tuple[str, ...] = ()
     handoff_reason: str | None = None
@@ -26,6 +64,7 @@ class DialogRuntimeResult:
     active_scenario_id: str | None = None
     active_node_id: str | None = None
     variable_updates: tuple["DialogVariableUpdate", ...] = ()
+    llm_usage: LLMUsage | None = None
 
 
 @dataclass(frozen=True)

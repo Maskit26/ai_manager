@@ -1,8 +1,10 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -10,6 +12,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    Numeric,
     PrimaryKeyConstraint,
     String,
     Text,
@@ -724,6 +727,17 @@ class AgentTestMessage(Base):
             "(role = 'assistant' AND draft_revision IS NOT NULL AND draft_revision > 0)",
             name="ck_agent_test_messages_draft_revision",
         ),
+        CheckConstraint(
+            "(input_tokens IS NULL OR input_tokens >= 0) AND "
+            "(output_tokens IS NULL OR output_tokens >= 0) AND "
+            "(dancoin_cost IS NULL OR dancoin_cost >= 0)",
+            name="ck_agent_test_messages_usage_nonnegative",
+        ),
+        CheckConstraint(
+            "role = 'assistant' OR "
+            "(input_tokens IS NULL AND output_tokens IS NULL AND dancoin_cost IS NULL)",
+            name="ck_agent_test_messages_usage_assistant_only",
+        ),
         Index("ix_agent_test_messages_session_created", "test_session_id", "created_at"),
     )
 
@@ -746,6 +760,9 @@ class AgentTestMessage(Base):
     draft_revision: Mapped[int | None] = mapped_column(Integer)
     handoff_preview_reason: Mapped[str | None] = mapped_column(Text)
     failure_code: Mapped[str | None] = mapped_column(String(100))
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    dancoin_cost: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

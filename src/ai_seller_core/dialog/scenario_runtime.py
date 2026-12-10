@@ -22,6 +22,8 @@ from ai_seller_core.dialog.runtime import (
     DialogRuntimeResult,
     DialogVariableUpdate,
     InboundMessage,
+    LLMUsage,
+    aggregate_llm_usage,
 )
 from ai_seller_core.scenarios.config import (
     ActionNode,
@@ -48,6 +50,7 @@ class _ScenarioState(TypedDict, total=False):
     active_scenario_id: str
     active_node_id: str
     variable_updates: tuple[DialogVariableUpdate, ...]
+    llm_usages: tuple[LLMUsage, ...]
     project_currency: str | None
     project_id: str
     session_id: str
@@ -146,6 +149,7 @@ class ScenarioRuntime:
                     "history": message.history,
                     "variables": message.variables,
                     "variable_updates": (),
+                    "llm_usages": (),
                     "active_scenario_id": "",
                     "active_node_id": "",
                     "project_currency": message.project_currency,
@@ -164,10 +168,17 @@ class ScenarioRuntime:
                     "handoff_reason": f"invalid_llm_result:{scenario.id}",
                 },
             )
-            return DialogRuntimeResult(handoff_reason=f"invalid_llm_result:{scenario.id}")
+            return DialogRuntimeResult(
+                handoff_reason=f"invalid_llm_result:{scenario.id}",
+                llm_usage=exc.usage,
+            )
         outbound_texts = tuple(result.get("outbound_texts", []))
+        llm_usage = aggregate_llm_usage(result.get("llm_usages", ()))
         if not outbound_texts:
-            return DialogRuntimeResult(handoff_reason="unmatched_scenario")
+            return DialogRuntimeResult(
+                handoff_reason="unmatched_scenario",
+                llm_usage=llm_usage,
+            )
         stage_complete = result.get("stage_complete")
         active_scenario_id = result.get("active_scenario_id") or None
         active_node_id = result.get("active_node_id") or None
@@ -178,11 +189,13 @@ class ScenarioRuntime:
                 active_scenario_id=active_scenario_id,
                 active_node_id=active_node_id,
                 variable_updates=result.get("variable_updates", ()),
+                llm_usage=llm_usage,
             )
         return DialogRuntimeResult(
             outbound_texts=outbound_texts,
             stage_complete=stage_complete,
             variable_updates=result.get("variable_updates", ()),
+            llm_usage=llm_usage,
         )
 
     def _resumable_scenario(
@@ -306,31 +319,53 @@ def _build_node(
         if isinstance(node, LlmNode):
             if llm_node_executor is None:
                 raise LLMNodeExecutionError(f"LLM node {node.id!r} has no configured executor")
-            execution = await llm_node_executor.execute(
-                node=node,
-                scenario_id=scenario_id,
-                message=state.get("event_text", ""),
-                history=state.get("history", ()),
-                variables=state.get("variables", {}),
-                project_currency=state.get("project_currency"),
-                project_id=state.get("project_id", ""),
-                session_id=state.get("session_id", ""),
-                correlation_id=state.get("correlation_id", ""),
-                skills=skills,
-            )
+            try:
+                execution = await llm_node_executor.execute(
+                    node=node,
+                    scenario_id=scenario_id,
+                    message=state.get("event_text", ""),
+                    history=state.get("history", ()),
+                    variables=state.get("variables", {}),
+                    project_currency=state.get("project_currency"),
+                    project_id=state.get("project_id", ""),
+                    session_id=state.get("session_id", ""),
+                    correlation_id=state.get("correlation_id", ""),
+                    skills=skills,
+                )
+            except LLMNodeExecutionError as exc:
+                failed_usages = state.get("llm_usages", ())
+                if exc.usage is not None:
+                    failed_usages = (*failed_usages, exc.usage)
+                raise LLMNodeExecutionError(
+                    str(exc),
+                    usage=aggregate_llm_usage(failed_usages),
+                ) from exc
+            llm_usages = state.get("llm_usages", ())
+            if execution.usage is not None:
+                llm_usages = (*llm_usages, execution.usage)
             if execution.stage_complete:
                 declared_outcomes = {outcome.id for outcome in node.outcomes}
                 if execution.outcome not in declared_outcomes:
                     raise LLMNodeExecutionError(
-                        "LLM node selected an unknown outcome"
+                        "LLM node selected an unknown outcome",
+                        usage=aggregate_llm_usage(llm_usages),
                     )
             elif execution.outcome is not None:
-                raise LLMNodeExecutionError("Incomplete LLM node must not select an outcome")
-            updates = to_variable_updates(
-                execution,
-                node=node,
-                scenario_id=scenario_id,
-            )
+                raise LLMNodeExecutionError(
+                    "Incomplete LLM node must not select an outcome",
+                    usage=aggregate_llm_usage(llm_usages),
+                )
+            try:
+                updates = to_variable_updates(
+                    execution,
+                    node=node,
+                    scenario_id=scenario_id,
+                )
+            except LLMNodeExecutionError as exc:
+                raise LLMNodeExecutionError(
+                    str(exc),
+                    usage=aggregate_llm_usage(llm_usages),
+                ) from exc
             all_updates = (*state.get("variable_updates", ()), *updates)
             variables = dict(state.get("variables", {}))
             variables.update({update.key: update.value for update in updates})
@@ -344,6 +379,7 @@ def _build_node(
                 "active_scenario_id": ("" if execution.stage_complete else scenario_id),
                 "active_node_id": ("" if execution.stage_complete else node.id),
                 "variable_updates": all_updates,
+                "llm_usages": llm_usages,
                 "variables": variables,
             }
         return {}

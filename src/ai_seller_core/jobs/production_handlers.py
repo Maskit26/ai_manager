@@ -84,6 +84,8 @@ def build_production_handlers(
         ),
         "process_agent_test_chat_message": build_agent_test_chat_handler(
             session_factory=session_factory,
+            llm_node_executor_factory=llm_node_executor_factory,
+            embedding_provider_factory=embedding_provider_factory,
         ),
         "process_agent_test_chat_control": build_agent_test_chat_control_handler(
             session_factory=session_factory,

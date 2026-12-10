@@ -5,7 +5,7 @@ from pydantic import SecretStr
 from ai_seller_core.core.config import Settings
 from ai_seller_core.dialog.llm_node_executor import ProviderLLMNodeExecutor
 from ai_seller_core.dialog.resilient_provider import ResilientLLMProvider
-from ai_seller_core.jobs import cli
+from ai_seller_core.jobs import cli, production_handlers
 
 
 @pytest.mark.anyio
@@ -69,3 +69,45 @@ async def test_production_provider_factory_uses_resilience_per_model(
     finally:
         await max_api_client.aclose()
         await llm_api_client.aclose()
+
+
+@pytest.mark.anyio
+async def test_production_handlers_share_v2_factories_with_test_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def capture_test_chat_handler(**kwargs: object):
+        captured.update(kwargs)
+
+        async def handler(payload: dict[str, object]) -> None:
+            return None
+
+        return handler
+
+    def llm_factory(snapshot: dict[str, object]) -> object:
+        return object()
+
+    def embedding_factory() -> object:
+        return object()
+    monkeypatch.setattr(
+        production_handlers,
+        "build_agent_test_chat_handler",
+        capture_test_chat_handler,
+    )
+    max_api_client = httpx.AsyncClient()
+
+    try:
+        production_handlers.build_production_handlers(
+            worker_id="test-worker",
+            lease_seconds=60,
+            max_api_client=max_api_client,
+            session_factory=lambda: None,
+            llm_node_executor_factory=llm_factory,
+            embedding_provider_factory=embedding_factory,
+        )
+    finally:
+        await max_api_client.aclose()
+
+    assert captured["llm_node_executor_factory"] is llm_factory
+    assert captured["embedding_provider_factory"] is embedding_factory

@@ -4,8 +4,10 @@ from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
+from ai_seller_core.dialog.llm_node_executor import LLMNodeExecutor
 from ai_seller_core.dialog.runtime import InboundMessage
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
 from ai_seller_core.persistence.models import (
@@ -17,7 +19,7 @@ from ai_seller_core.persistence.models import (
 
 logger = logging.getLogger(__name__)
 
-SessionFactory = Callable[[], AsyncSession]
+SessionFactory = async_sessionmaker[AsyncSession]
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -68,7 +70,13 @@ def build_agent_test_chat_control_handler(
 
 
 def build_agent_test_chat_handler(
-    *, session_factory: SessionFactory
+    *,
+    session_factory: SessionFactory,
+    llm_node_executor_factory: Callable[
+        [dict[str, object]], LLMNodeExecutor
+    ]
+    | None = None,
+    embedding_provider_factory: Callable[[], EmbeddingProvider] | None = None,
 ) -> JobHandler:
     async def process_test_chat_message(payload: dict[str, Any]) -> None:
         test_session_id = str(payload["test_session_id"])
@@ -148,13 +156,30 @@ def build_agent_test_chat_handler(
                 for message in previous_messages
             )
             try:
-                runtime = ScenarioRuntime(draft.config)
+                llm_node_executor = (
+                    llm_node_executor_factory(draft.config)
+                    if llm_node_executor_factory is not None
+                    else None
+                )
+                embedding_provider = (
+                    embedding_provider_factory()
+                    if embedding_provider_factory is not None
+                    else None
+                )
+                runtime = ScenarioRuntime(
+                    draft.config,
+                    llm_node_executor=llm_node_executor,
+                    embedding_provider=embedding_provider,
+                    session_factory=session_factory,
+                )
                 result = await runtime.respond(
                     InboundMessage(
                         project_id=test_session.project_id,
                         session_id=test_session.id,
                         text=user_message.content,
-                        correlation_id=user_message.id,
+                        correlation_id=(
+                            f"test-chat:{test_session.id}:{user_message.id}"
+                        ),
                         history=history,
                     )
                 )
@@ -187,6 +212,21 @@ def build_agent_test_chat_handler(
                     status="succeeded",
                     draft_revision=draft.revision,
                     handoff_preview_reason=result.handoff_reason,
+                    input_tokens=(
+                        result.llm_usage.input_tokens
+                        if result.llm_usage is not None
+                        else None
+                    ),
+                    output_tokens=(
+                        result.llm_usage.output_tokens
+                        if result.llm_usage is not None
+                        else None
+                    ),
+                    dancoin_cost=(
+                        result.llm_usage.dancoin_cost
+                        if result.llm_usage is not None
+                        else None
+                    ),
                 )
                 session.add(assistant_message)
                 await session.flush()

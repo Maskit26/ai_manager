@@ -1,5 +1,6 @@
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -57,6 +58,9 @@ class TestChatMessageRead(BaseModel):
     draft_revision: int | None = None
     handoff_preview: dict[str, str] | None = None
     failure_code: str | None = None
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    dancoin_cost: Decimal | None = Field(default=None, ge=0)
 
 
 class TestChatSessionRead(BaseModel):
@@ -109,6 +113,9 @@ def _message_response(message: AgentTestMessage) -> dict[str, Any]:
         created_at=message.created_at,
         status=message.status,
         draft_revision=message.draft_revision,
+        input_tokens=message.input_tokens,
+        output_tokens=message.output_tokens,
+        dancoin_cost=message.dancoin_cost,
         failure_code=message.failure_code,
         handoff_preview=(
             {"reason": message.handoff_preview_reason}

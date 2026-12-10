@@ -13,7 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.model_contract import TokenCounterRegistry
 from ai_seller_core.dialog.provider_service import run_billed_llm_call
-from ai_seller_core.dialog.runtime import DialogVariableUpdate, LLMProvider, ToolExecutor
+from ai_seller_core.dialog.runtime import (
+    DialogVariableUpdate,
+    LLMProvider,
+    LLMUsage,
+    ToolExecutor,
+    aggregate_llm_usage,
+)
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.scenarios.config import (
     FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS,
@@ -57,7 +63,9 @@ def _llm_node_output_schema(node: LlmNode) -> dict[str, object]:
 
 
 class LLMNodeExecutionError(ValueError):
-    pass
+    def __init__(self, message: str, *, usage: LLMUsage | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 @dataclass(frozen=True)
@@ -66,6 +74,7 @@ class LLMNodeExecution:
     stage_complete: bool
     outcome: str | None
     extracted_values: dict[str, object]
+    usage: LLMUsage | None = None
 
 
 _TOOLS_UNAVAILABLE_RESPONSE = (
@@ -246,6 +255,7 @@ class ProviderLLMNodeExecutor:
                 if callable(response_format_builder)
                 else {"type": "json_object"}
             )
+        call_usages: list[LLMUsage] = []
         for round_number in range(self._max_tool_rounds + 1):
             if self._session_factory is None:
                 if response_format is None:
@@ -259,6 +269,13 @@ class ProviderLLMNodeExecutor:
                         tools=available_tools,
                         response_format=response_format,
                     )
+                call_usages.append(
+                    LLMUsage(
+                        input_tokens=turn.input_tokens,
+                        output_tokens=turn.output_tokens,
+                        dancoin_cost=None,
+                    )
+                )
             else:
                 price_version = self._model_price_versions.get(model_id or "")
                 if price_version is None and not self._legacy_unpinned_prices:
@@ -318,6 +335,13 @@ class ProviderLLMNodeExecutor:
                     response_format=response_format,
                 )
                 turn = billed.response
+                call_usages.append(
+                    LLMUsage(
+                        input_tokens=billed.usage_record.input_tokens,
+                        output_tokens=billed.usage_record.output_tokens,
+                        dancoin_cost=billed.usage_record.dancoin_cost,
+                    )
+                )
             logging.getLogger(__name__).debug(
                 "LLM provider returned a turn",
                 extra={
@@ -331,14 +355,22 @@ class ProviderLLMNodeExecutor:
             if not turn.tool_calls:
                 break
             if self._tools is None:
-                return _tools_unavailable_execution(
+                unavailable = _tools_unavailable_execution(
                     scenario_id=scenario_id,
                     node_id=node.id,
                     tool_names=sorted({call.name for call in turn.tool_calls}),
                 )
+                return LLMNodeExecution(
+                    response_text=unavailable.response_text,
+                    stage_complete=unavailable.stage_complete,
+                    outcome=unavailable.outcome,
+                    extracted_values=unavailable.extracted_values,
+                    usage=aggregate_llm_usage(call_usages),
+                )
             if round_number == self._max_tool_rounds:
                 raise LLMNodeExecutionError(
-                    "LLM node exceeded the configured tool-call round limit"
+                    "LLM node exceeded the configured tool-call round limit",
+                    usage=aggregate_llm_usage(call_usages),
                 )
             model_messages.append(
                 {
@@ -374,13 +406,33 @@ class ProviderLLMNodeExecutor:
                     }
                 )
         else:
-            raise LLMNodeExecutionError("LLM node exited without a final response")
+            raise LLMNodeExecutionError(
+                "LLM node exited without a final response",
+                usage=aggregate_llm_usage(call_usages),
+            )
+
         if turn.text is None:
-            raise LLMNodeExecutionError("LLM node returned no structured response")
-        return parse_llm_node_execution(
-            turn.text,
-            node,
-            project_currency=project_currency,
+            raise LLMNodeExecutionError(
+                "LLM node returned no structured response",
+                usage=aggregate_llm_usage(call_usages),
+            )
+        try:
+            execution = parse_llm_node_execution(
+                turn.text,
+                node,
+                project_currency=project_currency,
+            )
+        except LLMNodeExecutionError as exc:
+            raise LLMNodeExecutionError(
+                str(exc),
+                usage=aggregate_llm_usage(call_usages),
+            ) from exc
+        return LLMNodeExecution(
+            response_text=execution.response_text,
+            stage_complete=execution.stage_complete,
+            outcome=execution.outcome,
+            extracted_values=execution.extracted_values,
+            usage=aggregate_llm_usage(call_usages),
         )
 
 
