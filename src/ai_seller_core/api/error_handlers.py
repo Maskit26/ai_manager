@@ -70,7 +70,7 @@ def _error_response(
     details: list[dict[str, str]] | None = None,
     headers: dict[str, str] | None = None,
 ) -> JSONResponse:
-    request_id = getattr(request.state, "request_id", None) or str(uuid4())
+    request_id = _request_id(request)
     error_body: dict[str, object] = {
         "code": code,
         "message": message,
@@ -85,11 +85,50 @@ def _error_response(
     )
 
 
+def _request_id(request: Request) -> str:
+    request_id = getattr(request.state, "request_id", None)
+    if request_id is None:
+        request_id = str(uuid4())
+        request.state.request_id = request_id
+    return request_id
+
+
+def _forbidden_reason(exc: Exception) -> str:
+    if isinstance(exc, ActiveMembershipRequired):
+        return "active_membership_required"
+    if isinstance(exc, StarletteHTTPException):
+        if exc.detail == "Insufficient scope":
+            return "insufficient_scope"
+        return "http_forbidden"
+    if isinstance(exc, AuthorizationError):
+        return {
+            "Role is not authorized to access this project": "project_role_denied",
+            "Principal is not authorized to access this dialog": "dialog_access_denied",
+            "Only the assigned operator can resolve this escalation": "assigned_operator_required",
+            "Required access scope is missing": "required_scope_missing",
+        }.get(str(exc), "authorization_denied")
+    return "unclassified_forbidden"
+
+
+def _log_forbidden(request: Request, exc: Exception) -> None:
+    logger.warning(
+        "Forbidden request",
+        extra={
+            "request_id": _request_id(request),
+            "status": 403,
+            "error_type": type(exc).__name__,
+            "error_reason": _forbidden_reason(exc),
+        },
+    )
+
+
 async def handle_http_error(
     request: Request,
     exc: StarletteHTTPException,
 ) -> JSONResponse:
     status_code = exc.status_code
+    if status_code == 403:
+        _log_forbidden(request, exc)
     return _error_response(
         request,
         status_code=status_code,
@@ -135,7 +174,8 @@ async def handle_unauthorized_error(request: Request, _exc: Exception) -> JSONRe
     )
 
 
-async def handle_forbidden_error(request: Request, _exc: Exception) -> JSONResponse:
+async def handle_forbidden_error(request: Request, exc: Exception) -> JSONResponse:
+    _log_forbidden(request, exc)
     return _error_response(
         request,
         status_code=403,

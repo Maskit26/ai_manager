@@ -12,6 +12,7 @@ _CONTEXT_FIELDS = (
     "queue",
     "job_id",
     "kind",
+    "request_id",
     "correlation_id",
     "inbox_event_id",
     "session_id",
