@@ -701,13 +701,13 @@ Test sessions/messages изолированы от production `chat_sessions`, �
 | `POST /agent/draft/validate` | `{ "config": AgentConfig }`; `Idempotency-Key` не нужен | `200 {"valid": true}`; ничего не сохраняет и не публикует |
 | `POST /agent/publish` | Без тела; обязателен `Idempotency-Key` | `201 AgentReleaseRead`: `id`, `project_id`, `agent_id`, `version`, `snapshot`, `created_at` |
 
-`PATCH /agent/draft` заменяет весь объект `config`, а не сливает отдельные поля. Допустимые ключи верхнего уровня: `prompt`, `tone`, `model_settings`, `skills`, `sales_rules`, `functions`, `response_settings`, `scenario_graph`. Layout передаётся отдельно: пропуск или `null` сохраняет прежний layout; `{}` очищает его; объект заменяет целиком. `GET /agent` возвращает активный `active_release_id`, но не snapshot активного релиза. Успешный `POST /agent/publish` возвращает snapshot нового immutable release и назначает его активным. Все существующие диалоговые сессии проекта переключаются на новый release; `active_scenario_id` и `active_node_id` сбрасываются, чтобы сценарий начался заново. История сообщений, переменные и `automation_paused` сохраняются; состояние сессии (`active`/`closed`) не меняется. При возобновлении сессии backend также сверяет её release с текущим активным и переключает устаревшую сессию.
+`PATCH /agent/draft` заменяет весь объект `config`, а не сливает отдельные поля. Допустимые ключи верхнего уровня: `prompt`, `tone`, `model_settings`, `skills`, `sales_rules`, `functions`, `response_settings`, `scenario_graph`. Layout передаётся отдельно: пропуск или `null` сохраняет прежний layout; `{}` очищает его; объект заменяет целиком. `GET /agent` возвращает активный `active_release_id`, но не snapshot активного релиза. Успешный `POST /agent/publish` возвращает snapshot нового immutable release и назначает его активным. Все существующие диалоговые сессии проекта переключаются на новый release. `active_scenario_id` и `active_node_id` сохраняются только если соответствующий сценарий и узел существуют и совместимы с проверенной projection нового release; иначе оба поля очищаются, и runtime безопасно начинает сценарий заново. История сообщений, переменные и `automation_paused` сохраняются; состояние сессии (`active`/`closed`) не меняется. **Текущая реализация очищает оба cursor-поля при каждой публикации; сохранение совместимого cursor — целевой контракт Части 6 и требует реализации и тестов.** При возобновлении сессии backend также сверяет её release с текущим активным и применяет то же правило совместимости cursor.
 
 **Установка шаблонов.** Канонический endpoint `POST /agent/draft/template-installations` принимает `{ "template_id": "...", "version": 1, "confirm_replace"?: true }` и требует `agents:write`, доступа `MANAGE` к проекту и `Idempotency-Key`. Ответ содержит `installation_id`, тип, точную исходную версию, скопированные ID и актуальный draft revision. Для типа `agent` требуется `confirm_replace: true`: опубликованный `AgentConfig` заменяет весь draft config как стартовый пресет; отдельный `draft_layout` не меняется. Для типа `scenario` копируется сценарий или bundle в `scenario_graph` с новыми ID и обновлёнными внутренними ссылками; для типа `skill` в `skills` добавляется новый объект с новым ID. Установка любого типа создаёт независимую копию в draft и запись происхождения установки; source version не меняется. Тип определяется сохранённой версией шаблона, а не доверяется входному payload.
 
 Owner/admin также могут собрать конфигурацию без шаблона: сценарии и группы задаются в `scenario_graph`, скиллы — в `skills`, через `PATCH /agent/draft`. Для сценариев сохраняются существующие проектные template endpoints и legacy installation route; они работают только с типом `scenario`. Общий каталог доступен только для чтения tenant-ам и возвращает опубликованные версии; все три типа общих шаблонов создаются и публикуются только platform admin через `platform:templates:write` и отдельную платформенную авторизацию.
 
-Установленную копию можно менять обычным `PATCH /agent/draft`; правки не меняют исходный шаблон или другие установки. Публикация через `POST /agent/publish` создаёт неизменяемый snapshot текущего draft, но не очищает и не заменяет сам draft. После публикации `GET /agent` возвращает сохранённый draft; открытые диалоги продолжают использовать закреплённый за ними release. Установка шаблона не выполняет автоматическое обновление, слияние или повторную синхронизацию существующих копий. Изменяющие запросы требуют `Idempotency-Key`; используются `agents:read` для чтения и `agents:write` для установки, редактирования и публикации.
+Установленную копию можно менять обычным `PATCH /agent/draft`; правки не меняют исходный шаблон или другие установки. Публикация через `POST /agent/publish` создаёт неизменяемый snapshot текущего draft, но не очищает и не заменяет сам draft. После публикации `GET /agent` возвращает сохранённый draft; runtime не читает изменяемый draft. До публикации диалоги используют назначенный им release. Публикация переключает сессии проекта на новый release, поэтому следующее входящее событие в открытом диалоге исполняется с новой конфигурацией Agent и новыми навыками. Установка шаблона не выполняет автоматическое обновление, слияние или повторную синхронизацию существующих копий. Изменяющие запросы требуют `Idempotency-Key`; используются `agents:read` для чтения и `agents:write` для установки, редактирования и публикации.
 
 `POST /agent/rollback` переключает `active_release_id` на выбранный существующий релиз и переводит все существующие диалоговые сессии проекта на него. `active_scenario_id` и `active_node_id` сбрасываются; история сообщений, переменные и `automation_paused` сохраняются, состояние сессии не меняется. При возобновлении сессии backend также сверяет её release с текущим активным и переключает устаревшую сессию. Rollback не меняет snapshots релизов, `agent_drafts`, записи `scenario_template_installations` или версии исходного шаблона. Поэтому после отката `GET /agent` возвращает переключённый `active_release_id` вместе с сохранённым актуальным draft; дальнейшее редактирование и публикация продолжаются с этого draft.
 
@@ -773,7 +773,7 @@ LLM-узел имеет обязательные поля `id`, `type: "llm"`, `
 
 Для каждого платного LLM/embedding-вызова runtime передаёт `operation_id`, `account_id`, `project_id`, `model_id`, `price_version`, `period_start` и рассчитанный `maximum_cost`. Сервер до передачи данных провайдеру выполняет entitlement check и атомарно резервирует `maximum_cost`. Для расчёта резерва используется точный `TokenCounter` выбранной модели и актуальная цена; отсутствие счётчика, цены или версии цены блокирует платный вызов. Фактический usage после ответа и settlement привязываются к тому же `operation_id`: подтверждённый отказ освобождает резерв, а неоднозначный timeout/ответ сохраняет его для сверки и reconciliation. Неизвестный tool ID или outcome, отсутствующий в схеме узла, не исполняется и переводит ход в безопасную диагностируемую ошибку.
 
-Узел работает в закреплённом release сессии. Публикация нового release или возобновление существующего диалога не меняет `release_id` сессии; новый release применяется к новым сессиям. Один ход ограничен 4 LLM-вызовами, 4 tool rounds, 66 шагами графа и timeout 30 секунд на один внешний вызов. Повтор допускается только для подтверждённой безопасной временной ошибки; extraction repair — одна попытка.
+Узел работает с release, на который ссылается сессия. Публикация переключает сессии проекта на новый release; при возобновлении устаревшая сессия выравнивается с активным release с применением правила совместимости cursor из §13. Поэтому следующее входящее событие открытого диалога использует новую конфигурацию Agent. Один ход ограничен 4 LLM-вызовами, 4 tool rounds, 66 шагами графа и timeout 30 секунд на один внешний вызов. Повтор допускается только для подтверждённой безопасной временной ошибки; extraction repair — одна попытка.
 
 ```json
 {
@@ -963,3 +963,129 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
 - `BACKEND_MVP_TZ.md`, Part 2.5, item 11: billing endpoint inventory.
 - `BACKEND_MVP_TZ.md`, session lifecycle sections: API/webhook persists Inbox + durable job; only Dialog Worker owns session lifecycle.
 - `BACKEND_MVP_TZ.md`, backlog: public project archive/delete/restore endpoints belong to Part 4; real provider and server scheduler work requires deployment credentials/server.
+
+## 13. Контракт настроек Части 6: Agent release и настройки диалога проекта
+
+### Профиль Agent и настройки LLM-узла
+
+- `prompt`, `tone`, `skills`, `model_settings` и `scenario_graph` входят в конфигурацию Agent. Runtime читает их из immutable release, назначенного сессии, через его проверенную проекцию `agent_release_runtime_projections`; изменяемый draft в runtime не используется.
+- Каждый LLM-узел наследует `prompt`, `tone`, `skills` и все generation settings Agent. Узел может переопределить только `model_id`; `goal`, `completion_condition`, `outcomes`, `allowed_tools` и `extraction_schema` задаются на уровне узла. Сервер проверяет унаследованные настройки по capabilities выбранной модели. Валидация draft/публикация возвращает `422 invalid_agent_config` с диагностикой полей. Несовместимые generation settings дают `MODEL_PARAMETER_UNSUPPORTED`, превышение контекстного окна — `MODEL_CONTEXT_LIMIT_EXCEEDED`. Runtime блокирует вызов провайдера и возвращает безопасную диагностику; молча отбрасывать настройки или переключаться на другую модель нельзя.
+- Серверный слой safety-instructions добавляется backend и не входит в изменяемые tenant-поля draft/release; tenant endpoint для его изменения не предоставляется. Redaction ПДн, allowlist tools, проверка аргументов/схемы и результата остаются проверками на уровне кода.
+- Установка общего скилла создаёт его копию в draft Agent. `PATCH /agent/draft` сохраняет draft, но не меняет runtime. `POST /agent/publish` создаёт новый immutable release и переключает на него сессии проекта; следующее входящее событие использует новый release. Совместимый cursor сценария/узла сохраняется, несовместимый очищается. Опубликованный release не изменяется.
+
+### Типизированные настройки поведения диалога
+
+Настройки поведения диалога отделены от профиля Agent и от операций над отдельным диалогом в Dialog API. Они действуют на все каналы проекта; переопределения на уровне канала не предусмотрены. Функциональные категории сверены с [документацией Nextbot по настройкам агента](https://doc.nextbot.ru/functional/setting-up-agent); настройки за пределами Части 6 в этот объект не входят.
+
+Ниже — полное нормализованное значение `settings` версии 1. Все перечисленные ключи обязательны; все вложенные объекты закрыты (`additionalProperties: false`). `null` и пустые массивы имеют описанную ниже семантику, а неизвестные ключи отклоняются.
+
+```json
+{
+  "schema_version": 1,
+  "history": {
+    "max_messages": 20,
+    "max_tokens": null,
+    "max_age_seconds": null
+  },
+  "operator": {
+    "pause_on_operator_message": false,
+    "ignore_first_operator_message": false,
+    "auto_resume_after_seconds": null,
+    "exclude_phrases": [],
+    "stop_phrases": [],
+    "resume_phrases": [],
+    "handoff": {
+      "accept_timeout_seconds": 30,
+      "search_window_minutes": 5,
+      "after_missed_action": "pause"
+    }
+  },
+  "inbound_buffer": {
+    "enabled": false,
+    "quiet_period_seconds": 10
+  },
+  "outbound_splitting": {
+    "enabled": false,
+    "split_mode": "double_newline",
+    "sentences_per_message": 3,
+    "custom_separator": null,
+    "delay_mode": "none",
+    "fixed_delay_seconds": 0,
+    "random_delay_min_seconds": 1,
+    "random_delay_max_seconds": 5,
+    "seconds_per_100_characters": 1,
+    "max_delay_seconds": 30,
+    "interrupt_on_customer_message": true
+  },
+  "schedule": {
+    "enabled": false,
+    "timezone": null,
+    "days_of_week": [],
+    "work_intervals": []
+  },
+  "media": {
+    "audio": {
+      "mode": "ignore",
+      "transcription_model_id": null,
+      "transcribe_operator_audio": false,
+      "fallback_text": null
+    },
+    "voice_reply": {
+      "enabled": false,
+      "voice_id": null
+    },
+    "image": {
+      "mode": "ignore",
+      "fallback_text": null
+    },
+    "video": {
+      "mode": "ignore",
+      "fallback_text": null
+    },
+    "files": {
+      "pdf_processing": false,
+      "unsupported_action": "ignore",
+      "fallback_text": null
+    }
+  }
+}
+```
+
+Defaults, types, limits and conditional validation:
+
+- Functional controls follow the Nextbot reference. Where it does not prescribe a default or numeric bound, the values in this contract are explicit project v1 choices, not claimed Nextbot defaults. These defaults intentionally preserve the current runtime: history remains limited to 20 prior messages; operator-triggered pause, buffering, splitting, schedule restriction and media processing are off. `10` seconds for the buffer is the Nextbot documentation's recommendation, not a claimed Nextbot default.
+- `schema_version` is integer constant `1`. `history.max_messages` is an integer from 1 to 1000; `max_tokens` is `null` (disabled) or an integer from 1 to 1,000,000; `max_age_seconds` is `null` (disabled) or an integer from 60 to 31,536,000. Enabled limits apply together to prior context; the current inbound message is not counted. They restrict only messages sent to the model, never stored chat history. If the current input alone exceeds the model context, return `MODEL_CONTEXT_LIMIT_EXCEEDED`; do not silently truncate it.
+- `operator.pause_on_operator_message` and `ignore_first_operator_message` are booleans. The latter affects only whether the first operator message can trigger this configured pause. `auto_resume_after_seconds` is `null` (disabled) or an integer from 1 to 604,800; after the interval elapses, resume only when the next customer message arrives. Existing pause-on-handoff behavior remains in effect. `exclude_phrases`, `stop_phrases` and `resume_phrases` are arrays of at most 100 trimmed strings, each 1–200 characters, matched as case-insensitive substrings. An excluded phrase suppresses operator-message pause; stop/resume phrases act on customer messages; stop wins if both match one message. `operator.handoff.accept_timeout_seconds` is an integer 1–3600, `search_window_minutes` is an integer 1–1440, and `after_missed_action` is `pause` or `resume_on_unmatched`.
+- `inbound_buffer.quiet_period_seconds` is an integer 1–300. When enabled, sequential customer messages and supported media are collected in arrival order; every new arrival restarts the quiet-period timer.
+- `outbound_splitting.split_mode` is `double_newline`, `single_newline`, `sentence_count` or `custom_separator`. `sentences_per_message` is an integer 1–30. `custom_separator` is `null` or a 1–100 character literal and is required when the selected mode is `custom_separator`; the separator is removed and empty chunks are omitted. `delay_mode` is `none`, `fixed`, `random` or `text_length`. Fixed delay is an integer 0–30 seconds; random minimum/maximum are integers 1–30 with maximum greater than or equal to minimum; `seconds_per_100_characters` and `max_delay_seconds` are integers 0–30. Text-length delay is `min(max_delay_seconds, ceil(chunk_characters / 100 * seconds_per_100_characters))`. Delay is between consecutive chunks. If `interrupt_on_customer_message` is true, a new customer message cancels the unsent chunks.
+- `schedule.enabled=false` means the agent is available at all times. When enabled, `timezone=null` inherits `Project.timezone`; otherwise it must be a valid IANA timezone. `days_of_week` contains unique values from `monday` through `sunday`; `work_intervals` contains `{ "start": "HH:MM", "end": "HH:MM" }` entries. Enabled schedules require at least one day and interval. Intervals are same-day, `start < end`, non-overlapping, start-inclusive and end-exclusive; overnight windows are represented as separate intervals on adjacent days. Outside the schedule, retain inbound events but do not start an automated turn.
+- `media.audio.mode` is `ignore`, `transcribe` or `fallback_reply`. Transcription requires `transcription_model_id` identifying an available audio-transcription model; `transcribe_operator_audio=true` is valid only when mode is `transcribe`. `media.image.mode` and `media.video.mode` are `ignore`, `recognize` or `fallback_reply`; recognition requires the effective LLM-node model to advertise the relevant vision/video capability. `media.voice_reply.enabled=true` requires an available `voice_id`. `media.files.pdf_processing` enables PDF processing; when false, PDFs follow `unsupported_action`. That action is `ignore` or `fallback_reply` and applies to unsupported file types. For each `fallback_reply` mode, `fallback_text` is required and non-empty; otherwise it is `null`. `ignore` sends no automatic reply. Requesting an unavailable model capability returns `422 MODEL_CAPABILITY_MISMATCH`, without silent fallback.
+
+### API для Bitrix BFF и revision
+
+Настройки — независимый revisioned ресурс проекта, а не поля `AgentRelease.snapshot`. В начале каждой worker-операции runtime получает проверенную проекцию release сессии и активную revision настроек проекта, затем собирает runtime-конфигурацию в памяти. Новая revision автоматически действует на все диалоги проекта при следующей обработке; текущая выполняющаяся операция сохраняет загруженный snapshot. Объединённый объект не сохраняется в release или projection.
+
+| Method | Route | Contract |
+|---|---|---|
+| `GET` | `/api/v1/projects/{project_id}/dialog-settings` | Возвращает `{ project_id, revision, settings, updated_at }`; `settings` содержит все нормализованные значения и defaults. Требуются `projects:read` и доступ на чтение проекта. |
+| `PATCH` | `/api/v1/projects/{project_id}/dialog-settings` | Полностью заменяет `settings` объектом версии 1 из этой секции. Требуются `projects:write`, уровень доступа `MANAGE` к проекту, роль owner/admin, `Idempotency-Key` и `If-Match: "<revision>"` с последней прочитанной revision. |
+
+Успешное изменение возвращает полный нормализованный ресурс и новый ETag. Revision начинается с 1 и увеличивается на 1 только при изменении нормализованного объекта; предыдущие revisions неизменяемы. Невалидное тело не создаёт revision. Bitrix BFF вызывает endpoints в авторизованном контексте пользователя и не получает прямого доступа к БД, credentials сервера или safety-instructions.
+
+Форма ответа GET/PATCH: `{ "project_id": "<project UUID>", "revision": <integer >= 1>, "settings": <полный объект v1>, "updated_at": "<RFC 3339 UTC timestamp>" }`; GET передаёт ту же revision также в заголовке `ETag: "<revision>"`. Тело PATCH имеет форму `{ "settings": <полный объект v1> }`, все ключи схемы обязательны; частичное обновление и неизвестные ключи не допускаются.
+
+Ошибки API используют объект `{ "error": { "code": "...", "message": "...", "details": [{ "field": "...", "reason": "..." }] } }`. Устаревший `If-Match` возвращает `409 SETTINGS_REVISION_CONFLICT` с текущей revision; неверная структура или значение — `422 INVALID_DIALOG_SETTINGS` с путями полей. Несовместимые настройки модели возвращают `422 MODEL_PARAMETER_UNSUPPORTED`, `422 MODEL_CAPABILITY_MISMATCH` или `422 MODEL_CONTEXT_LIMIT_EXCEEDED`. При несовместимости, обнаруженной после публикации нового release, runtime блокирует вызов провайдера и выдаёт безопасную диагностику; автоматического downgrade нет.
+
+`agent_release_runtime_projections` остаются чистой проекцией одного immutable `AgentRelease.snapshot`. Отдельное хранение и API являются целевым контрактом, а не уже реализованной сущностью или маршрутом; миграция и rollout выполняются на последующем этапе реализации.
+
+### Совместимость и хранение `response_settings`
+
+`response_settings.unmatched_action` остаётся в Agent release, поскольку определяет поведение диспетчеризации сценария при отсутствии совпадений. Операционные поля `operator_accept_timeout_seconds`, `operator_search_window_minutes` и `after_missed_action` представлены в `operator.handoff` настроек проекта. Существующие immutable releases не переписываются. Миграция серверной БД должна создать начальную revision проекта с эффективными значениями из активной конфигурации, сохранив значения уже созданных записей эскалаций.
+
+### Критерии приёмки
+
+- Настройки Agent берутся из назначенного immutable release; на LLM-узле можно переопределить только `model_id`; несовместимость generation settings или model capabilities блокирует вызов с диагностикой.
+- Bitrix BFF может читать и полностью заменять типизированные настройки через указанные API; stale revision и ошибки валидации имеют определённые коды и field details.
+- Настройки поведения отделены от system prompt и Agent release; изменение переключает активную project revision без публикации Agent release.
+- Новая revision применяется при следующей обработке всех диалогов проекта, а уже выполняющаяся операция сохраняет свой snapshot.
+- Публикация нового Agent release обновляет сессии проекта, совместимый cursor сценария сохраняется, несовместимый сбрасывается.
