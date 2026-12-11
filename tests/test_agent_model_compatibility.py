@@ -38,7 +38,7 @@ def _model(model_id: str, capabilities: dict[str, object]) -> LlmModel:
         model_id=model_id,
         version=1,
         name=model_id,
-        is_active=False,
+        is_active=True,
         input_price_per_1k=Decimal("-1"),
         output_price_per_1k=Decimal("-1"),
         capabilities=capabilities,
@@ -109,6 +109,54 @@ def test_agent_model_compatibility_checks_node_model_override_and_tools():
         ("node-model", "tools", "incompatible"),
     }
     assert warnings[1]["node_id"] == "llm-node"
+
+
+def test_agent_model_compatibility_reports_missing_or_inactive_node_model():
+    config = {
+        "model_settings": {"model_id": "inactive-model"},
+        "scenario_graph": {
+            "scenarios": [
+                {"nodes": [{"id": "llm-node", "type": "llm"}]}
+            ]
+        },
+    }
+    inactive_model = _model("inactive-model", {})
+    inactive_model.is_active = False
+
+    warnings = asyncio.run(
+        _agent_model_compatibility_warnings(
+            _MemorySession([inactive_model]),
+            config,
+        )
+    )
+
+    assert warnings == [
+        {
+            "model_id": "inactive-model",
+            "node_id": "llm-node",
+            "setting": "model_id",
+            "status": "unavailable",
+            "message": "Model 'inactive-model' is not in the active platform catalog.",
+        }
+    ]
+
+
+def test_agent_model_compatibility_warns_if_node_has_no_effective_model_id():
+    config = {
+        "model_settings": {},
+        "scenario_graph": {
+            "scenarios": [{"nodes": [{"id": "llm-node", "type": "llm"}]}]
+        },
+    }
+
+    warnings = asyncio.run(
+        _agent_model_compatibility_warnings(_MemorySession([]), config)
+    )
+
+    assert warnings[0]["model_id"] is None
+    assert warnings[0]["node_id"] == "llm-node"
+    assert warnings[0]["setting"] == "model_id"
+    assert warnings[0]["status"] == "unverified"
 
 
 def test_runtime_allows_unknown_temperature_capability_but_rejects_explicit_false():

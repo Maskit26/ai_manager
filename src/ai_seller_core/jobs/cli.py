@@ -110,6 +110,7 @@ def build_handlers(
             session_factory=billing_session_factory,
             model_price_versions=raw_price_versions,
             legacy_unpinned_prices="model_price_versions" not in release_snapshot,
+            model_settings=generation_settings,
         )
 
     def _embedding_provider_factory() -> BegetEmbeddingProvider:

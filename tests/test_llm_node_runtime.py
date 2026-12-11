@@ -682,7 +682,8 @@ async def test_provider_executor_routes_each_model_call_through_billing(
     )
     provider.model_id = "agent-model"
     provider.maximum_output_tokens = 20
-    provider.model_settings = {}
+    release_settings = {"temperature": 0.2}
+    provider.model_settings = dict(release_settings)
 
     async def count_request(
         *,
@@ -730,6 +731,7 @@ async def test_provider_executor_routes_each_model_call_through_billing(
         provider,
         session_factory=sentinel,
         model_price_versions={"agent-model": 3},
+        model_settings=release_settings,
     )
 
     result = await executor.execute(
@@ -752,6 +754,7 @@ async def test_provider_executor_routes_each_model_call_through_billing(
     assert captured["model_id"] == "agent-model"
     assert captured["price_version"] == 3
     assert captured["project_id"] == "project"
+    assert captured["model_settings"] == release_settings
     assert len(captured["operation_id"]) == 64
 
 

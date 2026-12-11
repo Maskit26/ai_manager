@@ -65,6 +65,7 @@ async def test_production_provider_factory_uses_resilience_per_model(
         assert isinstance(second_provider, ResilientLLMProvider)
         assert first_provider.model_id == "model-a"
         assert first_provider.model_settings == {"temperature": 0.7}
+        assert first_executor._model_settings == first_provider.model_settings
         assert first_provider.maximum_output_tokens == 256
         assert first_provider._temporary_retries == 1
         assert first_provider._circuit_breaker is second_provider._circuit_breaker

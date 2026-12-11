@@ -136,6 +136,7 @@ class ProviderLLMNodeExecutor:
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         model_price_versions: Mapping[str, int] | None = None,
         legacy_unpinned_prices: bool = False,
+        model_settings: Mapping[str, object] | None = None,
     ) -> None:
         if max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must not be negative")
@@ -149,6 +150,9 @@ class ProviderLLMNodeExecutor:
         self._session_factory = session_factory
         self._model_price_versions = dict(model_price_versions or {})
         self._legacy_unpinned_prices = legacy_unpinned_prices
+        self._model_settings = (
+            dict(model_settings) if model_settings is not None else None
+        )
 
     async def execute(
         self,
@@ -334,7 +338,11 @@ class ProviderLLMNodeExecutor:
                     operation_id=operation_id,
                     model_id=model_id or "",
                     price_version=price_version,
-                    model_settings=getattr(provider, "model_settings", None),
+                    model_settings=(
+                        self._model_settings
+                        if self._model_settings is not None
+                        else getattr(provider, "model_settings", None)
+                    ),
                     maximum_output_tokens=maximum_output_tokens,
                     messages=model_messages,
                     tools=available_tools,

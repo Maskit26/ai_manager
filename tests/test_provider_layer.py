@@ -104,9 +104,17 @@ class _Counter:
 
 
 
-def test_model_settings_reject_unsupported_or_unknown_values() -> None:
+def test_model_settings_allow_unverified_and_reject_unknown_values() -> None:
+    assert validate_model_settings(
+        {"temperature": 0.2},
+        capabilities={},
+    ) == {"temperature": 0.2}
+
     with pytest.raises(ModelSettingsError, match="does not support temperature"):
-        validate_model_settings({"temperature": 0.2}, capabilities={})
+        validate_model_settings(
+            {"temperature": 0.2},
+            capabilities={"temperature": False},
+        )
 
     with pytest.raises(ModelSettingsError, match="Extra inputs are not permitted"):
         validate_model_settings(
@@ -290,6 +298,84 @@ async def test_billed_call_requires_matching_provider_output_cap() -> None:
             maximum_output_tokens=100,
             messages=[{"role": "user", "content": "hello"}],
             tools=[],
+            period_start=datetime.now(UTC),
+        )
+
+    assert provider.calls == 0
+
+
+@pytest.mark.anyio
+async def test_billed_call_does_not_invoke_model_with_unsupported_temperature() -> None:
+    model = SimpleNamespace(
+        model_id="beget/model",
+        version=1,
+        input_price_per_1k=Decimal("0.50"),
+        output_price_per_1k=Decimal("0.06"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+        capabilities={"temperature": False, "tools": True, "context_window_tokens": 100},
+    )
+    provider = _Provider([ModelTurn(text="must not run")])
+    provider.model_id = "beget/model"
+    provider.maximum_output_tokens = 20
+    provider.model_settings = {"temperature": 0.2}
+    counters = TokenCounterRegistry()
+    counters.register("beget/model", _Counter(10))
+
+    with pytest.raises(ModelSettingsError, match="does not support temperature"):
+        await run_billed_llm_call(
+            _session_factory(model),
+            counters,
+            provider=provider,
+            account_id="account",
+            project_id="project",
+            operation_id="operation",
+            model_id="beget/model",
+            price_version=1,
+            model_settings={"temperature": 0.2},
+            maximum_output_tokens=20,
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+            period_start=datetime.now(UTC),
+        )
+
+    assert provider.calls == 0
+
+
+@pytest.mark.anyio
+async def test_billed_call_does_not_invoke_model_without_tool_support() -> None:
+    model = SimpleNamespace(
+        model_id="beget/model",
+        version=1,
+        input_price_per_1k=Decimal("0.50"),
+        output_price_per_1k=Decimal("0.06"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+        capabilities={"temperature": True, "tools": False, "context_window_tokens": 100},
+    )
+    provider = _Provider([ModelTurn(text="must not run")])
+    provider.model_id = "beget/model"
+    provider.maximum_output_tokens = 20
+    provider.model_settings = {}
+    counters = TokenCounterRegistry()
+    counters.register("beget/model", _Counter(10))
+
+    with pytest.raises(ModelSettingsError, match="does not support tools"):
+        await run_billed_llm_call(
+            _session_factory(model),
+            counters,
+            provider=provider,
+            account_id="account",
+            project_id="project",
+            operation_id="operation",
+            model_id="beget/model",
+            price_version=1,
+            model_settings={},
+            maximum_output_tokens=20,
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[{"type": "function", "function": {"name": "lookup"}}],
             period_start=datetime.now(UTC),
         )
 

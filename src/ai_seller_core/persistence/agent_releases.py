@@ -252,6 +252,8 @@ async def _agent_model_compatibility_warnings(
         model_settings = {}
 
     requirements: set[tuple[str, str | None, str]] = set()
+    selected_models: set[tuple[str, str | None]] = set()
+    warnings: list[dict[str, str | None]] = []
     if model_settings.get("temperature") is not None:
         requirements.update(
             (model_id, None, "temperature") for model_id in _configured_model_ids(config)
@@ -266,23 +268,44 @@ async def _agent_model_compatibility_warnings(
         for node in scenario.get("nodes", []):
             if not isinstance(node, dict) or node.get("type") != "llm":
                 continue
+            node_id = node.get("id")
+            node_id = node_id if isinstance(node_id, str) else None
+            model_id = node.get("model_id") or default_model_id
+            if not isinstance(model_id, str) or not model_id.strip():
+                warnings.append(
+                    {
+                        "model_id": None,
+                        "node_id": node_id,
+                        "setting": "model_id",
+                        "status": "unverified",
+                        "message": (
+                            "No model_id is configured on this LLM node or inherited "
+                            "from the Agent."
+                        ),
+                    }
+                )
+                continue
+            selected_models.add((model_id, node_id))
             if not node.get("allowed_tools"):
                 continue
-            model_id = node.get("model_id") or default_model_id
-            if isinstance(model_id, str):
-                node_id = node.get("id")
-                requirements.add(
-                    (model_id, node_id if isinstance(node_id, str) else None, "tools")
-                )
+            requirements.add((model_id, node_id, "tools"))
+
+    if (
+        isinstance(default_model_id, str)
+        and default_model_id.strip()
+        and not any(model_id == default_model_id for model_id, _ in selected_models)
+    ):
+        selected_models.add((default_model_id, None))
 
     embedding_model_id = get_settings().beget_embedding_model_id
     if embedding_model_id and _has_semantic_conditions(config):
         requirements.add((embedding_model_id, None, "embeddings"))
 
-    if not requirements:
-        return []
+    if not requirements and not selected_models:
+        return warnings
 
     model_ids = {model_id for model_id, _, _ in requirements}
+    model_ids.update(model_id for model_id, _ in selected_models)
     models = await db.scalars(
         select(LlmModel)
         .where(LlmModel.model_id.in_(model_ids))
@@ -292,7 +315,23 @@ async def _agent_model_compatibility_warnings(
     for model in models:
         latest_models.setdefault(model.model_id, model)
 
-    warnings: list[dict[str, str | None]] = []
+    for model_id, node_id in sorted(
+        selected_models, key=lambda item: (item[0], item[1] or "")
+    ):
+        model = latest_models.get(model_id)
+        if model is None or not model.is_active:
+            warnings.append(
+                {
+                    "model_id": model_id,
+                    "node_id": node_id,
+                    "setting": "model_id",
+                    "status": "unavailable",
+                    "message": (
+                        f"Model {model_id!r} is not in the active platform catalog."
+                    ),
+                }
+            )
+
     for model_id, node_id, setting in sorted(
         requirements, key=lambda item: (item[0], item[1] or "", item[2])
     ):

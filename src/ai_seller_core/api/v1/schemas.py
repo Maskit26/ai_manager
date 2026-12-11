@@ -348,7 +348,7 @@ class AgentDraftValidateRequest(BaseModel):
 
 
 class AgentCompatibilityWarningRead(BaseModel):
-    model_id: str
+    model_id: str | None
     node_id: str | None = None
     setting: str
     status: str
