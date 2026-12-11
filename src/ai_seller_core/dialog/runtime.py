@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
 
+from ai_seller_core.dialog.safety_policy import SERVER_SAFETY_INSTRUCTIONS
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 
@@ -152,6 +153,7 @@ class DialogRuntime:
         if not isinstance(safe_message, str):
             raise ValueError("Sanitized dialog message must be a string")
         model_messages = [
+            {"role": "system", "content": SERVER_SAFETY_INSTRUCTIONS},
             *safe_history,
             {"role": "user", "content": safe_message},
         ]

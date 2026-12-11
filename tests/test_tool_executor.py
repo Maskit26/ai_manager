@@ -187,6 +187,13 @@ async def test_llm_node_executes_only_declared_allowed_tools() -> None:
     )
 
     assert result.stage_complete is True
+    assert all(
+        messages[0]["role"] == "system"
+        and isinstance(messages[0]["content"], str)
+        and "### PLATFORM CONSTITUTION AND SECURITY (TOP PRIORITY)"
+        in messages[0]["content"]
+        for messages in provider.messages
+    )
     assert provider.tool_schemas[0]["function"]["name"] == "catalog.search"
     assert provider.messages[1][-1]["role"] == "tool"
     assert audit.records[0].tool_name == "catalog.search"

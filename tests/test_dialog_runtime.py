@@ -6,6 +6,7 @@ from ai_seller_core.dialog.runtime import (
     ModelTurn,
     ToolCall,
 )
+from ai_seller_core.dialog.safety_policy import SERVER_SAFETY_INSTRUCTIONS
 
 
 class Sanitizer:
@@ -17,10 +18,12 @@ class Provider:
     def __init__(self) -> None:
         self.calls = 0
         self.seen_messages: list[dict[str, object]] = []
+        self.messages_by_call: list[list[dict[str, object]]] = []
 
     async def generate(self, *, messages, tools) -> ModelTurn:
         self.calls += 1
         self.seen_messages = messages
+        self.messages_by_call.append(messages)
         if self.calls == 1:
             assert tools == [{"name": "search_products"}]
             return ModelTurn(
@@ -66,7 +69,11 @@ def test_runtime_sanitizes_and_executes_tools() -> None:
 
     assert answer == "Here are matching products."
     assert provider.calls == 2
-    assert provider.seen_messages[0]["content"] == "Find shoes, [email]"
+    assert all(
+        messages[0] == {"role": "system", "content": SERVER_SAFETY_INSTRUCTIONS}
+        for messages in provider.messages_by_call
+    )
+    assert provider.seen_messages[1]["content"] == "Find shoes, [email]"
     assert provider.seen_messages[-1] == {
         "role": "tool",
         "tool_call_id": "call-1",
@@ -105,6 +112,7 @@ def test_runtime_includes_persisted_history_before_inbound_text() -> None:
     class HistoryProvider:
         async def generate(self, *, messages, tools) -> ModelTurn:
             assert messages == [
+                {"role": "system", "content": SERVER_SAFETY_INSTRUCTIONS},
                 {"role": "assistant", "content": "Earlier answer"},
                 {"role": "user", "content": "Current question"},
             ]
