@@ -76,6 +76,18 @@ class ScenarioRuntime:
         if not isinstance(raw_skills, list):
             raise ValueError("Agent release skills must be a list")
         skills = tuple(SkillDefinition.model_validate(skill) for skill in raw_skills)
+        raw_prompt = release_snapshot.get("prompt", {})
+        if not isinstance(raw_prompt, dict):
+            raise ValueError("Agent release prompt must be an object")
+        agent_prompt = raw_prompt.get("text")
+        if agent_prompt is not None and not isinstance(agent_prompt, str):
+            raise ValueError("Agent release prompt.text must be a string")
+        raw_tone = release_snapshot.get("tone", {})
+        if not isinstance(raw_tone, dict):
+            raise ValueError("Agent release tone must be an object")
+        agent_tone = raw_tone.get("style")
+        if agent_tone is not None and not isinstance(agent_tone, str):
+            raise ValueError("Agent release tone.style must be a string")
         raw_price_versions = release_snapshot.get("model_price_versions", {})
         if not isinstance(raw_price_versions, dict) or any(
             not isinstance(model_id, str)
@@ -96,6 +108,8 @@ class ScenarioRuntime:
                     embedding_provider=embedding_provider,
                     llm_node_executor=llm_node_executor,
                     skills=skills,
+                    agent_prompt=agent_prompt,
+                    agent_tone=agent_tone,
                     session_factory=session_factory,
                     model_price_versions=model_price_versions,
                     legacy_unpinned_prices=legacy_unpinned_prices,
@@ -110,6 +124,10 @@ class ScenarioRuntime:
         self._embedding_provider = embedding_provider
         self._session_factory = session_factory
         self._model_price_versions = model_price_versions
+        self._legacy_unpinned_prices = legacy_unpinned_prices
+        self._skills = skills
+        self._agent_prompt = agent_prompt
+        self._agent_tone = agent_tone
 
     async def respond(self, message: InboundMessage) -> DialogRuntimeResult:
         if (message.active_scenario_id is None) != (message.active_node_id is None):
@@ -218,6 +236,12 @@ class ScenarioRuntime:
                     entry_node_id=node_id,
                     llm_node_executor=self._llm_node_executor,
                     embedding_provider=self._embedding_provider,
+                    skills=self._skills,
+                    agent_prompt=self._agent_prompt,
+                    agent_tone=self._agent_tone,
+                    session_factory=self._session_factory,
+                    model_price_versions=self._model_price_versions,
+                    legacy_unpinned_prices=self._legacy_unpinned_prices,
                 ),
             )
         return None
@@ -230,6 +254,8 @@ def _compile_scenario(
     llm_node_executor: LLMNodeExecutor | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     skills: tuple[SkillDefinition, ...] = (),
+    agent_prompt: str | None = None,
+    agent_tone: str | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     model_price_versions: Mapping[str, int] | None = None,
     legacy_unpinned_prices: bool = False,
@@ -245,6 +271,8 @@ def _compile_scenario(
                 llm_node_executor=llm_node_executor,
                 embedding_provider=embedding_provider,
                 skills=skills,
+                agent_prompt=agent_prompt,
+                agent_tone=agent_tone,
                 session_factory=session_factory,
                 model_price_versions=model_price_versions or {},
                 legacy_unpinned_prices=legacy_unpinned_prices,
@@ -289,6 +317,8 @@ def _build_node(
     llm_node_executor: LLMNodeExecutor | None,
     embedding_provider: EmbeddingProvider | None,
     skills: tuple[SkillDefinition, ...],
+    agent_prompt: str | None,
+    agent_tone: str | None,
     session_factory: async_sessionmaker[AsyncSession] | None,
     model_price_versions: Mapping[str, int],
     legacy_unpinned_prices: bool,
@@ -331,6 +361,8 @@ def _build_node(
                     session_id=state.get("session_id", ""),
                     correlation_id=state.get("correlation_id", ""),
                     skills=skills,
+                    agent_prompt=agent_prompt,
+                    agent_tone=agent_tone,
                 )
             except LLMNodeExecutionError as exc:
                 failed_usages = state.get("llm_usages", ())

@@ -2,14 +2,15 @@ from copy import deepcopy
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.core.config import get_settings
 from ai_seller_core.core.validation import ValidationIssue, format_field_path
 from ai_seller_core.dialog.model_contract import AgentModelSettings
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
 from ai_seller_core.persistence.agent_release_projection_service import (
-    prepare_release_runtime_projection,
+    get_verified_release_runtime_snapshot,
 )
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.entitlements_service import check_access
@@ -29,6 +30,7 @@ from ai_seller_core.scenarios.config import (
     SkillDefinition,
     validate_scenario_graph,
 )
+from ai_seller_core.scenarios.cursor import is_resumable_llm_cursor
 from ai_seller_core.scenarios.migration import (
     ScenarioGraphMigrationError,
     migrate_scenario_graph,
@@ -179,17 +181,25 @@ async def _pin_model_price_versions(
         ).all()
     )
     if include_embedding_model:
+        embedding_model_id = get_settings().beget_embedding_model_id
+        if not embedding_model_id:
+            raise AgentConfigValidationError(
+                "A release with semantic conditions requires a configured embedding model"
+            )
         embedding_models = [
-            model
-            for model in active_models
-            if model.capabilities.get("embeddings") is True
+            model for model in active_models if model.model_id == embedding_model_id
         ]
         if len(embedding_models) != 1:
             raise AgentConfigValidationError(
-                "A release with semantic conditions requires one active "
-                "embedding price model"
+                "A release with semantic conditions requires an active price "
+                f"version for embedding model {embedding_model_id!r}"
             )
         embedding_model = embedding_models[0]
+        if embedding_model.capabilities.get("embeddings") is False:
+            raise AgentConfigValidationError(
+                f"Embedding model {embedding_model.model_id!r} explicitly does not "
+                "support embeddings"
+            )
         context_window = embedding_model.capabilities.get("context_window_tokens")
         if (
             not isinstance(context_window, int)
@@ -227,10 +237,91 @@ async def validate_agent_draft_config(
     principal: Principal,
     project_id: str,
     config: dict[str, Any],
-) -> None:
+) -> list[dict[str, str | None]]:
     _require_transaction(db)
     await _require_configuration_access(db, principal=principal, project_id=project_id)
     _validate_config(config)
+    return await _agent_model_compatibility_warnings(db, config)
+
+
+async def _agent_model_compatibility_warnings(
+    db: AsyncSession, config: dict[str, Any]
+) -> list[dict[str, str | None]]:
+    model_settings = config.get("model_settings")
+    if not isinstance(model_settings, dict):
+        model_settings = {}
+
+    requirements: set[tuple[str, str | None, str]] = set()
+    if model_settings.get("temperature") is not None:
+        requirements.update(
+            (model_id, None, "temperature") for model_id in _configured_model_ids(config)
+        )
+
+    default_model_id = model_settings.get("model_id")
+    scenario_graph = config.get("scenario_graph")
+    scenarios = scenario_graph.get("scenarios", []) if isinstance(scenario_graph, dict) else []
+    for scenario in scenarios:
+        if not isinstance(scenario, dict):
+            continue
+        for node in scenario.get("nodes", []):
+            if not isinstance(node, dict) or node.get("type") != "llm":
+                continue
+            if not node.get("allowed_tools"):
+                continue
+            model_id = node.get("model_id") or default_model_id
+            if isinstance(model_id, str):
+                node_id = node.get("id")
+                requirements.add(
+                    (model_id, node_id if isinstance(node_id, str) else None, "tools")
+                )
+
+    embedding_model_id = get_settings().beget_embedding_model_id
+    if embedding_model_id and _has_semantic_conditions(config):
+        requirements.add((embedding_model_id, None, "embeddings"))
+
+    if not requirements:
+        return []
+
+    model_ids = {model_id for model_id, _, _ in requirements}
+    models = await db.scalars(
+        select(LlmModel)
+        .where(LlmModel.model_id.in_(model_ids))
+        .order_by(LlmModel.model_id, LlmModel.version.desc())
+    )
+    latest_models: dict[str, LlmModel] = {}
+    for model in models:
+        latest_models.setdefault(model.model_id, model)
+
+    warnings: list[dict[str, str | None]] = []
+    for model_id, node_id, setting in sorted(
+        requirements, key=lambda item: (item[0], item[1] or "", item[2])
+    ):
+        model = latest_models.get(model_id)
+        capability = model.capabilities.get(setting) if model is not None else None
+        if capability is True:
+            continue
+        status = "incompatible" if capability is False else "unverified"
+        if model is None:
+            message = (
+                f"Model {model_id!r} is not present in the catalog; "
+                f"support for {setting!r} could not be verified."
+            )
+        elif status == "incompatible":
+            message = f"Model {model_id!r} explicitly does not support {setting!r}."
+        else:
+            message = (
+                f"Model {model_id!r} has no verified capability for {setting!r}."
+            )
+        warnings.append(
+            {
+                "model_id": model_id,
+                "node_id": node_id,
+                "setting": setting,
+                "status": status,
+                "message": message,
+            }
+        )
+    return warnings
 
 
 async def _require_configuration_access(
@@ -518,19 +609,40 @@ async def save_agent_draft(
 async def _switch_project_dialogs_to_release(
     db: AsyncSession, *, project_id: str, release_id: str
 ) -> None:
-    await db.execute(
-        update(DialogSession)
-        .where(
-            DialogSession.project_id == project_id,
-            DialogSession.release_id != release_id,
+    dialogs = (
+        await db.scalars(
+            select(DialogSession)
+            .where(
+                DialogSession.project_id == project_id,
+                DialogSession.release_id != release_id,
+            )
+            .order_by(DialogSession.id)
+            .with_for_update()
         )
-        .values(
-            release_id=release_id,
-            active_scenario_id=None,
-            active_node_id=None,
-            version=DialogSession.version + 1,
+    ).all()
+    release = await db.scalar(
+        select(AgentRelease).where(
+            AgentRelease.project_id == project_id,
+            AgentRelease.id == release_id,
         )
     )
+    if release is None:
+        raise LookupError(
+            f"Agent release {release_id!r} does not exist in project {project_id!r}"
+        )
+    release_snapshot = await get_verified_release_runtime_snapshot(db, release)
+    graph = validate_scenario_graph(release_snapshot.get("scenario_graph"))
+
+    for dialog in dialogs:
+        if not is_resumable_llm_cursor(
+            graph,
+            scenario_id=dialog.active_scenario_id,
+            node_id=dialog.active_node_id,
+        ):
+            dialog.active_scenario_id = None
+            dialog.active_node_id = None
+        dialog.release_id = release_id
+        dialog.version += 1
 
 
 async def publish_agent_release(
@@ -560,6 +672,29 @@ async def publish_agent_release(
         raise LookupError(f"No draft exists for agent {agent.id!r}")
     canonical_config = _canonicalize_config(draft.config)
     _validate_config(canonical_config, published=True)
+    compatibility_warnings = await _agent_model_compatibility_warnings(
+        db, canonical_config
+    )
+    incompatible = [
+        warning
+        for warning in compatibility_warnings
+        if warning["status"] == "incompatible"
+    ]
+    if incompatible:
+        raise AgentConfigValidationError(
+            "Agent model settings are incompatible with selected models",
+            details=[
+                ValidationIssue(
+                    field=(
+                        f"config.scenario_graph.node.{warning['node_id']}.allowed_tools"
+                        if warning["setting"] == "tools" and warning["node_id"]
+                        else f"config.model_settings.{warning['setting']}"
+                    ),
+                    reason=str(warning["message"]),
+                )
+                for warning in incompatible
+            ],
+        )
     model_price_versions = await _pin_model_price_versions(
         db,
         _configured_model_ids(canonical_config),
@@ -584,8 +719,6 @@ async def publish_agent_release(
     )
     db.add(release)
     await db.flush()
-    await prepare_release_runtime_projection(db, release)
-
     agent.active_release_id = release.id
     if agent.status == "draft":
         agent.status = "active"

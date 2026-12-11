@@ -244,7 +244,7 @@ def test_accounts_projects_postgresql_migrations() -> None:
                 await connection.run_sync(upgrade)
                 assert await connection.scalar(text("SELECT count(*) FROM alembic_version")) == 1
                 assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-                    "20261226_typed_templates"
+                    "20261228_llm_model_meta"
                 )
                 assert (
                     await connection.scalar(select(User.id).where(User.id == "user-1")) == "user-1"
@@ -1477,12 +1477,13 @@ def test_agent_release_lifecycle_postgresql() -> None:
     import asyncio
     import os
     from datetime import UTC, datetime
+    from decimal import Decimal
     from uuid import uuid4
 
     import pytest
     from alembic import command
     from pydantic import ValidationError
-    from sqlalchemy import func, select, text, update
+    from sqlalchemy import func, insert, select, text, update
     from sqlalchemy.exc import DBAPIError
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -1509,6 +1510,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
         DialogSession,
         DialogVariable,
         DomainEvent,
+        LlmModel,
         OutboxMessage,
     )
     from ai_seller_core.persistence.project_service import create_project, update_project
@@ -1530,10 +1532,45 @@ def test_agent_release_lifecycle_postgresql() -> None:
             os.environ["DATABASE_URL"] = test_database_url
 
     def config_for(version: int) -> dict[str, object]:
+        def cursor_scenario(scenario_id: str, node_id: str) -> dict[str, object]:
+            return {
+                "id": scenario_id,
+                "group_id": "default",
+                "enabled": True,
+                "priority": 10,
+                "entry_node_id": "trigger",
+                "nodes": [
+                    {
+                        "id": "trigger",
+                        "type": "trigger",
+                        "event": "message.received",
+                    },
+                    {
+                        "id": node_id,
+                        "type": "llm",
+                        "goal": "Continue the conversation",
+                        "completion_condition": "The request is complete",
+                        "outcomes": [{"id": "done", "description": "Done"}],
+                    },
+                    {"id": "end", "type": "end"},
+                ],
+                "edges": [
+                    {"source": "trigger", "target": node_id},
+                    {"source": node_id, "target": "end", "branch": "done"},
+                ],
+            }
+
+        scenarios = [cursor_scenario("old-scenario", "old-node")]
+        if version == 1:
+            scenarios.append(cursor_scenario("removed-scenario", "removed-node"))
+
         return {
             "prompt": {"text": f"prompt-{version}"},
             "tone": {"style": "clear"},
-            "model_settings": {"temperature": 0.1 * version},
+            "model_settings": {
+                "model_id": "test-provider/model",
+                "temperature": 0.1 * version,
+            },
             "sales_rules": {"version": version},
             "functions": {"enabled": ["lookup"]},
             "response_settings": {
@@ -1544,11 +1581,20 @@ def test_agent_release_lifecycle_postgresql() -> None:
                 "after_missed_action": "pause",
             },
             "scenario_graph": {
-                "schema_version": 1,
-                "groups": [],
-                "scenarios": [],
+                "schema_version": 2,
+                "groups": [{"id": "default", "name": "Default"}],
+                "scenarios": scenarios,
             },
         }
+
+    def legacy_config_for(version: int) -> dict[str, object]:
+        config = config_for(version)
+        config["scenario_graph"] = {
+            "schema_version": 1,
+            "groups": [],
+            "scenarios": [],
+        }
+        return config
 
     async def verify() -> None:
         engine = create_async_engine(database_url, pool_size=2, max_overflow=0)
@@ -1636,6 +1682,18 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         account_id="agent-test-account",
                         grant_balance=Decimal("3.00"),
                     )
+                )
+                await connection.execute(
+                    insert(LlmModel),
+                    {
+                        "id": "agent-test-model",
+                        "model_id": "test-provider/model",
+                        "version": 1,
+                        "name": "Agent lifecycle test model",
+                        "input_price_per_1k": Decimal("0.00100000"),
+                        "output_price_per_1k": Decimal("0.00200000"),
+                        "is_active": True,
+                    },
                 )
 
             async with AsyncSession(engine) as db:
@@ -1893,7 +1951,9 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         project_id="agent-test-project",
                     )
                     expected_release_1, _ = migrate_agent_snapshot(config_for(1))
-                    expected_release_1["model_price_versions"] = {}
+                    expected_release_1["model_price_versions"] = {
+                        "test-provider/model": 1
+                    }
                     assert release_1.snapshot == expected_release_1
                     release_1_projection = await db.scalar(
                         select(AgentReleaseRuntimeProjection).where(
@@ -1921,17 +1981,17 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         project_id=release_1.project_id,
                         agent_id=release_1.agent_id,
                         version=100,
-                        snapshot=config_for(1),
+                        snapshot=legacy_config_for(1),
                     )
                     db.add(legacy_release)
                     await db.flush()
                     legacy_projection = await prepare_release_runtime_projection(db, legacy_release)
-                    assert legacy_release.snapshot == config_for(1)
+                    assert legacy_release.snapshot == legacy_config_for(1)
                     assert legacy_projection.status == "valid"
                     assert legacy_projection.migration_chain == ["v1->v2"]
                     assert (
                         legacy_projection.projection
-                        == migrate_agent_snapshot(legacy_release.snapshot)[0]
+                        == migrate_agent_snapshot(legacy_config_for(1))[0]
                     )
                     release_1_id = release_1.id
 
@@ -1955,6 +2015,24 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     existing_dialog.active_node_id = "old-node"
                     existing_dialog.variables = {"preserved": True}
                     initial_existing_version = existing_dialog.version
+                    incompatible_context = await open_or_resume_session(
+                        db,
+                        project_id="agent-test-project",
+                        channel_id="agent-test-channel",
+                        customer_id="agent-test-customer",
+                        external_chat_id="agent-test-chat-incompatible-cursor",
+                        worker_id="agent-test-worker",
+                        lease_seconds=60,
+                    )
+                    assert incompatible_context is not None
+                    assert incompatible_context.release_id == release_1_id
+                    incompatible_dialog = await db.get(
+                        DialogSession,
+                        incompatible_context.session_id,
+                    )
+                    assert incompatible_dialog is not None
+                    incompatible_dialog.active_scenario_id = "removed-scenario"
+                    incompatible_dialog.active_node_id = "removed-node"
 
             barrier = asyncio.Barrier(2)
 
@@ -2027,8 +2105,16 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     existing_dialog.lease_until = None
                     assert existing_dialog.release_id == release_2_id
                     assert existing_dialog.version == initial_existing_version + 1
-                    assert existing_dialog.active_scenario_id is None
-                    assert existing_dialog.active_node_id is None
+                    assert existing_dialog.active_scenario_id == "old-scenario"
+                    assert existing_dialog.active_node_id == "old-node"
+                    incompatible_dialog = await db.get(
+                        DialogSession,
+                        incompatible_context.session_id,
+                    )
+                    assert incompatible_dialog is not None
+                    assert incompatible_dialog.release_id == release_2_id
+                    assert incompatible_dialog.active_scenario_id is None
+                    assert incompatible_dialog.active_node_id is None
                     existing_dialog.release_id = release_1_id
                     existing_dialog.active_scenario_id = "stale-scenario"
                     existing_dialog.active_node_id = "stale-node"
@@ -2068,7 +2154,9 @@ def test_agent_release_lifecycle_postgresql() -> None:
                 async with db.begin():
                     await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
                     expected_release_2, _ = migrate_agent_snapshot(config_for(2))
-                    expected_release_2["model_price_versions"] = {}
+                    expected_release_2["model_price_versions"] = {
+                        "test-provider/model": 1
+                    }
                     for release_id, expected_snapshot in (
                         (release_1_id, expected_release_1),
                         (release_2_id, expected_release_2),
@@ -2635,8 +2723,16 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert response.status_code == 200, response.text
                     draft_v1 = response.json()["draft_config"]
-                    assert draft_v1["scenario_graph"]["groups"][0]["name"] == "Greetings v1"
-                    assert draft_v1["scenario_graph"]["groups"][0]["id"] != "greetings"
+                    assert any(
+                        group["name"] == "Greetings v1"
+                        for group in draft_v1["scenario_graph"]["groups"]
+                    )
+                    greetings_group_a = next(
+                        group
+                        for group in draft_v1["scenario_graph"]["groups"]
+                        if group["name"] == "Greetings v1"
+                    )
+                    assert greetings_group_a["id"] != "greetings"
 
                     response = await client.post(
                         f"/api/v1/projects/{project_b_id}/agent",
@@ -2676,11 +2772,16 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert response.status_code == 200, response.text
                     draft_b_v1 = response.json()["draft_config"]
-                    assert draft_b_v1["scenario_graph"]["groups"][0]["name"] == "Greetings v1"
-                    assert (
-                        draft_b_v1["scenario_graph"]["groups"][0]["id"]
-                        != (draft_v1["scenario_graph"]["groups"][0]["id"])
+                    assert any(
+                        group["name"] == "Greetings v1"
+                        for group in draft_b_v1["scenario_graph"]["groups"]
                     )
+                    greetings_group_b = next(
+                        group
+                        for group in draft_b_v1["scenario_graph"]["groups"]
+                        if group["name"] == "Greetings v1"
+                    )
+                    assert greetings_group_a["id"] != greetings_group_b["id"]
                     assert set(installation_a["copied_scenario_ids"]).isdisjoint(
                         installation_b["copied_scenario_ids"]
                     )

@@ -119,6 +119,8 @@ class LLMNodeExecutor(Protocol):
         session_id: str = "",
         correlation_id: str = "",
         skills: tuple[SkillDefinition, ...] = (),
+        agent_prompt: str | None = None,
+        agent_tone: str | None = None,
     ) -> LLMNodeExecution: ...
 
 
@@ -161,6 +163,8 @@ class ProviderLLMNodeExecutor:
         session_id: str = "",
         correlation_id: str = "",
         skills: tuple[SkillDefinition, ...] = (),
+        agent_prompt: str | None = None,
+        agent_tone: str | None = None,
     ) -> LLMNodeExecution:
         model_id = node.model_id or self._default_model_id
         if self._provider_factory is not None:
@@ -205,6 +209,8 @@ class ProviderLLMNodeExecutor:
             node,
             project_currency=project_currency,
             skills=skills,
+            agent_prompt=agent_prompt,
+            agent_tone=agent_tone,
         )
         if tools_unavailable:
             system_prompt += (
@@ -680,6 +686,8 @@ def _node_prompt(
     *,
     project_currency: str | None,
     skills: tuple[SkillDefinition, ...] = (),
+    agent_prompt: str | None = None,
+    agent_tone: str | None = None,
 ) -> str:
     outcomes = "\n".join(f"- {outcome.id}: {outcome.description}" for outcome in node.outcomes)
     extraction = "\n".join(
@@ -692,7 +700,10 @@ def _node_prompt(
     return redact_sensitive_data(
         (
             "You are executing one scenario LLM node. Follow the goal and completion "
-            f"condition exactly.\nGoal: {node.goal}\n"
+            f"condition exactly.\n"
+            f"Agent instructions:\n{agent_prompt or '- none'}\n"
+            f"Agent tone: {agent_tone or 'unspecified'}\n"
+            f"Goal: {node.goal}\n"
             f"Completion condition: {node.completion_condition}\n"
             f"Allowed outcomes:\n{outcomes or '- none'}\n"
             f"Extraction schema:\n{extraction or '- none'}\n"

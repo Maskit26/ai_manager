@@ -88,7 +88,7 @@ async def prepare_llm_call(
     except ModelSettingsError:
         raise
 
-    if tools and model.capabilities.get("tools") is not True:
+    if tools and model.capabilities.get("tools") is False:
         raise ModelSettingsError("The selected model does not support tools")
     input_tokens = await counter.count_request(
         messages=messages,
@@ -258,7 +258,7 @@ async def prepare_embedding_call(
         )
     if model.input_price_per_1k is None or model.output_price_per_1k is None:
         raise PricingConfigurationError("Embedding model requires complete pricing")
-    if model.capabilities.get("embeddings") is not True:
+    if model.capabilities.get("embeddings") is False:
         raise ProviderConfigurationError(f"Model {model_id!r} is not configured for embeddings")
     context_window = model.capabilities.get("context_window_tokens")
     if (

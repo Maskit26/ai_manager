@@ -117,6 +117,6 @@ def validate_model_settings(
             for error in exc.errors(include_input=False)
         )
         raise ModelSettingsError(f"Invalid model settings: {details}") from exc
-    if "temperature" in raw and capabilities.get("temperature") is not True:
+    if "temperature" in raw and capabilities.get("temperature") is False:
         raise ModelSettingsError("The selected model does not support temperature")
     return settings.model_dump()

@@ -1102,7 +1102,7 @@ def test_agent_draft_validate_route_checks_config_without_saving(
     response = _run(request())
 
     assert response.status_code == 200
-    assert response.json() == {"valid": True}
+    assert response.json() == {"valid": True, "warnings": []}
     assert calls == [
         {
             "principal": writer,

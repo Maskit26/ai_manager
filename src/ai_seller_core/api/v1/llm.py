@@ -9,6 +9,10 @@ from sqlalchemy import select
 from ai_seller_core.api.dependencies import BillingReader, DatabaseSession, PlatformAdmin
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
+    LlmAdminModelRead,
+    LlmAdminModelsResponse,
+    LlmModelCapabilitiesUpdateRequest,
+    LlmModelPricingUpdateRequest,
     LlmModelRead,
     LlmModelsResponse,
     LlmModelsSyncResponse,
@@ -30,7 +34,180 @@ router = APIRouter(
 )
 
 
-async def _list_configured_provider_models() -> list[dict[str, str]]:
+@router.get(
+    "/admin/models",
+    response_model=LlmAdminModelsResponse,
+    summary="Platform model catalog",
+    description=(
+        "Только platform admin. Возвращает все версии моделей, включая неактивные "
+        "модели без тарифа и полученные от провайдера метаданные."
+    ),
+)
+async def list_admin_llm_models(
+    session: DatabaseSession,
+    _principal: PlatformAdmin,
+) -> LlmAdminModelsResponse:
+    async with session.begin():
+        models = list(
+            (
+                await session.scalars(
+                    select(LlmModel).order_by(LlmModel.model_id, LlmModel.version)
+                )
+            ).all()
+        )
+    models.sort(key=lambda model: (model.model_id, model.version))
+    return LlmAdminModelsResponse(
+        items=[_admin_model_read(model) for model in models]
+    )
+
+
+@router.put(
+    "/admin/models/pricing",
+    response_model=LlmAdminModelRead,
+    summary="Set a versioned Dancoin model tariff",
+    description=(
+        "Только platform admin. Создаёт новую ценовую версию при изменении ставки. "
+        "0 означает бесплатную модель; -1 означает незаданную ставку и оставляет "
+        "версию неактивной, поэтому она не показывается tenant-ам."
+    ),
+)
+async def update_llm_model_pricing(
+    body: LlmModelPricingUpdateRequest,
+    session: DatabaseSession,
+    _principal: PlatformAdmin,
+) -> LlmAdminModelRead:
+    activate = _validate_price_request(body)
+    model_id = body.model_id.strip()
+    fields = {
+        "input_price_per_1k": body.input_price_per_1k,
+        "output_price_per_1k": body.output_price_per_1k,
+        "long_context_threshold_tokens": body.long_context_threshold_tokens,
+        "long_context_input_price_per_1k": body.long_context_input_price_per_1k,
+        "long_context_output_price_per_1k": body.long_context_output_price_per_1k,
+    }
+
+    async with session.begin():
+        models = list(
+            (
+                await session.scalars(
+                    select(LlmModel)
+                    .where(LlmModel.model_id == model_id)
+                    .order_by(LlmModel.version.desc())
+                    .with_for_update()
+                )
+            ).all()
+        )
+        models.sort(key=lambda model: model.version, reverse=True)
+        if not models:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Model is not synchronized",
+            )
+
+        latest = models[0]
+        prices_unchanged = all(
+            getattr(latest, field) == value for field, value in fields.items()
+        )
+        if prices_unchanged and latest.is_active == activate:
+            result = latest
+        elif prices_unchanged:
+            for model in models:
+                model.is_active = model is latest and activate
+            result = latest
+        else:
+            for model in models:
+                model.is_active = False
+            result = LlmModel(
+                model_id=latest.model_id,
+                version=max(model.version for model in models) + 1,
+                name=latest.name,
+                is_active=activate,
+                capabilities=dict(latest.capabilities or {}),
+                provider_metadata=dict(latest.provider_metadata or {}),
+                **fields,
+            )
+            session.add(result)
+        await session.flush()
+
+    return _admin_model_read(result)
+
+
+@router.patch(
+    "/admin/models/capabilities",
+    response_model=LlmAdminModelRead,
+    summary="Update known model capabilities",
+    description=(
+        "Только platform admin. Переданные значения обновляют capabilities последней "
+        "версии; null удаляет значение и означает, что оно не проверено."
+    ),
+)
+async def update_llm_model_capabilities(
+    body: LlmModelCapabilitiesUpdateRequest,
+    session: DatabaseSession,
+    _principal: PlatformAdmin,
+) -> LlmAdminModelRead:
+    if not body.model_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="model_id must not be empty",
+        )
+    allowed_fields = {
+        "temperature",
+        "tools",
+        "embeddings",
+        "context_window_tokens",
+    }
+    if set(body.capabilities) - allowed_fields:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unsupported capability field",
+        )
+    for key, value in body.capabilities.items():
+        if key == "context_window_tokens":
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 1
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="context_window_tokens must be a positive integer or null",
+                )
+        elif value is not None and not isinstance(value, bool):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"{key} must be a boolean or null",
+            )
+
+    async with session.begin():
+        models = list(
+            (
+                await session.scalars(
+                    select(LlmModel)
+                    .where(LlmModel.model_id == body.model_id.strip())
+                    .order_by(LlmModel.version.desc())
+                    .with_for_update()
+                )
+            ).all()
+        )
+        models.sort(key=lambda model: model.version, reverse=True)
+        if not models:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Model is not synchronized",
+            )
+        model = models[0]
+        capabilities = dict(model.capabilities or {})
+        for key, value in body.capabilities.items():
+            if value is None:
+                capabilities.pop(key, None)
+            else:
+                capabilities[key] = value
+        model.capabilities = capabilities
+        await session.flush()
+
+    return _admin_model_read(model)
+
+
+async def _list_configured_provider_models() -> list[dict[str, object]]:
     settings = get_settings()
     if settings.llm_base_url is None or settings.llm_api_key is None:
         raise HTTPException(
@@ -60,6 +237,87 @@ def _is_embedding_model(model_id: str) -> bool:
     return "embed" in model_id.casefold()
 
 
+def _model_read(model: LlmModel) -> LlmModelRead:
+    return LlmModelRead(
+        model_id=model.model_id,
+        version=model.version,
+        name=model.name,
+        input_price_per_1k=model.input_price_per_1k,
+        output_price_per_1k=model.output_price_per_1k,
+        long_context_threshold_tokens=model.long_context_threshold_tokens,
+        long_context_input_price_per_1k=model.long_context_input_price_per_1k,
+        long_context_output_price_per_1k=model.long_context_output_price_per_1k,
+        capabilities=dict(model.capabilities or {}),
+        provider_metadata=dict(model.provider_metadata or {}),
+    )
+
+
+def _admin_model_read(model: LlmModel) -> LlmAdminModelRead:
+    return LlmAdminModelRead(
+        **_model_read(model).model_dump(),
+        is_active=model.is_active,
+    )
+
+
+def _validate_price_request(body: LlmModelPricingUpdateRequest) -> bool:
+    if not body.model_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="model_id must not be empty",
+        )
+    prices = (
+        body.input_price_per_1k,
+        body.output_price_per_1k,
+        body.long_context_input_price_per_1k,
+        body.long_context_output_price_per_1k,
+    )
+    for price in prices:
+        if price is not None and (
+            not price.is_finite()
+            or price < Decimal("-1")
+            or (price < 0 and price != Decimal("-1"))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Prices must be non-negative or exactly -1 for an unset rate",
+            )
+
+    if body.long_context_threshold_tokens is not None:
+        if body.long_context_threshold_tokens < 0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="long_context_threshold_tokens must be non-negative",
+            )
+        if (
+            body.long_context_input_price_per_1k is None
+            or body.long_context_output_price_per_1k is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Both long-context rates are required when a threshold is set",
+            )
+        long_context_priced = (
+            body.long_context_input_price_per_1k >= 0
+            and body.long_context_output_price_per_1k >= 0
+        )
+    else:
+        if (
+            body.long_context_input_price_per_1k is not None
+            or body.long_context_output_price_per_1k is not None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Long-context rates require a threshold",
+            )
+        long_context_priced = True
+
+    return (
+        body.input_price_per_1k >= 0
+        and body.output_price_per_1k >= 0
+        and long_context_priced
+    )
+
+
 @router.get(
     "/models",
     response_model=LlmModelsResponse,
@@ -82,20 +340,7 @@ async def list_llm_models(
             )
         ).all()
     return LlmModelsResponse(
-        items=[
-            LlmModelRead(
-                model_id=model.model_id,
-                version=model.version,
-                name=model.name,
-                input_price_per_1k=model.input_price_per_1k,
-                output_price_per_1k=model.output_price_per_1k,
-                long_context_threshold_tokens=model.long_context_threshold_tokens,
-                long_context_input_price_per_1k=model.long_context_input_price_per_1k,
-                long_context_output_price_per_1k=model.long_context_output_price_per_1k,
-                capabilities=model.capabilities,
-            )
-            for model in models
-        ]
+        items=[_model_read(model) for model in models]
     )
 
 
@@ -114,7 +359,18 @@ async def list_provider_models(
     models = await _list_configured_provider_models()
 
     return ProviderModelsResponse(
-        items=[ProviderModelRead(model_id=model["id"], name=model["name"]) for model in models]
+        items=[
+            ProviderModelRead(
+                model_id=str(model["id"]),
+                name=str(model["name"]),
+                provider_metadata=(
+                    model["provider_metadata"]
+                    if isinstance(model.get("provider_metadata"), dict)
+                    else {}
+                ),
+            )
+            for model in models
+        ]
     )
 
 
@@ -123,9 +379,9 @@ async def list_provider_models(
     response_model=LlmModelsSyncResponse,
     summary="Синхронизация моделей провайдера в каталоге платформы",
     description=(
-        "Только platform admin. Активирует все обнаруженные модели для пользователей. "
-        "Новые модели создаются с нулевыми внутренними ценами; существующие цены сохраняются. "
-        "Баланс пользователей не изменяется."
+        "Только platform admin. Сохраняет модели и структурированные метаданные провайдера. "
+        "Новые модели создаются неактивными со ставками -1 до назначения Dancoin-тарифа; "
+        "цены и capabilities существующих моделей сохраняются."
     ),
 )
 async def sync_provider_models(
@@ -136,68 +392,67 @@ async def sync_provider_models(
     models_by_id = {model["id"]: model for model in provider_models}
     model_ids = list(models_by_id)
     created_count = 0
-    activated_count = 0
+    pending_count = 0
 
     async with session.begin():
         existing_models = (
             await session.scalars(
-                select(LlmModel).where(
-                    LlmModel.version == 1,
-                    LlmModel.model_id.in_(model_ids),
-                )
+                select(LlmModel)
+                .where(LlmModel.model_id.in_(model_ids))
+                .order_by(LlmModel.model_id, LlmModel.version.desc())
             )
         ).all()
-        existing_by_id = {model.model_id: model for model in existing_models}
+        existing_by_id: dict[str, LlmModel] = {}
+        for existing in sorted(
+            existing_models,
+            key=lambda model: (model.model_id, model.version),
+            reverse=True,
+        ):
+            existing_by_id.setdefault(existing.model_id, existing)
         synced_models: list[LlmModel] = []
 
         for model_id, provider_model in models_by_id.items():
-            is_embedding = _is_embedding_model(model_id)
+            provider_metadata = provider_model.get("provider_metadata")
+            if not isinstance(provider_metadata, dict):
+                provider_metadata = {}
+            is_embedding = (
+                provider_metadata.get("type") == "embedder"
+                or _is_embedding_model(model_id)
+            )
             model = existing_by_id.get(model_id)
             if model is None:
                 capabilities = {"embeddings": True} if is_embedding else {}
                 model = LlmModel(
                     model_id=model_id,
                     version=1,
-                    name=provider_model["name"],
-                    is_active=True,
-                    input_price_per_1k=Decimal("0"),
-                    output_price_per_1k=Decimal("0"),
+                    name=str(provider_model["name"]),
+                    is_active=False,
+                    input_price_per_1k=Decimal("-1"),
+                    output_price_per_1k=Decimal("-1"),
                     capabilities=capabilities,
+                    provider_metadata=provider_metadata,
                 )
                 session.add(model)
                 created_count += 1
             else:
-                if not model.is_active:
-                    activated_count += 1
-                model.name = provider_model["name"]
-                model.is_active = True
-                if model.input_price_per_1k is None:
-                    model.input_price_per_1k = Decimal("0")
-                if model.output_price_per_1k is None:
-                    model.output_price_per_1k = Decimal("0")
+                model.name = str(provider_model["name"])
+                model.provider_metadata = provider_metadata
                 if is_embedding:
                     capabilities = dict(model.capabilities or {})
                     capabilities["embeddings"] = True
                     model.capabilities = capabilities
+            if not model.is_active:
+                pending_count += 1
             synced_models.append(model)
 
         await session.flush()
 
         return LlmModelsSyncResponse(
             items=[
-                LlmModelRead(
-                    model_id=model.model_id,
-                    version=model.version,
-                    name=model.name,
-                    input_price_per_1k=model.input_price_per_1k,
-                    output_price_per_1k=model.output_price_per_1k,
-                    long_context_threshold_tokens=model.long_context_threshold_tokens,
-                    long_context_input_price_per_1k=model.long_context_input_price_per_1k,
-                    long_context_output_price_per_1k=model.long_context_output_price_per_1k,
-                    capabilities=model.capabilities,
-                )
+                _model_read(model)
                 for model in synced_models
             ],
             created_count=created_count,
-            activated_count=activated_count,
+            activated_count=0,
+            pending_count=pending_count,
         )

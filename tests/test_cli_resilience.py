@@ -47,11 +47,12 @@ async def test_production_provider_factory_uses_resilience_per_model(
         executor_factory = captured["llm_node_executor_factory"]
         assert callable(executor_factory)
         release_snapshot = {
-            "model_settings": {"model_id": "model-a"},
+            "model_settings": {"model_id": "model-a", "temperature": 0.7},
             "model_price_versions": {"model-a": 1},
         }
         first_executor = executor_factory(release_snapshot)
         second_executor = executor_factory(release_snapshot)
+        release_snapshot["model_settings"]["temperature"] = 1.4
         assert isinstance(first_executor, ProviderLLMNodeExecutor)
         assert isinstance(second_executor, ProviderLLMNodeExecutor)
         assert first_executor._provider_factory is not None
@@ -63,6 +64,7 @@ async def test_production_provider_factory_uses_resilience_per_model(
         assert isinstance(first_provider, ResilientLLMProvider)
         assert isinstance(second_provider, ResilientLLMProvider)
         assert first_provider.model_id == "model-a"
+        assert first_provider.model_settings == {"temperature": 0.7}
         assert first_provider.maximum_output_tokens == 256
         assert first_provider._temporary_retries == 1
         assert first_provider._circuit_breaker is second_provider._circuit_breaker

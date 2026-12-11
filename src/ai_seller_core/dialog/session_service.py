@@ -9,8 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.runtime import DialogVariableUpdate
 from ai_seller_core.jobs.outbox import enqueue_outbound_message_with_job
+from ai_seller_core.persistence.agent_release_projection_service import (
+    get_verified_release_runtime_snapshot,
+)
 from ai_seller_core.persistence.models import (
     Agent,
+    AgentRelease,
     ChatMessage,
     DialogSession,
     DialogVariable,
@@ -22,6 +26,8 @@ from ai_seller_core.persistence.session_lease import (
     acquire_session_lease,
     assert_current_fence,
 )
+from ai_seller_core.scenarios.config import validate_scenario_graph
+from ai_seller_core.scenarios.cursor import is_resumable_llm_cursor
 
 
 @dataclass(frozen=True)
@@ -177,9 +183,26 @@ async def open_or_resume_session(
         if agent is None:
             raise LookupError(f"No agent exists for project {project_id!r}")
         if agent.active_release_id is not None and dialog.release_id != agent.active_release_id:
+            release = await db.scalar(
+                select(AgentRelease).where(
+                    AgentRelease.project_id == project_id,
+                    AgentRelease.id == agent.active_release_id,
+                )
+            )
+            if release is None:
+                raise LookupError(
+                    f"Active agent release {agent.active_release_id!r} was not found"
+                )
+            release_snapshot = await get_verified_release_runtime_snapshot(db, release)
+            graph = validate_scenario_graph(release_snapshot.get("scenario_graph"))
+            if not is_resumable_llm_cursor(
+                graph,
+                scenario_id=dialog.active_scenario_id,
+                node_id=dialog.active_node_id,
+            ):
+                dialog.active_scenario_id = None
+                dialog.active_node_id = None
             dialog.release_id = agent.active_release_id
-            dialog.active_scenario_id = None
-            dialog.active_node_id = None
             dialog.version += 1
 
     reopen_event_payload: dict[str, Any] | None = None

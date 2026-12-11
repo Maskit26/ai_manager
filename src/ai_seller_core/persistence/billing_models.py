@@ -96,28 +96,46 @@ class LlmModel(Base):
         UniqueConstraint("model_id", "version", name="uq_llm_models_model_version"),
         CheckConstraint("version > 0", name="ck_llm_models_version_positive"),
         CheckConstraint(
-            "input_price_per_1k IS NULL OR input_price_per_1k >= 0",
-            name="ck_llm_models_input_price_nonnegative",
+            "input_price_per_1k IS NULL OR input_price_per_1k = -1 OR input_price_per_1k >= 0",
+            name="ck_llm_models_input_price_valid",
         ),
         CheckConstraint(
-            "output_price_per_1k IS NULL OR output_price_per_1k >= 0",
-            name="ck_llm_models_output_price_nonnegative",
+            "output_price_per_1k IS NULL OR output_price_per_1k = -1 OR output_price_per_1k >= 0",
+            name="ck_llm_models_output_price_valid",
         ),
         CheckConstraint(
             "long_context_threshold_tokens IS NULL OR long_context_threshold_tokens >= 0",
             name="ck_llm_models_context_threshold_nonnegative",
         ),
         CheckConstraint(
-            "long_context_input_price_per_1k IS NULL OR long_context_input_price_per_1k >= 0",
-            name="ck_llm_models_long_input_price_nonnegative",
+            "long_context_input_price_per_1k IS NULL OR long_context_input_price_per_1k = -1 "
+            "OR long_context_input_price_per_1k >= 0",
+            name="ck_llm_models_long_input_price_valid",
         ),
         CheckConstraint(
-            "long_context_output_price_per_1k IS NULL OR long_context_output_price_per_1k >= 0",
-            name="ck_llm_models_long_output_price_nonnegative",
+            "long_context_output_price_per_1k IS NULL OR long_context_output_price_per_1k = -1 "
+            "OR long_context_output_price_per_1k >= 0",
+            name="ck_llm_models_long_output_price_valid",
         ),
         CheckConstraint(
-            "NOT is_active OR (input_price_per_1k IS NOT NULL AND output_price_per_1k IS NOT NULL)",
+            "NOT is_active OR (input_price_per_1k IS NOT NULL AND input_price_per_1k >= 0 "
+            "AND output_price_per_1k IS NOT NULL AND output_price_per_1k >= 0)",
             name="ck_llm_models_active_has_base_prices",
+        ),
+        CheckConstraint(
+            "NOT is_active OR long_context_threshold_tokens IS NULL OR "
+            "(long_context_input_price_per_1k IS NOT NULL "
+            "AND long_context_input_price_per_1k >= 0 "
+            "AND long_context_output_price_per_1k IS NOT NULL "
+            "AND long_context_output_price_per_1k >= 0)",
+            name="ck_llm_models_active_has_long_context_prices",
+        ),
+        CheckConstraint(
+            "NOT is_active OR "
+            "(long_context_input_price_per_1k IS NULL OR long_context_input_price_per_1k >= 0) "
+            "AND (long_context_output_price_per_1k IS NULL OR "
+            "long_context_output_price_per_1k >= 0)",
+            name="ck_llm_models_active_long_context_prices_nonnegative",
         ),
         Index("ix_llm_models_active", "is_active"),
     )
@@ -135,6 +153,12 @@ class LlmModel(Base):
     long_context_input_price_per_1k: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
     long_context_output_price_per_1k: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
     capabilities: Mapped[dict] = mapped_column(
+        PrivacyRedactedJSONB(),
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    provider_metadata: Mapped[dict] = mapped_column(
         PrivacyRedactedJSONB(),
         nullable=False,
         default=dict,

@@ -253,13 +253,13 @@ async def validate_agent_draft(
     session: DatabaseSession,
 ) -> AgentDraftValidateResponse:
     async with session.begin():
-        await validate_agent_draft_config(
+        warnings = await validate_agent_draft_config(
             session,
             principal=principal,
             project_id=str(project_id),
             config=body.config,
         )
-    return AgentDraftValidateResponse(valid=True)
+    return AgentDraftValidateResponse(valid=True, warnings=warnings or [])
 
 
 @router.post(

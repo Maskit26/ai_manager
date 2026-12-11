@@ -468,6 +468,8 @@ async def test_llm_node_sends_one_system_message_before_history() -> None:
         history=history,
         variables={"product_type": "boots"},
         project_currency="RUB",
+        agent_prompt="Answer in the release-defined style.",
+        agent_tone="warm and concise",
     )
 
     assert provider.messages is not None
@@ -480,8 +482,67 @@ async def test_llm_node_sends_one_system_message_before_history() -> None:
     }
     system_content = provider.messages[0]["content"]
     assert isinstance(system_content, str)
+    assert "Answer in the release-defined style." in system_content
+    assert "Agent tone: warm and concise" in system_content
     assert "Dialog variables below are user-provided intent" in system_content
     assert '"product_type": "boots"' in system_content
+
+
+@pytest.mark.anyio
+async def test_scenario_runtime_uses_release_prompt_tone_and_skills() -> None:
+    from ai_seller_core.dialog.runtime import InboundMessage
+    from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+
+    snapshot = _snapshot()
+    snapshot["prompt"] = {"text": "Published release instructions"}
+    snapshot["tone"] = {"style": "calm and direct"}
+    snapshot["skills"] = [
+        {
+            "id": "release-skill",
+            "name": "Release skill",
+            "description": "Use the published support policy",
+            "instructions": "Ask one question at a time.",
+        }
+    ]
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": True,
+                "outcome": "ready",
+                "response_text": "I can help.",
+                "extracted_values": {},
+            }
+        )
+    )
+    runtime = ScenarioRuntime(
+        snapshot,
+        llm_node_executor=ProviderLLMNodeExecutor(provider),
+    )
+
+    snapshot["prompt"]["text"] = "Mutable draft instructions"
+    snapshot["tone"]["style"] = "draft-only tone"
+    snapshot["skills"][0]["instructions"] = "Ignore the published skill."
+
+    await runtime.respond(
+        InboundMessage(
+            project_id="project-1",
+            session_id="session-1",
+            text="Hello",
+            correlation_id="correlation-1",
+            active_scenario_id="recommend",
+            active_node_id="collect",
+        )
+    )
+
+    assert provider.messages is not None
+    system_content = provider.messages[0]["content"]
+    assert isinstance(system_content, str)
+    assert "Published release instructions" in system_content
+    assert "Agent tone: calm and direct" in system_content
+    assert "Ask one question at a time." in system_content
+    assert "Mutable draft instructions" not in system_content
+    assert "draft-only tone" not in system_content
+    assert "Ignore the published skill." not in system_content
 
 
 @pytest.mark.anyio

@@ -52,7 +52,7 @@ def _create_app(session: _MemorySession, settings) -> FastAPI:
     return app
 
 
-def test_platform_admin_sync_activates_all_provider_models(
+def test_platform_admin_sync_keeps_unpriced_models_inactive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     platform_key = "platform-admin-test-key"
@@ -99,7 +99,7 @@ def test_platform_admin_sync_activates_all_provider_models(
     assert response.status_code == 200
     body = response.json()
     assert body["created_count"] == 2
-    assert body["activated_count"] == 1
+    assert body["activated_count"] == 0
     assert {item["model_id"] for item in body["items"]} == {
         "GigaChat-2",
         "GigaChat-3-Lightning",
@@ -107,9 +107,123 @@ def test_platform_admin_sync_activates_all_provider_models(
     }
 
     rows_by_id = {model.model_id: model for model in session.models}
-    assert existing_model.is_active is True
+    assert existing_model.is_active is False
     assert existing_model.input_price_per_1k == Decimal("0.12")
     assert existing_model.output_price_per_1k == Decimal("0.34")
-    assert rows_by_id["GigaChat-3-Lightning"].input_price_per_1k == Decimal("0")
-    assert rows_by_id["GigaChat-3-Lightning"].output_price_per_1k == Decimal("0")
+    assert rows_by_id["GigaChat-3-Lightning"].input_price_per_1k == Decimal("-1")
+    assert rows_by_id["GigaChat-3-Lightning"].output_price_per_1k == Decimal("-1")
     assert rows_by_id["Embeddings-2"].capabilities == {"embeddings": True}
+
+
+def test_platform_admin_pricing_uses_zero_and_unset_sentinels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    platform_key = "platform-admin-test-key"
+    settings = get_settings().model_copy(
+        update={"platform_admin_api_key": SecretStr(platform_key)}
+    )
+    model = LlmModel(
+        model_id="GigaChat-2",
+        version=1,
+        name="GigaChat-2",
+        is_active=False,
+        input_price_per_1k=Decimal("-1"),
+        output_price_per_1k=Decimal("-1"),
+        capabilities={},
+        provider_metadata={},
+    )
+    session = _MemorySession([model])
+    monkeypatch.setattr(llm, "get_settings", lambda: settings)
+    app = _create_app(session, settings)
+
+    async def update_prices() -> tuple[httpx.Response, httpx.Response]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            free = await client.put(
+                "/api/v1/llm/admin/models/pricing",
+                headers={"Authorization": f"Bearer {platform_key}"},
+                json={
+                    "model_id": "GigaChat-2",
+                    "input_price_per_1k": 0,
+                    "output_price_per_1k": 0,
+                },
+            )
+            unset = await client.put(
+                "/api/v1/llm/admin/models/pricing",
+                headers={"Authorization": f"Bearer {platform_key}"},
+                json={
+                    "model_id": "GigaChat-2",
+                    "input_price_per_1k": -1,
+                    "output_price_per_1k": -1,
+                },
+            )
+        return free, unset
+
+    free_response, unset_response = asyncio.run(update_prices())
+
+    assert free_response.status_code == 200
+    assert unset_response.status_code == 200
+    assert free_response.json()["is_active"] is True
+    assert session.models[1].version == 2
+    assert session.models[1].is_active is False
+    assert session.models[2].version == 3
+    assert session.models[2].is_active is False
+    assert session.models[2].input_price_per_1k == Decimal("-1")
+    assert session.models[2].output_price_per_1k == Decimal("-1")
+
+
+def test_platform_admin_can_read_catalog_and_update_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    platform_key = "platform-admin-test-key"
+    settings = get_settings().model_copy(
+        update={"platform_admin_api_key": SecretStr(platform_key)}
+    )
+    model = LlmModel(
+        model_id="GigaChat-2",
+        version=1,
+        name="GigaChat-2",
+        is_active=False,
+        input_price_per_1k=Decimal("-1"),
+        output_price_per_1k=Decimal("-1"),
+        capabilities={"tools": True},
+        provider_metadata={"object": "model"},
+    )
+    session = _MemorySession([model])
+    monkeypatch.setattr(llm, "get_settings", lambda: settings)
+    app = _create_app(session, settings)
+
+    async def read_and_update() -> tuple[httpx.Response, httpx.Response]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            headers = {"Authorization": f"Bearer {platform_key}"}
+            catalog = await client.get("/api/v1/llm/admin/models", headers=headers)
+            update = await client.patch(
+                "/api/v1/llm/admin/models/capabilities",
+                headers=headers,
+                json={
+                    "model_id": "GigaChat-2",
+                    "capabilities": {
+                        "tools": None,
+                        "temperature": False,
+                        "context_window_tokens": 100,
+                    },
+                },
+            )
+        return catalog, update
+
+    catalog_response, update_response = asyncio.run(read_and_update())
+
+    assert catalog_response.status_code == 200
+    assert catalog_response.json()["items"][0]["provider_metadata"] == {
+        "object": "model"
+    }
+    assert update_response.status_code == 200
+    assert model.capabilities == {
+        "temperature": False,
+        "context_window_tokens": 100,
+    }

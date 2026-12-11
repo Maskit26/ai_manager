@@ -87,14 +87,14 @@ class OpenAICompatibleProvider:
     def maximum_output_tokens(self) -> int | None:
         return self._maximum_output_tokens
 
-    async def list_models(self) -> list[dict[str, str]]:
+    async def list_models(self) -> list[dict[str, object]]:
         response = await self._request("GET", f"{self._base_url}/models")
         payload = self._json_payload(response, "model list")
         data = payload.get("data")
         if not isinstance(data, list):
             raise LLMProviderAmbiguousError("LLM model list did not contain a data array")
 
-        models: list[dict[str, str]] = []
+        models: list[dict[str, object]] = []
         seen: set[str] = set()
         for item in data:
             if not isinstance(item, Mapping):
@@ -111,6 +111,9 @@ class OpenAICompatibleProvider:
                 {
                     "id": model_id,
                     "name": name.strip() if isinstance(name, str) and name.strip() else model_id,
+                    "provider_metadata": {
+                        key: value for key, value in item.items() if isinstance(key, str)
+                    },
                 }
             )
         return models

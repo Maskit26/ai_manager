@@ -347,8 +347,17 @@ class AgentDraftValidateRequest(BaseModel):
     )
 
 
+class AgentCompatibilityWarningRead(BaseModel):
+    model_id: str
+    node_id: str | None = None
+    setting: str
+    status: str
+    message: str
+
+
 class AgentDraftValidateResponse(BaseModel):
     valid: bool
+    warnings: list[AgentCompatibilityWarningRead] = Field(default_factory=list)
 
     model_config = ConfigDict(
         json_schema_extra={"examples": [{"valid": True}]},
@@ -989,6 +998,29 @@ class LlmModelRead(BaseModel):
     long_context_input_price_per_1k: Decimal | None
     long_context_output_price_per_1k: Decimal | None
     capabilities: dict[str, Any]
+    provider_metadata: dict[str, Any]
+
+
+class LlmAdminModelRead(LlmModelRead):
+    is_active: bool
+
+
+class LlmAdminModelsResponse(BaseModel):
+    items: list[LlmAdminModelRead]
+
+
+class LlmModelPricingUpdateRequest(BaseModel):
+    model_id: str
+    input_price_per_1k: Decimal
+    output_price_per_1k: Decimal
+    long_context_threshold_tokens: int | None = None
+    long_context_input_price_per_1k: Decimal | None = None
+    long_context_output_price_per_1k: Decimal | None = None
+
+
+class LlmModelCapabilitiesUpdateRequest(BaseModel):
+    model_id: str
+    capabilities: dict[str, Any]
 
 
 class LlmModelsResponse(BaseModel):
@@ -1021,11 +1053,13 @@ class LlmModelsSyncResponse(BaseModel):
     items: list[LlmModelRead]
     created_count: int
     activated_count: int
+    pending_count: int = 0
 
 
 class ProviderModelRead(BaseModel):
     model_id: str
     name: str
+    provider_metadata: dict[str, Any] | None = None
 
 
 class ProviderModelsResponse(BaseModel):
