@@ -119,6 +119,7 @@ async def run_llm_handoff[ResponseT](
                 account_id=account_id,
                 operation_id=operation_id,
                 amount=maximum_cost,
+                allow_zero=maximum_cost == 0,
             )
             await claim_dancoin_reservation(
                 db,

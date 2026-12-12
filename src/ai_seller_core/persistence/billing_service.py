@@ -480,9 +480,10 @@ async def reserve_dancoin(
     operation_id: str,
     amount: Decimal,
     expires_at: datetime | None = None,
+    allow_zero: bool = False,
 ) -> DancoinReservation:
     _require_transaction(db)
-    amount = _amount(amount)
+    amount = _amount(amount, positive=not allow_zero)
     operation_id = _reference(operation_id)
     if expires_at is not None:
         expires_at = _reservation_time(expires_at)

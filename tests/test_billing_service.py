@@ -456,6 +456,35 @@ def test_billing_service_postgresql_transactions() -> None:
 
             assert await in_transaction(transaction_count) == 20
 
+            async def reserve_zero(db: AsyncSession):
+                reservation = await reserve_dancoin(
+                    db,
+                    account_id=account_id,
+                    operation_id="llm-call-reserve-zero",
+                    amount=Decimal("0.00"),
+                    allow_zero=True,
+                )
+                replay = await reserve_dancoin(
+                    db,
+                    account_id=account_id,
+                    operation_id="llm-call-reserve-zero",
+                    amount=Decimal("0.00"),
+                    allow_zero=True,
+                )
+                assert replay.id == reservation.id
+                assert reservation.grant_amount == Decimal("0.00")
+                assert reservation.purchased_amount == Decimal("0.00")
+                settlement = await settle_reservation(
+                    db,
+                    account_id=account_id,
+                    operation_id="llm-call-reserve-zero",
+                    actual_amount=Decimal("0.00"),
+                )
+                assert settlement.type == "release"
+                assert settlement.amount == Decimal("0.00")
+
+            await in_transaction(reserve_zero)
+
             boundary_now = datetime.now(UTC)
             await in_transaction(
                 lambda db: reserve_dancoin(

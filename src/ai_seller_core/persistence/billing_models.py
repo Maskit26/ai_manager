@@ -330,7 +330,10 @@ class DancoinTransaction(Base):
             "source IS NULL OR source IN ('grant', 'purchase', 'system')",
             name="ck_dancoin_transactions_source",
         ),
-        CheckConstraint("amount <> 0", name="ck_dancoin_transactions_amount_nonzero"),
+        CheckConstraint(
+            "amount <> 0 OR type IN ('reserve', 'release', 'timeout_charge')",
+            name="ck_dancoin_transactions_amount_nonzero",
+        ),
         ForeignKeyConstraint(
             ["account_id"],
             ["accounts.id"],
@@ -358,7 +361,10 @@ class DancoinReservation(Base):
     __tablename__ = "dancoin_reservations"
     __table_args__ = (
         UniqueConstraint("operation_id", name="uq_dancoin_reservations_operation"),
-        CheckConstraint("amount > 0", name="ck_dancoin_reservations_amount_positive"),
+        CheckConstraint(
+            "amount >= 0",
+            name="ck_dancoin_reservations_amount_nonnegative",
+        ),
         CheckConstraint(
             "grant_amount >= 0 AND purchased_amount >= 0 "
             "AND amount = grant_amount + purchased_amount",
