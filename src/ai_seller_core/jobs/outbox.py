@@ -102,6 +102,7 @@ async def enqueue_outbound_message_with_job(
     idempotency_key: str,
     correlation_id: str,
     deadline_at: datetime | None = None,
+    available_at: datetime | None = None,
     message_kind: str = "outbound_message",
     lease: SessionLease,
 ) -> tuple[OutboxMessage, str]:
@@ -115,6 +116,7 @@ async def enqueue_outbound_message_with_job(
         idempotency_key=idempotency_key,
         correlation_id=correlation_id,
         deadline_at=deadline_at,
+        available_at=available_at,
         message_kind=message_kind,
         lease=lease,
     )

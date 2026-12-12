@@ -128,11 +128,13 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                         status="active",
                     )
                 )
+                test_dialog_settings = deepcopy(DEFAULT_DIALOG_SETTINGS)
+                test_dialog_settings["schedule"]["enabled"] = False
                 await session.execute(
                     insert(ProjectDialogSettings).values(
                         project_id=project_id,
                         revision=1,
-                        settings=deepcopy(DEFAULT_DIALOG_SETTINGS),
+                        settings=test_dialog_settings,
                     )
                 )
                 await session.execute(
@@ -209,7 +211,6 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
             app.include_router(v1_router)
             assert "/api/v1/projects/{project_id}/dialogs" in app.openapi()["paths"]
             assert "/api/v1/dialogs/{dialog_id}/messages" in app.openapi()["paths"]
-            assert "/api/v1/dialogs/{dialog_id}/read-cursor" in app.openapi()["paths"]
             assert (
                 "/api/v1/dialogs/{dialog_id}/escalation/resolve"
                 in app.openapi()["paths"]
@@ -356,29 +357,20 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 assert listed.status_code == 200
                 assert [item["id"] for item in listed.json()["items"]] == [dialog_id]
 
-                async with session_factory() as session:
-                    first_message_id = await session.scalar(
-                        select(ChatMessage.id)
-                        .where(ChatMessage.session_id == dialog_id)
-                        .limit(1)
+                history = await client.get(
+                    f"/api/v1/dialogs/{dialog_id}/messages?limit=1"
+                )
+                assert history.status_code == 200
+                assert history.json()["items"]
+                newest_seen_id = history.json()["items"][-1]["id"]
+                assert history.json()["last_read_message_id"] == newest_seen_id
+                if history.json()["next_cursor"] is not None:
+                    older_history = await client.get(
+                        f"/api/v1/dialogs/{dialog_id}/messages",
+                        params={"limit": 1, "cursor": history.json()["next_cursor"]},
                     )
-                assert first_message_id is not None
-                saved_cursor = await client.put(
-                    f"/api/v1/dialogs/{dialog_id}/read-cursor",
-                    json={"last_message_id": first_message_id},
-                )
-                assert saved_cursor.status_code == 200
-                assert saved_cursor.json()["last_message_id"] == first_message_id
-                loaded_cursor = await client.get(
-                    f"/api/v1/dialogs/{dialog_id}/read-cursor"
-                )
-                assert loaded_cursor.status_code == 200
-                assert loaded_cursor.json()["last_message_id"] == first_message_id
-                invalid_cursor_message = await client.put(
-                    f"/api/v1/dialogs/{dialog_id}/read-cursor",
-                    json={"last_message_id": str(uuid4())},
-                )
-                assert invalid_cursor_message.status_code == 404
+                    assert older_history.status_code == 200
+                    assert older_history.json()["last_read_message_id"] == newest_seen_id
 
                 operator_message = await client.post(
                     f"/api/v1/dialogs/{dialog_id}/messages",

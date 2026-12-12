@@ -881,7 +881,6 @@ API управления (изменение конфигурации, наст�
    | `GET` | `/api/v1/dialogs/{dialog_id}/messages` | История сообщений с cursor pagination |
    | `POST` | `/api/v1/projects/{project_id}/dialogs` | Приём сообщения из authenticated frontend API |
    | `POST` | `/api/v1/dialogs/{dialog_id}/messages` | Отправка операторского сообщения |
-   | `GET`, `PUT` | `/api/v1/dialogs/{dialog_id}/read-cursor` | Чтение и обновление позиции прочтения текущего оператора |
    | `POST` | `/api/v1/dialogs/{dialog_id}/escalation/resolve` | Атомарный resolve с финальным сообщением, Outbox и `operation_id` |
    | `GET` | `/api/v1/operations/{operation_id}` | Статус фоновой операции; operator ограничен delivery-операциями доступного/назначенного диалога |
    | `POST` | `/api/v1/projects/{project_id}/agent/test-sessions` | Создание текущего изолированного тестового чата |

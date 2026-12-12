@@ -477,21 +477,6 @@ class DialogTextRequest(BaseModel):
     )
 
 
-class DialogReadCursorRequest(BaseModel):
-    last_message_id: str | None = Field(default=None, min_length=1, max_length=36)
-
-    model_config = ConfigDict(extra="forbid")
-
-
-class DialogReadCursorResponse(BaseModel):
-    dialog_id: str
-    membership_id: str
-    last_message_id: str | None
-    last_read_at: datetime | None
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class DialogEscalationFinishResponse(BaseModel):
     dialog_id: str
     escalation_id: str
@@ -548,6 +533,7 @@ class DialogMessageRead(BaseModel):
 class DialogMessagePageResponse(BaseModel):
     items: list[DialogMessageRead]
     next_cursor: str | None
+    last_read_message_id: str | None = None
 
     model_config = ConfigDict(
         extra="forbid",

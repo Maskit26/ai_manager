@@ -9,7 +9,6 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.api.dependencies import (
     DatabaseSession,
@@ -25,8 +24,6 @@ from ai_seller_core.api.v1.schemas import (
     DialogListResponse,
     DialogMessagePageResponse,
     DialogRead,
-    DialogReadCursorRequest,
-    DialogReadCursorResponse,
     DialogTextRequest,
     DialogWriteAccepted,
     EscalationClaimed,
@@ -39,7 +36,6 @@ from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.access_policy import (
     AccountRole,
     AuthorizationError,
-    Principal,
     ProjectPermission,
     can_access_project,
     require_scopes,
@@ -300,12 +296,76 @@ async def list_dialog_messages(
     ).all()
     has_more = len(messages) > limit
     page = messages[:limit]
+    items = list(reversed(page))
     next_cursor = _encode_cursor(page[-1].created_at, page[-1].id) if has_more else None
+    last_read_message_id = None
+    if items:
+        account_id = await session.scalar(
+            select(Project.account_id).where(Project.id == dialog.project_id)
+        )
+        membership_id = None
+        if account_id is not None:
+            membership_id = await session.scalar(
+                select(AccountMembership.id).where(
+                    AccountMembership.account_id == account_id,
+                    AccountMembership.user_id == principal.user_id,
+                    AccountMembership.status == "active",
+                )
+            )
+        if membership_id is not None and account_id is not None:
+            newest_message = items[-1]
+            current_message_time = (
+                select(ChatMessage.created_at)
+                .where(
+                    ChatMessage.id == DialogOperatorReadCursor.last_message_id,
+                    ChatMessage.session_id == dialog.id,
+                )
+                .scalar_subquery()
+            )
+            can_advance = or_(
+                DialogOperatorReadCursor.last_message_id.is_(None),
+                current_message_time < newest_message.created_at,
+                and_(
+                    current_message_time == newest_message.created_at,
+                    DialogOperatorReadCursor.last_message_id < newest_message.id,
+                ),
+            )
+            cursor_insert = pg_insert(DialogOperatorReadCursor).values(
+                id=str(uuid4()),
+                account_id=account_id,
+                project_id=dialog.project_id,
+                session_id=dialog.id,
+                membership_id=membership_id,
+                last_message_id=newest_message.id,
+                last_read_at=func.now(),
+                updated_at=func.now(),
+            )
+            advanced = await session.scalar(
+                cursor_insert.on_conflict_do_update(
+                    constraint="uq_dialog_operator_read_cursors_membership_session",
+                    set_={
+                        "last_message_id": cursor_insert.excluded.last_message_id,
+                        "last_read_at": func.now(),
+                        "updated_at": func.now(),
+                    },
+                    where=can_advance,
+                ).returning(DialogOperatorReadCursor.last_message_id)
+            )
+            if advanced is not None:
+                last_read_message_id = advanced
+            else:
+                last_read_message_id = await session.scalar(
+                    select(DialogOperatorReadCursor.last_message_id).where(
+                        DialogOperatorReadCursor.session_id == dialog.id,
+                        DialogOperatorReadCursor.membership_id == membership_id,
+                    )
+                )
+            await session.commit()
     return DialogMessagePageResponse(
-        items=[message for message in reversed(page)],
+        items=items,
         next_cursor=next_cursor,
+        last_read_message_id=last_read_message_id,
     )
-
 
 @router.post(
     "/projects/{project_id}/dialogs",
@@ -529,151 +589,6 @@ async def accept_dialog_escalation(
             action=queue_acceptance,
         )
     return DialogWriteAccepted.model_validate(response_data)
-
-
-async def _read_cursor_identity(
-    session: AsyncSession,
-    *,
-    dialog: DialogSession,
-    principal: Principal,
-) -> tuple[str, str]:
-    account_id = await session.scalar(
-        select(Project.account_id).where(Project.id == dialog.project_id)
-    )
-    if account_id is None:
-        raise LookupError("Project not found")
-    membership_id = await session.scalar(
-        select(AccountMembership.id).where(
-            AccountMembership.account_id == account_id,
-            AccountMembership.user_id == principal.user_id,
-            AccountMembership.status == "active",
-        )
-    )
-    if membership_id is None:
-        raise AuthorizationError("An active account membership is required")
-    return account_id, membership_id
-
-
-@router.get(
-    "/dialogs/{dialog_id}/read-cursor",
-    response_model=DialogReadCursorResponse,
-    summary="Получить курсор прочтения диалога",
-    description=(
-        "Возвращает сохранённую позицию прочтения диалога для текущего оператора. "
-        "Вход: `dialog_id` в пути и Bearer JWT со scope `dialogs:read`; тело "
-        "не требуется. Ответ HTTP 200 содержит `dialog_id`, `membership_id`, "
-        "`last_message_id` и `last_read_at`; значения курсора отсутствуют "
-        "(равны `null`), если оператор ещё не сохранял позицию."
-    ),
-    responses=COMMON_ERROR_RESPONSES,
-)
-async def get_dialog_read_cursor(
-    dialog_id: str,
-    session: DatabaseSession,
-    principal: DialogReader,
-) -> DialogReadCursorResponse:
-    async with session.begin():
-        dialog = await _get_dialog(
-            session,
-            principal=principal,
-            dialog_id=dialog_id,
-            required_scope="dialogs:read",
-        )
-        _, membership_id = await _read_cursor_identity(
-            session,
-            dialog=dialog,
-            principal=principal,
-        )
-        cursor = await session.scalar(
-            select(DialogOperatorReadCursor).where(
-                DialogOperatorReadCursor.session_id == dialog.id,
-                DialogOperatorReadCursor.membership_id == membership_id,
-            )
-        )
-        return DialogReadCursorResponse(
-            dialog_id=dialog.id,
-            membership_id=membership_id,
-            last_message_id=cursor.last_message_id if cursor is not None else None,
-            last_read_at=cursor.last_read_at if cursor is not None else None,
-        )
-
-
-@router.put(
-    "/dialogs/{dialog_id}/read-cursor",
-    response_model=DialogReadCursorResponse,
-    summary="Обновить курсор прочтения диалога",
-    description=(
-        "Создаёт или обновляет позицию прочтения диалога для текущего оператора. "
-        "Вход: `dialog_id` в пути, Bearer JWT со scope `dialogs:read` и JSON "
-        "с необязательным `last_message_id`; переданное сообщение должно "
-        "принадлежать этому диалогу. Возвращает HTTP 200 с актуальными "
-        "`dialog_id`, `membership_id`, `last_message_id` и `last_read_at`. "
-        "Возвращает 404, если диалог или указанное сообщение не найдено."
-    ),
-    responses=COMMON_ERROR_RESPONSES,
-)
-async def update_dialog_read_cursor(
-        dialog_id: str,
-        body: DialogReadCursorRequest,
-        session: DatabaseSession,
-        principal: DialogReader,
-) -> DialogReadCursorResponse:
-        async with session.begin():
-            dialog = await _get_dialog(
-                session,
-                principal=principal,
-                dialog_id=dialog_id,
-                required_scope="dialogs:read",
-            )
-            account_id, membership_id = await _read_cursor_identity(
-                session,
-                dialog=dialog,
-                principal=principal,
-            )
-
-            if body.last_message_id is not None:
-                message_id = await session.scalar(
-                    select(ChatMessage.id).where(
-                        ChatMessage.id == body.last_message_id,
-                        ChatMessage.project_id == dialog.project_id,
-                        ChatMessage.session_id == dialog.id,
-                    )
-                )
-                if message_id is None:
-                    raise LookupError("Message does not belong to this dialog")
-
-            statement = (
-                pg_insert(DialogOperatorReadCursor)
-                .values(
-                    id=str(uuid4()),
-                    account_id=account_id,
-                    project_id=dialog.project_id,
-                    session_id=dialog.id,
-                    membership_id=membership_id,
-                    last_message_id=body.last_message_id,
-                    last_read_at=func.now(),
-                    updated_at=func.now(),
-                )
-                .on_conflict_do_update(
-                    constraint="uq_dialog_operator_read_cursors_membership_session",
-                    set_={
-                        "last_message_id": body.last_message_id,
-                        "last_read_at": func.now(),
-                        "updated_at": func.now(),
-                    },
-                )
-                .returning(DialogOperatorReadCursor)
-            )
-            cursor = await session.scalar(statement)
-            if cursor is None:
-                raise RuntimeError("Dialog read cursor could not be saved")
-
-            return DialogReadCursorResponse(
-                dialog_id=dialog.id,
-                membership_id=membership_id,
-                last_message_id=cursor.last_message_id,
-                last_read_at=cursor.last_read_at,
-            )
 
 
 @router.post(
