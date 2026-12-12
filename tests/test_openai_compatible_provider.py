@@ -9,6 +9,7 @@ from pydantic import SecretStr
 
 from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
 from ai_seller_core.dialog.provider_errors import (
+    LLMProviderAmbiguousError,
     LLMProviderCallError,
     LLMProviderTemporaryError,
 )
@@ -212,6 +213,29 @@ async def test_count_request_uses_gigachat_tokens_count() -> None:
         )
 
     assert count == 15
+
+
+@pytest.mark.anyio
+async def test_count_request_reports_non_object_json_type() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[1, 2, 3])
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(
+        client=client,
+        base_url="https://gigachat.example/v1",
+        api_key=SecretStr("test-secret"),
+        model_id="model-a",
+    )
+    async with client:
+        with pytest.raises(
+            LLMProviderAmbiguousError,
+            match="invalid token count data \\(top-level JSON type: list\\)",
+        ):
+            await provider.count_request(
+                messages=[{"role": "user", "content": "Hi"}],
+                tools=[],
+            )
 
 
 @pytest.mark.anyio

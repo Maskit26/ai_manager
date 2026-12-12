@@ -358,6 +358,7 @@ class OpenAICompatibleProvider:
             ) from exc
         if not isinstance(payload, Mapping):
             raise LLMProviderAmbiguousError(
-                f"LLM service returned invalid {operation} data"
+                f"LLM service returned invalid {operation} data "
+                f"(top-level JSON type: {type(payload).__name__})"
             )
         return payload
