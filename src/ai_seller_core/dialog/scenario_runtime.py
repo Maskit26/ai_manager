@@ -464,16 +464,8 @@ async def _matches_conditions(
             if session_factory is None:
                 embedding = await embedding_provider.embed(texts=texts)
             else:
-                price_version = model_price_versions.get(embedding_provider.model_id)
-                if price_version is None and not legacy_unpinned_prices:
-                    raise LLMNodeExecutionError(
-                        "Published release has no pinned price version for its embedding model"
-                    )
-                if price_version is None:
-                    logging.getLogger(__name__).warning(
-                        "Legacy release has no pinned embedding price; using the active price",
-                        extra={"model_id": embedding_provider.model_id},
-                    )
+                # Resolve the current active price for each call, not the snapshot pin.
+                price_version = None
                 if not project_id or not correlation_id:
                     raise LLMNodeExecutionError(
                         "Billed semantic matching requires project and correlation context"

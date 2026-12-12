@@ -1,4 +1,7 @@
+from types import SimpleNamespace
+
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingResult
 from ai_seller_core.dialog.runtime import InboundMessage
@@ -193,6 +196,10 @@ class _EmbeddingProvider:
         return EmbeddingResult(vectors=self.vectors, input_tokens=len(texts))
 
 
+class _BilledEmbeddingProvider(_EmbeddingProvider):
+    model_id = "embedding-model"
+
+
 @pytest.mark.anyio
 async def test_runtime_semantically_matches_conditions_values() -> None:
     scenario = _scenario(
@@ -211,6 +218,49 @@ async def test_runtime_semantically_matches_conditions_values() -> None:
 
     assert result.outbound_texts == ("matched",)
     assert provider.texts == ["how much is this", "price question", "product cost"]
+
+
+@pytest.mark.anyio
+async def test_runtime_semantic_matching_uses_active_embedding_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scenario = _scenario(
+        scenario_id="semantic",
+        priority=1,
+        match_type="semantic",
+        values=["price question"],
+        reply="matched",
+    )
+    provider = _BilledEmbeddingProvider(vectors=((1.0, 0.0), (0.8, 0.6)))
+    captured_price_versions: list[int | None] = []
+
+    async def fake_run_billed_embedding_call(
+        session_factory: object,
+        *,
+        provider: _BilledEmbeddingProvider,
+        price_version: int | None,
+        texts: list[str],
+        **kwargs: object,
+    ) -> SimpleNamespace:
+        del session_factory, kwargs
+        captured_price_versions.append(price_version)
+        return SimpleNamespace(response=await provider.embed(texts=texts))
+
+    monkeypatch.setattr(
+        "ai_seller_core.dialog.scenario_runtime.run_billed_embedding_call",
+        fake_run_billed_embedding_call,
+    )
+    snapshot = _snapshot(scenario)
+    snapshot["model_price_versions"] = {"embedding-model": 7}
+
+    result = await ScenarioRuntime(
+        snapshot,
+        embedding_provider=provider,
+        session_factory=async_sessionmaker(),
+    ).respond(_message("how much is this"))
+
+    assert result.outbound_texts == ("matched",)
+    assert captured_price_versions == [None]
 
 
 @pytest.mark.anyio

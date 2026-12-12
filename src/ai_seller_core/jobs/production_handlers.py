@@ -65,7 +65,7 @@ def build_production_handlers(
                 and embedding_provider.model_id not in raw_price_versions
             ):
                 raise RuntimeError(
-                    "Published release has no pinned price version for its embedding model"
+                    "Published release does not include its configured embedding model"
                 )
         return ScenarioRuntime(
             release_snapshot,

@@ -69,6 +69,20 @@ class _Session:
         del statement
         return self.result
 
+    async def scalars(self, statement: object) -> _ScalarsResult:
+        del statement
+        return _ScalarsResult(self.result)
+
+
+class _ScalarsResult:
+    def __init__(self, result: object) -> None:
+        self.result = result
+
+    def all(self) -> list[object]:
+        if self.result is None:
+            return []
+        return [self.result]
+
 
 class _SessionContext(AbstractAsyncContextManager["_Session"]):
     def __init__(self, session: _Session) -> None:
@@ -197,6 +211,44 @@ async def test_circuit_breaker_blocks_external_call_when_open() -> None:
 
 
 @pytest.mark.anyio
+async def test_resilient_provider_forwards_exact_token_counter() -> None:
+    calls: list[
+        tuple[
+            list[dict[str, object]],
+            list[dict[str, object]],
+            dict[str, object] | None,
+        ]
+    ] = []
+
+    async def count_request(
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
+    ) -> int:
+        calls.append((messages, tools, response_format))
+        return 17
+
+    messages = [{"role": "user", "content": "hello"}]
+    tools: list[dict[str, object]] = []
+    response_format = {"type": "json_object"}
+    resilient = ResilientLLMProvider(SimpleNamespace(count_request=count_request))
+    counter = resilient.count_request
+
+    assert counter is not None
+    assert (
+        await counter(
+            messages=messages,
+            tools=tools,
+            response_format=response_format,
+        )
+        == 17
+    )
+    assert calls == [(messages, tools, response_format)]
+    assert ResilientLLMProvider(SimpleNamespace()).count_request is None
+
+
+@pytest.mark.anyio
 async def test_preflight_blocks_call_without_exact_counter() -> None:
     with pytest.raises(TokenCounterConfigurationError, match="Exact token counter"):
         await prepare_llm_call(
@@ -265,13 +317,14 @@ async def test_preflight_calculates_maximum_cost_from_exact_input_count() -> Non
         _session_factory(model),
         counters,
         model_id="beget/model",
-        price_version=3,
+        price_version=None,
         model_settings={"temperature": 0.2},
         messages=[{"role": "user", "content": "hello"}],
         tools=[],
         maximum_output_tokens=500,
     )
 
+    assert prepared.price_version == 3
     assert prepared.input_tokens == 1000
     assert prepared.maximum_cost == Decimal("2.00")
     assert prepared.settings == {"temperature": 0.2}
@@ -440,9 +493,9 @@ async def test_beget_embedding_provider_redacts_at_provider_boundary() -> None:
 @pytest.mark.anyio
 async def test_embedding_preflight_redacts_and_calculates_maximum_cost() -> None:
     model = SimpleNamespace(
-        model_id="beget/model",
-        version=1,
-        is_active=False,
+        model_id="beget/embedding",
+        version=2,
+        is_active=True,
         input_price_per_1k=Decimal("0.50"),
         output_price_per_1k=Decimal("0.00"),
         long_context_threshold_tokens=None,
@@ -454,10 +507,11 @@ async def test_embedding_preflight_redacts_and_calculates_maximum_cost() -> None
     safe_texts, prepared = await prepare_embedding_call(
         _session_factory(model),
         model_id="beget/embedding",
-        price_version=1,
+        price_version=None,
         texts=["Contact buyer@example.com"],
     )
 
+    assert prepared.price_version == 2
     assert safe_texts == ["Contact [REDACTED_EMAIL]"]
     assert prepared.maximum_input_tokens == 100
     assert prepared.maximum_cost == Decimal("0.05")

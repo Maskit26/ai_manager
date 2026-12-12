@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from time import monotonic
 
 from ai_seller_core.dialog.embedding_provider import (
@@ -102,6 +103,13 @@ class ResilientLLMProvider:
     @property
     def model_settings(self) -> dict[str, object] | None:
         return getattr(self._provider, "model_settings", None)
+
+    @property
+    def count_request(self) -> Callable[..., Awaitable[object]] | None:
+        counter = getattr(self._provider, "count_request", None)
+        if not callable(counter):
+            return None
+        return counter
 
     @property
     def supports_structured_output(self) -> bool:

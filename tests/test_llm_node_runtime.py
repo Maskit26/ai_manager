@@ -759,7 +759,7 @@ async def test_provider_executor_routes_each_model_call_through_billing(
     assert result.usage.output_tokens == 4
     assert result.usage.dancoin_cost == Decimal("0.05")
     assert captured["model_id"] == "agent-model"
-    assert captured["price_version"] == 3
+    assert captured["price_version"] is None
     assert captured["project_id"] == "project"
     assert captured["model_settings"] == release_settings
     assert len(captured["operation_id"]) == 64

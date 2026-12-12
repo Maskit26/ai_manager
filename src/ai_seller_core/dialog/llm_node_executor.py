@@ -306,16 +306,9 @@ class ProviderLLMNodeExecutor:
                     )
                 )
             else:
-                price_version = self._model_price_versions.get(model_id or "")
-                if price_version is None and not self._legacy_unpinned_prices:
-                    raise LLMNodeExecutionError(
-                        f"Published release has no pinned price version for model {model_id!r}"
-                    )
-                if price_version is None:
-                    logging.getLogger(__name__).warning(
-                        "Legacy release has no pinned price version; using the active price",
-                        extra={"model_id": model_id},
-                    )
+                # Price versions are selected from the active model catalog per call.
+                # The validated version is retained through settlement for consistent usage records.
+                price_version = None
                 count_request = getattr(provider, "count_request", None)
                 if not callable(count_request):
                     raise LLMNodeExecutionError(
