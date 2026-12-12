@@ -24,7 +24,7 @@ async def handoff_dialog_to_operator(
     occurred_at: datetime,
     operator_accept_timeout_seconds: int = 30,
     operator_search_window_minutes: int = 5,
-    after_missed_action: str = "pause",
+    after_missed_action: str = "resume_on_unmatched",
     correlation_id: str | None = None,
 ) -> Escalation:
     if not session.in_transaction():

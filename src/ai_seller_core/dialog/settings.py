@@ -306,7 +306,7 @@ DEFAULT_DIALOG_SETTINGS: dict[str, object] = {
         "handoff": {
             "accept_timeout_seconds": 30,
             "search_window_minutes": 5,
-            "after_missed_action": "pause",
+            "after_missed_action": "resume_on_unmatched",
         },
     },
     "inbound_buffer": {"enabled": True, "quiet_period_seconds": 10},

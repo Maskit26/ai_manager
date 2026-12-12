@@ -1308,6 +1308,8 @@ async def advance_escalation_offer(
     )
 
     if operator is None:
+        dialog.automation_paused = False
+        dialog.automation_resume_at = None
         next_offer_at = min(
             now + timedelta(seconds=escalation.offer_timeout_seconds),
             escalation.sla_deadline,

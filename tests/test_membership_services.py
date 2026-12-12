@@ -618,6 +618,73 @@ def test_timed_escalation_offers_repeat_and_accept():
     _run_in_schema(scenario)
 
 
+def test_busy_operators_resume_dialog_automation():
+    async def scenario(engine: AsyncEngine) -> None:
+        seed = await _seed_account(engine)
+        async with AsyncSession(engine) as session, session.begin():
+            project, dialog = await _add_dialog(session, seed.account_id)
+            membership = await session.scalar(
+                select(AccountMembership).where(
+                    AccountMembership.account_id == seed.account_id,
+                    AccountMembership.user_id == seed.operator_id,
+                )
+            )
+            assert membership is not None
+            session.add(
+                ProjectOperator(
+                    account_id=seed.account_id,
+                    project_id=project.id,
+                    membership_id=membership.id,
+                    status=AccessStatus.ACTIVE.value,
+                )
+            )
+            busy_dialog = DialogSession(
+                id=f"dialog-{uuid4().hex}",
+                project_id=project.id,
+                channel_id=dialog.channel_id,
+                customer_id=f"customer-{uuid4().hex}",
+                external_chat_id=f"chat-{uuid4().hex}",
+                release_id=dialog.release_id,
+                state="active",
+                version=0,
+            )
+            session.add(busy_dialog)
+            await session.flush()
+            session.add(
+                DialogOperatorAssignment(
+                    session_id=busy_dialog.id,
+                    account_id=seed.account_id,
+                    project_id=project.id,
+                    membership_id=membership.id,
+                )
+            )
+            dialog.automation_paused = True
+            now = datetime.now(UTC)
+            escalation = await _add_open_escalation(
+                session,
+                account_id=seed.account_id,
+                project_id=project.id,
+                session_id=dialog.id,
+            )
+            escalation.sla_deadline = now + timedelta(minutes=5)
+            escalation.offer_generation = 1
+
+            transition = await advance_escalation_offer(
+                session,
+                escalation_id=escalation.id,
+                expected_generation=1,
+                now=now,
+            )
+
+            assert escalation.status == "open"
+            assert not dialog.automation_paused
+            assert dialog.automation_resume_at is None
+            assert transition.next_generation == 2
+            assert transition.next_offer_at is not None
+
+    _run_in_schema(scenario)
+
+
 def test_dialog_operator_access_and_assignment_are_account_scoped() -> None:
     async def scenario(engine: AsyncEngine) -> None:
         seed = await _seed_account(engine)

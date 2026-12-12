@@ -19,6 +19,7 @@ def test_default_dialog_settings_are_valid() -> None:
     assert settings.history.max_messages == 20
     assert settings.inbound_buffer.quiet_period_seconds == 10
     assert settings.outbound_splitting.fixed_delay_seconds == 4
+    assert settings.operator.handoff.after_missed_action == "resume_on_unmatched"
     assert settings.schedule.days_of_week == [
         "monday",
         "tuesday",
