@@ -216,9 +216,41 @@ async def test_count_request_uses_gigachat_tokens_count() -> None:
 
 
 @pytest.mark.anyio
-async def test_count_request_reports_non_object_json_type() -> None:
+async def test_count_request_accepts_gigachat_tokens_count_array() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=[1, 2, 3])
+        return httpx.Response(
+            200,
+            json=[
+                {"tokens": 3, "characters": 10, "object": "tokens"},
+                {"tokens": 5, "characters": 20, "object": "tokens"},
+                {"tokens": 7, "characters": 30, "object": "tokens"},
+            ],
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(
+        client=client,
+        base_url="https://gigachat.example/v1",
+        api_key=SecretStr("test-secret"),
+        model_id="model-a",
+    )
+    async with client:
+        count = await provider.count_request(
+            messages=[
+                {"role": "user", "content": "Hi"},
+                {"role": "user", "content": "Second"},
+                {"role": "user", "content": "Third"},
+            ],
+            tools=[],
+        )
+
+    assert count == 15
+
+
+@pytest.mark.anyio
+async def test_count_request_reports_unexpected_json_type() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json="unexpected")
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     provider = OpenAICompatibleProvider(
@@ -230,7 +262,7 @@ async def test_count_request_reports_non_object_json_type() -> None:
     async with client:
         with pytest.raises(
             LLMProviderAmbiguousError,
-            match="invalid token count data \\(top-level JSON type: list\\)",
+            match="invalid token count data \\(top-level JSON type: str\\)",
         ):
             await provider.count_request(
                 messages=[{"role": "user", "content": "Hi"}],

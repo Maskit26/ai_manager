@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal, overload
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -206,8 +206,8 @@ class OpenAICompatibleProvider:
             f"{self._base_url}/tokens/count",
             json={"model": self._model_id, "input": inputs},
         )
-        payload = self._json_payload(response, "token count")
-        token_rows = payload.get("tokens")
+        payload = self._json_payload(response, "token count", allow_list=True)
+        token_rows = payload if isinstance(payload, list) else payload.get("tokens")
         if not isinstance(token_rows, list) or len(token_rows) != len(inputs):
             raise LLMProviderAmbiguousError(
                 "GigaChat token count response does not match the submitted inputs"
@@ -348,14 +348,39 @@ class OpenAICompatibleProvider:
             self._oauth_expires_at = float(expires_at)
             return token
 
+    @overload
     @staticmethod
-    def _json_payload(response: httpx.Response, operation: str) -> Mapping[str, Any]:
+    def _json_payload(
+        response: httpx.Response,
+        operation: str,
+        *,
+        allow_list: Literal[False] = False,
+    ) -> Mapping[str, Any]: ...
+
+    @overload
+    @staticmethod
+    def _json_payload(
+        response: httpx.Response,
+        operation: str,
+        *,
+        allow_list: Literal[True],
+    ) -> Mapping[str, Any] | list[Any]: ...
+
+    @staticmethod
+    def _json_payload(
+        response: httpx.Response,
+        operation: str,
+        *,
+        allow_list: bool = False,
+    ) -> Mapping[str, Any] | list[Any]:
         try:
             payload = response.json()
         except ValueError as exc:
             raise LLMProviderAmbiguousError(
                 f"LLM service returned unreadable {operation} data"
             ) from exc
+        if allow_list and isinstance(payload, list):
+            return payload
         if not isinstance(payload, Mapping):
             raise LLMProviderAmbiguousError(
                 f"LLM service returned invalid {operation} data "
