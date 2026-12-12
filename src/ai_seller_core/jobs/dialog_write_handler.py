@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -12,8 +13,10 @@ from ai_seller_core.dialog.session_service import (
     commit_internal_message,
     commit_turn,
 )
+from ai_seller_core.dialog.settings import DialogSettingsV1, contains_any_phrase
 from ai_seller_core.jobs.worker import JobHandler
-from ai_seller_core.persistence.models import DialogSession
+from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
+from ai_seller_core.persistence.models import ChatMessage, DialogSession
 from ai_seller_core.persistence.session_lease import acquire_session_lease
 
 
@@ -66,6 +69,44 @@ def build_dialog_write_handler(
             )
             if lease is None:
                 raise RuntimeError("Dialog session is currently leased")
+
+            if role == "operator":
+                settings_record = await get_active_dialog_settings(
+                    session,
+                    project_id=project_id,
+                )
+                dialog_settings = DialogSettingsV1.model_validate(settings_record.settings)
+                has_prior_operator_message = await session.scalar(
+                    select(ChatMessage.id)
+                    .where(
+                        ChatMessage.project_id == project_id,
+                        ChatMessage.session_id == dialog_id,
+                        ChatMessage.role == "operator",
+                    )
+                    .limit(1)
+                )
+                is_ignored_first_message = (
+                    dialog_settings.operator.ignore_first_operator_message
+                    and has_prior_operator_message is None
+                )
+                operator_text_matches_exclude = contains_any_phrase(
+                    text,
+                    dialog_settings.operator.exclude_phrases,
+                )
+                if (
+                    dialog_settings.operator.pause_on_operator_message
+                    and not is_ignored_first_message
+                    and not operator_text_matches_exclude
+                ):
+                    dialog.automation_paused = True
+                    auto_resume_after_seconds = (
+                        dialog_settings.operator.auto_resume_after_seconds
+                    )
+                    dialog.automation_resume_at = (
+                        datetime.now(UTC) + timedelta(seconds=auto_resume_after_seconds)
+                        if auto_resume_after_seconds is not None
+                        else None
+                    )
 
             message = MessageInput(
                 role=role,

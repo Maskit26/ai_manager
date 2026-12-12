@@ -41,6 +41,7 @@ async def handoff_dialog_to_operator(
     if dialog is None:
         raise LookupError("Dialog not found")
     dialog.automation_paused = True
+    dialog.automation_resume_at = None
 
     escalation = await session.scalar(
         select(Escalation)

@@ -18,6 +18,7 @@ class InboundMessage:
     active_node_id: str | None = None
     variables: dict[str, object] = field(default_factory=dict)
     project_currency: str | None = None
+    dialog_settings: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

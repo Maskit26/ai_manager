@@ -55,6 +55,7 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "project.deletion_requested": {"from_status", "to_status"},
     "project.created": {"to_status"},
     "project.updated": {"changed_fields"},
+    "project.dialog_settings.updated": {"revision"},
     "project.restored": {"from_status", "to_status"},
     "billing.subscription_change_scheduled": {
         "from_tariff_plan_id",

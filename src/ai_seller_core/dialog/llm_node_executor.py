@@ -122,6 +122,7 @@ class LLMNodeExecutor(Protocol):
         skills: tuple[SkillDefinition, ...] = (),
         agent_prompt: str | None = None,
         agent_tone: str | None = None,
+        history_token_limit: int | None = None,
     ) -> LLMNodeExecution: ...
 
 
@@ -170,6 +171,7 @@ class ProviderLLMNodeExecutor:
         skills: tuple[SkillDefinition, ...] = (),
         agent_prompt: str | None = None,
         agent_tone: str | None = None,
+        history_token_limit: int | None = None,
     ) -> LLMNodeExecution:
         model_id = node.model_id or self._default_model_id
         if self._provider_factory is not None:
@@ -242,6 +244,22 @@ class ProviderLLMNodeExecutor:
         ]
         if len(safe_history) != len(history):
             raise LLMNodeExecutionError("LLM node history must contain message objects")
+        if history_token_limit is not None and safe_history:
+            count_request = getattr(provider, "count_request", None)
+            if not callable(count_request):
+                raise LLMNodeExecutionError(
+                    f"Provider has no exact token counter for model {model_id!r}"
+                )
+            token_counter = _ProviderTokenCounter(count_request)
+            while safe_history:
+                token_count = await token_counter.count_request(
+                    messages=safe_history,
+                    tools=[],
+                    response_format=None,
+                )
+                if token_count <= history_token_limit:
+                    break
+                safe_history.pop(0)
         model_messages: list[dict[str, object]] = [
             {
                 "role": "system",

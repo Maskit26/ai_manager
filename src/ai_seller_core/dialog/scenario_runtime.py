@@ -52,9 +52,20 @@ class _ScenarioState(TypedDict, total=False):
     variable_updates: tuple[DialogVariableUpdate, ...]
     llm_usages: tuple[LLMUsage, ...]
     project_currency: str | None
+    dialog_settings: dict[str, object]
     project_id: str
     session_id: str
     correlation_id: str
+
+
+def _history_token_limit(settings: dict[str, object]) -> int | None:
+    history = settings.get("history")
+    if not isinstance(history, dict):
+        return None
+    limit = history.get("max_tokens")
+    if isinstance(limit, int) and not isinstance(limit, bool):
+        return limit
+    return None
 
 
 class ScenarioRuntime:
@@ -171,6 +182,7 @@ class ScenarioRuntime:
                     "active_scenario_id": "",
                     "active_node_id": "",
                     "project_currency": message.project_currency,
+                    "dialog_settings": message.dialog_settings,
                     "project_id": message.project_id,
                     "session_id": message.session_id,
                     "correlation_id": message.correlation_id,
@@ -363,6 +375,9 @@ def _build_node(
                     skills=skills,
                     agent_prompt=agent_prompt,
                     agent_tone=agent_tone,
+                    history_token_limit=_history_token_limit(
+                        state.get("dialog_settings", {})
+                    ),
                 )
             except LLMNodeExecutionError as exc:
                 failed_usages = state.get("llm_usages", ())

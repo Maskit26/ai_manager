@@ -752,6 +752,7 @@ async def finish_dialog_escalation(
                     )
 
                 dialog.automation_paused = False
+                dialog.automation_resume_at = None
                 correlation_id = str(uuid4())
                 turn = await commit_turn(
                     session,

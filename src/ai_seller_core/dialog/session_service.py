@@ -55,6 +55,7 @@ class OutboundIntent:
     idempotency_key: str
     correlation_id: str
     deadline_at: datetime | None = None
+    available_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -416,6 +417,7 @@ async def commit_turn(
             idempotency_key=intent.idempotency_key,
             correlation_id=intent.correlation_id,
             deadline_at=intent.deadline_at,
+            available_at=intent.available_at,
             lease=lease,
         )
         outbox_ids.append(outbox_message.id)

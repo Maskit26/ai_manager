@@ -9,10 +9,12 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.config import Settings, get_settings
+from ai_seller_core.dialog.settings import DialogSettingsV1
 from ai_seller_core.jobs.repository import claim_job
 from ai_seller_core.jobs.retry import retry_delay_seconds
 from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.base import SessionFactory
+from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
 from ai_seller_core.persistence.escalation_service import handoff_dialog_to_operator
 from ai_seller_core.persistence.models import (
     AgentRelease,
@@ -25,7 +27,6 @@ from ai_seller_core.persistence.models import (
     OutboxMessage,
     Project,
 )
-from ai_seller_core.scenarios.config import ResponseSettings
 
 logger = logging.getLogger(__name__)
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
@@ -363,8 +364,12 @@ class Worker:
             )
             return
 
-        response_settings = ResponseSettings.model_validate(
-            release.snapshot.get("response_settings") or {}
+        dialog_settings_record = await get_active_dialog_settings(
+            session,
+            project_id=dialog.project_id,
+        )
+        dialog_settings = DialogSettingsV1.model_validate(
+            dialog_settings_record.settings
         )
         await handoff_dialog_to_operator(
             session,
@@ -375,11 +380,11 @@ class Worker:
             summary="Inbound message processing exhausted all retry attempts.",
             occurred_at=now,
             operator_accept_timeout_seconds=(
-                response_settings.operator_accept_timeout_seconds
+                dialog_settings.operator.handoff.accept_timeout_seconds
             ),
             operator_search_window_minutes=(
-                response_settings.operator_search_window_minutes
+                dialog_settings.operator.handoff.search_window_minutes
             ),
-            after_missed_action=response_settings.after_missed_action,
+            after_missed_action=dialog_settings.operator.handoff.after_missed_action,
             correlation_id=event.correlation_id,
         )

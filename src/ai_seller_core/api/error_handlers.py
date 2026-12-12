@@ -17,6 +17,10 @@ from ai_seller_core.persistence.agent_releases import (
     AgentAlreadyExistsError,
     AgentConfigValidationError,
 )
+from ai_seller_core.persistence.dialog_settings_service import (
+    DialogSettingsPreconditionError,
+    DialogSettingsRevisionConflictError,
+)
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError
 from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
 from ai_seller_core.persistence.identity_service import IdentityConflictError
@@ -146,8 +150,33 @@ async def handle_request_validation_error(
     request: Request,
     exc: RequestValidationError,
 ) -> JSONResponse:
+    errors = exc.errors()
+    if request.url.path.endswith("/dialog-settings") and any(
+        error.get("loc", ()) and error["loc"][0] == "body"
+        for error in errors
+    ):
+        return _error_response(
+            request,
+            status_code=422,
+            code="INVALID_DIALOG_SETTINGS",
+            message="Dialog settings are invalid",
+            details=[
+                {
+                    "field": ".".join(
+                        str(part)
+                        for part in error.get("loc", ())
+                        if part not in {"body", "query", "path"}
+                    )
+                    or "settings",
+                    "reason": str(error.get("msg", error.get("type", "invalid_value"))),
+                }
+                for error in errors
+                if error.get("loc", ()) and error["loc"][0] == "body"
+            ],
+        )
+
     details = []
-    for error in exc.errors():
+    for error in errors:
         location = error.get("loc", ())
         field = ".".join(str(part) for part in location if part not in {"body", "query", "path"})
         details.append(
@@ -211,6 +240,37 @@ async def handle_conflict_error(request: Request, _exc: Exception) -> JSONRespon
         status_code=409,
         code="conflict",
         message="Request conflicts with current state",
+    )
+
+
+async def handle_dialog_settings_conflict_error(
+    request: Request,
+    exc: DialogSettingsRevisionConflictError,
+) -> JSONResponse:
+    return _error_response(
+        request,
+        status_code=409,
+        code="SETTINGS_REVISION_CONFLICT",
+        message="Dialog settings revision is stale",
+        details=[
+            {
+                "field": "If-Match",
+                "reason": f'Current revision is "{exc.current_revision}"',
+            }
+        ],
+    )
+
+
+async def handle_dialog_settings_precondition_error(
+    request: Request,
+    exc: DialogSettingsPreconditionError,
+) -> JSONResponse:
+    return _error_response(
+        request,
+        status_code=428,
+        code="PRECONDITION_REQUIRED",
+        message=str(exc),
+        details=[{"field": "If-Match", "reason": str(exc)}],
     )
 
 
@@ -322,6 +382,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AgentAlreadyExistsError, handle_conflict_error)
     app.add_exception_handler(ProjectRestoreConflictError, handle_conflict_error)
     app.add_exception_handler(ProjectStateConflictError, handle_conflict_error)
+    app.add_exception_handler(
+        DialogSettingsRevisionConflictError,
+        handle_dialog_settings_conflict_error,
+    )
+    app.add_exception_handler(
+        DialogSettingsPreconditionError,
+        handle_dialog_settings_precondition_error,
+    )
     app.add_exception_handler(
         IdempotencyConflictError,
         handle_idempotency_conflict_error,

@@ -146,6 +146,7 @@ class OutboxDelivery:
                 )
                 return
             if message.status in {
+                "cancelled",
                 "delivered",
                 "sent",
                 "delivery_unknown",

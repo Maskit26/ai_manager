@@ -1,12 +1,15 @@
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.dialog.settings import DialogSettingsV1
 from ai_seller_core.jobs.repository import enqueue_job
-from ai_seller_core.persistence.models import InboxEvent
+from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
+from ai_seller_core.persistence.models import BackgroundJob, InboxEvent
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,39 @@ async def ingest_channel_event(
         return IngestResult(event_id=event_id, duplicate=True)
 
     if event_type in {"message", "callback"}:
+        available_at = None
+        external_chat_id = normalized_event.get("external_chat_id")
+        if event_type == "message" and isinstance(external_chat_id, str):
+            settings_record = await get_active_dialog_settings(
+                session,
+                project_id=project_id,
+            )
+            dialog_settings = DialogSettingsV1.model_validate(settings_record.settings)
+            if dialog_settings.inbound_buffer.enabled:
+                available_at = datetime.now(UTC) + timedelta(
+                    seconds=dialog_settings.inbound_buffer.quiet_period_seconds
+                )
+                pending_jobs = await session.scalars(
+                    select(BackgroundJob)
+                    .join(
+                        InboxEvent,
+                        InboxEvent.id
+                        == BackgroundJob.payload["inbox_event_id"].as_string(),
+                    )
+                    .where(
+                        BackgroundJob.project_id == project_id,
+                        BackgroundJob.kind == "process_inbound_event",
+                        BackgroundJob.status == "pending",
+                        InboxEvent.project_id == project_id,
+                        InboxEvent.channel_id == channel_id,
+                        InboxEvent.event_type == "message",
+                        InboxEvent.normalized_event["external_chat_id"].as_string()
+                        == external_chat_id,
+                    )
+                    .with_for_update()
+                )
+                for pending_job in pending_jobs:
+                    pending_job.available_at = available_at
         await enqueue_job(
             session,
             project_id=project_id,
@@ -60,5 +96,6 @@ async def ingest_channel_event(
             payload={"inbox_event_id": event_id, "project_id": project_id},
             idempotency_key=f"inbox:{event_id}",
             correlation_id=correlation_id,
+            available_at=available_at,
         )
     return IngestResult(event_id=event_id, duplicate=False)

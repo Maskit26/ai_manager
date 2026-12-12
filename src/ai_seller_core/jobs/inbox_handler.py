@@ -1,8 +1,8 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from sqlalchemy import select, update
@@ -20,11 +20,19 @@ from ai_seller_core.dialog.session_service import (
     commit_turn,
     open_or_resume_session,
 )
+from ai_seller_core.dialog.settings import (
+    DialogSettingsV1,
+    contains_any_phrase,
+    is_within_schedule,
+    outbound_delay_seconds,
+    split_outbound_texts,
+)
 from ai_seller_core.persistence.agent_release_projection_service import (
     get_verified_release_runtime_snapshot,
 )
 from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.base import SessionFactory
+from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
 from ai_seller_core.persistence.escalation_service import (
     handoff_dialog_to_operator,
 )
@@ -33,6 +41,7 @@ from ai_seller_core.persistence.models import (
     ChatMessage,
     DialogSession,
     InboxEvent,
+    OutboxMessage,
     Project,
 )
 from ai_seller_core.persistence.session_lease import (
@@ -40,7 +49,6 @@ from ai_seller_core.persistence.session_lease import (
     release_session_lease,
     renew_session_lease,
 )
-from ai_seller_core.scenarios.config import ResponseSettings
 
 
 async def _unpause_if_missed(
@@ -56,18 +64,31 @@ async def _unpause_if_missed(
         .order_by(Escalation.created_at.desc(), Escalation.id.desc())
         .limit(1)
     )
-    if latest_status != "missed":
-        return False
-    await db.execute(
+    if latest_status == "missed":
+        await db.execute(
+            update(DialogSession)
+            .where(
+                DialogSession.id == context.session_id,
+                DialogSession.project_id == context.project_id,
+                DialogSession.automation_paused.is_(True),
+            )
+            .values(automation_paused=False, automation_resume_at=None)
+        )
+        return True
+
+    resume_result = await db.execute(
         update(DialogSession)
         .where(
             DialogSession.id == context.session_id,
             DialogSession.project_id == context.project_id,
             DialogSession.automation_paused.is_(True),
+            DialogSession.automation_resume_at.is_not(None),
+            DialogSession.automation_resume_at <= datetime.now(UTC),
         )
-        .values(automation_paused=False)
+        .values(automation_paused=False, automation_resume_at=None)
+        .returning(DialogSession.id)
     )
-    return True
+    return resume_result.scalar_one_or_none() is not None
 
 
 @dataclass(frozen=True)
@@ -115,6 +136,48 @@ async def _reset_inbox_event_for_retry(
             event.last_error = reason
 
 
+def _resolve_media_reply(
+    settings: DialogSettingsV1,
+    media_items: list[dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    fallback_texts: list[str] = []
+    for media_item in media_items:
+        kind = media_item.get("kind")
+        if kind == "audio":
+            mode = settings.media.audio.mode
+            fallback_text = settings.media.audio.fallback_text
+        elif kind == "image":
+            mode = settings.media.image.mode
+            fallback_text = settings.media.image.fallback_text
+        elif kind == "video":
+            mode = settings.media.video.mode
+            fallback_text = settings.media.video.fallback_text
+        else:
+            if media_item.get("is_pdf") is True and settings.media.files.pdf_processing:
+                return None, "media_pdf_processing_unavailable"
+            mode = settings.media.files.unsupported_action
+            fallback_text = settings.media.files.fallback_text
+
+        if mode == "ignore":
+            continue
+        if mode == "fallback_reply":
+            if not fallback_text:
+                raise ValueError("Media fallback reply must not be empty")
+            if fallback_text not in fallback_texts:
+                fallback_texts.append(fallback_text)
+            continue
+        return None, f"media_processing_unavailable:{kind}:{mode}"
+
+    return ("\n".join(fallback_texts) or None), None
+
+
+def _join_buffered_messages(
+    messages: list[tuple[datetime, str, str]],
+) -> str:
+    messages.sort(key=lambda item: (item[0], item[1]))
+    return "\n".join(text for _, _, text in messages if text)
+
+
 def build_inbound_event_handler(
     *,
     worker_id: str,
@@ -122,7 +185,7 @@ def build_inbound_event_handler(
     sanitizer: MessageSanitizer,
     runtime_for_project: RuntimeFactory,
     lease_seconds: int,
-    history_limit: int = 20,
+    history_limit: int | None = None,
 ) -> Callable[[dict[str, Any]], Awaitable[None]]:
     """Build the dialog job handler from application-specific dependencies.
 
@@ -133,11 +196,13 @@ def build_inbound_event_handler(
         raise ValueError("worker_id must not be empty")
     if lease_seconds < 3:
         raise ValueError("lease_seconds must be at least 3 seconds")
-    if history_limit < 0:
+    if history_limit is not None and history_limit < 0:
         raise ValueError("history_limit must not be negative")
 
     async def process(payload: dict[str, Any]) -> None:
         inbox_event_id = str(payload["inbox_event_id"])
+        buffered_sibling_ids: tuple[str, ...] = ()
+        buffered_media_items: list[dict[str, Any]] = []
 
         async with SessionFactory() as db, db.begin():
             event = await db.scalar(
@@ -155,7 +220,20 @@ def build_inbound_event_handler(
             if command.project_id != event.project_id:
                 raise ValueError("Decoded command project_id does not match the inbox event")
             correlation_id = event.correlation_id
-            sanitized_text = sanitizer.sanitize(command.text)
+            raw_media = event.normalized_event.get("media", [])
+            if not isinstance(raw_media, list) or any(
+                not isinstance(item, dict) for item in raw_media
+            ):
+                event.status = "failed"
+                event.last_error = "invalid_inbound_media"
+                event.processed_at = datetime.now(UTC)
+                return
+            buffered_media_items.extend(raw_media)
+            sanitized_text = (
+                ""
+                if raw_media and not command.text
+                else sanitizer.sanitize(command.text)
+            )
             if sanitized_text is None:
                 event.normalized_event = {}
                 event.status = "failed"
@@ -197,8 +275,96 @@ def build_inbound_event_handler(
                 )
             )
             release_snapshot = await get_verified_release_runtime_snapshot(db, release)
-            response_settings = ResponseSettings.model_validate(
-                release_snapshot.get("response_settings") or {}
+            dialog_settings_record = await get_active_dialog_settings(
+                db,
+                project_id=context.project_id,
+            )
+            dialog_settings = DialogSettingsV1.model_validate(
+                dialog_settings_record.settings
+            )
+            if dialog_settings.outbound_splitting.interrupt_on_customer_message:
+                await db.execute(
+                    update(OutboxMessage)
+                    .where(
+                        OutboxMessage.project_id == context.project_id,
+                        OutboxMessage.session_id == context.session_id,
+                        OutboxMessage.idempotency_key.like("inbox-reply:%"),
+                        OutboxMessage.status.in_(("pending", "retrying")),
+                    )
+                    .values(status="cancelled")
+                )
+            if dialog_settings.inbound_buffer.enabled:
+                sibling_events = await db.scalars(
+                    select(InboxEvent)
+                    .where(
+                        InboxEvent.project_id == context.project_id,
+                        InboxEvent.channel_id == command.channel_id,
+                        InboxEvent.id != inbox_event_id,
+                        InboxEvent.event_type == "message",
+                        InboxEvent.status == "queued",
+                        InboxEvent.normalized_event["external_chat_id"].as_string()
+                        == command.external_chat_id,
+                    )
+                    .order_by(InboxEvent.received_at, InboxEvent.id)
+                    .with_for_update()
+                )
+                buffered_messages = [
+                    (event.received_at, event.id, sanitized_text)
+                ]
+                sibling_ids: list[str] = []
+                for sibling_event in sibling_events:
+                    sibling_media = sibling_event.normalized_event.get("media", [])
+                    if not isinstance(sibling_media, list) or any(
+                        not isinstance(item, dict) for item in sibling_media
+                    ):
+                        sibling_event.status = "failed"
+                        sibling_event.last_error = "invalid_inbound_media"
+                        sibling_event.processed_at = datetime.now(UTC)
+                        continue
+                    sibling_text = sibling_event.normalized_event.get("text", "")
+                    if not isinstance(sibling_text, str):
+                        sibling_event.status = "failed"
+                        sibling_event.last_error = "invalid_buffered_message_text"
+                        sibling_event.processed_at = datetime.now(UTC)
+                        continue
+                    sanitized_sibling_text = (
+                        ""
+                        if sibling_media and not sibling_text
+                        else sanitizer.sanitize(sibling_text)
+                    )
+                    if sanitized_sibling_text is None:
+                        sibling_event.status = "failed"
+                        sibling_event.last_error = "message_sanitization_failed"
+                        sibling_event.processed_at = datetime.now(UTC)
+                        continue
+                    sibling_event.normalized_event = {
+                        **sibling_event.normalized_event,
+                        "text": sanitized_sibling_text,
+                    }
+                    sibling_ids.append(sibling_event.id)
+                    buffered_media_items.extend(sibling_media)
+                    buffered_messages.append(
+                        (
+                            sibling_event.received_at,
+                            sibling_event.id,
+                            sanitized_sibling_text,
+                        )
+                    )
+                sanitized_text = _join_buffered_messages(buffered_messages)
+                buffered_sibling_ids = tuple(sibling_ids)
+            media_fallback_reply, media_error = _resolve_media_reply(
+                dialog_settings,
+                buffered_media_items,
+            )
+            if media_error is not None:
+                event.status = "failed"
+                event.last_error = media_error
+                event.processed_at = datetime.now(UTC)
+                return
+            media_only_ignored = (
+                bool(buffered_media_items)
+                and not sanitized_text.strip()
+                and media_fallback_reply is None
             )
             automation_paused = await db.scalar(
                 select(DialogSession.automation_paused).where(
@@ -210,15 +376,70 @@ def build_inbound_event_handler(
                 raise RuntimeError("Dialog session could not be loaded")
             if automation_paused:
                 automation_paused = not await _unpause_if_missed(db, context)
+            stop_phrase_matched = contains_any_phrase(
+                sanitized_text,
+                dialog_settings.operator.stop_phrases,
+            )
+            resume_phrase_matched = contains_any_phrase(
+                sanitized_text,
+                dialog_settings.operator.resume_phrases,
+            )
+            if stop_phrase_matched:
+                await db.execute(
+                    update(DialogSession)
+                    .where(
+                        DialogSession.id == context.session_id,
+                        DialogSession.project_id == context.project_id,
+                    )
+                    .values(
+                        automation_paused=True,
+                        automation_resume_at=None,
+                    )
+                )
+                automation_paused = True
+            elif resume_phrase_matched:
+                await db.execute(
+                    update(DialogSession)
+                    .where(
+                        DialogSession.id == context.session_id,
+                        DialogSession.project_id == context.project_id,
+                    )
+                    .values(
+                        automation_paused=False,
+                        automation_resume_at=None,
+                    )
+                )
+                automation_paused = False
+            project_timezone = await db.scalar(
+                select(Project.timezone).where(Project.id == context.project_id)
+            )
+            if project_timezone is None:
+                raise RuntimeError("Dialog project timezone could not be loaded")
+            schedule_open = is_within_schedule(
+                dialog_settings.schedule,
+                now=datetime.now(UTC),
+                project_timezone=project_timezone,
+            )
+            response_suppressed = (
+                automation_paused or not schedule_open or media_only_ignored
+            )
+            effective_history_limit = dialog_settings.history.max_messages
+            if history_limit is not None:
+                effective_history_limit = min(effective_history_limit, history_limit)
             history = await _load_history(
                 db,
                 session_id=context.session_id,
-                limit=history_limit,
+                limit=effective_history_limit,
+                max_age_seconds=dialog_settings.history.max_age_seconds,
             )
 
         try:
-            if automation_paused:
+            if response_suppressed:
                 response_text = DialogRuntimeResult(outbound_texts=())
+            elif media_fallback_reply and not sanitized_text.strip():
+                response_text = DialogRuntimeResult(
+                    outbound_texts=(media_fallback_reply,)
+                )
             else:
                 runtime = runtime_for_project(
                     context.project_id,
@@ -232,6 +453,7 @@ def build_inbound_event_handler(
                     text=sanitized_text,
                     history=history,
                     project_currency=project_currency,
+                    dialog_settings=dialog_settings.model_dump(mode="json"),
                     correlation_id=correlation_id,
                     lease_seconds=lease_seconds,
                 )
@@ -263,33 +485,77 @@ def build_inbound_event_handler(
                 else:
                     raise TypeError("Dialog runtime returned an unsupported result")
                 if (
+                    media_fallback_reply
+                    and sanitized_text.strip()
+                    and not response_suppressed
+                ):
+                    result = replace(
+                        result,
+                        outbound_texts=(
+                            *result.outbound_texts,
+                            media_fallback_reply,
+                        ),
+                    )
+                result = replace(
+                    result,
+                    outbound_texts=split_outbound_texts(
+                        result.outbound_texts,
+                        dialog_settings.outbound_splitting,
+                    ),
+                )
+                if (
                     not result.outbound_texts
                     and not result.handoff_reason
-                    and not automation_paused
+                    and not response_suppressed
                 ):
                     raise RuntimeError("Dialog runtime returned no response or handoff")
 
+                inbound_content: dict[str, Any] = {"text": sanitized_text}
+                if buffered_media_items:
+                    inbound_content["media"] = [
+                        {
+                            key: item[key]
+                            for key in ("kind", "provider_type", "is_pdf")
+                            if key in item
+                        }
+                        for item in buffered_media_items
+                    ]
                 inbound = MessageInput(
                     role="user",
-                    content={"text": sanitized_text},
-                    external_message_id=command.external_message_id,
+                    content=inbound_content,
+                    external_message_id=(
+                        command.external_message_id
+                        if not buffered_sibling_ids
+                        else None
+                    ),
                 )
                 outbound = tuple(
                     MessageInput(role="assistant", content={"text": text})
                     for text in result.outbound_texts
                 )
-                outbox = tuple(
-                    OutboundIntent(
-                        payload={"text": text},
-                        idempotency_key=(
-                            f"inbox-reply:{inbox_event_id}"
-                            if len(result.outbound_texts) == 1
-                            else f"inbox-reply:{inbox_event_id}:{index}"
-                        ),
-                        correlation_id=event.correlation_id,
+                outbox_items: list[OutboundIntent] = []
+                available_at = datetime.now(UTC)
+                for index, text in enumerate(result.outbound_texts):
+                    outbox_items.append(
+                        OutboundIntent(
+                            payload={"text": text},
+                            idempotency_key=(
+                                f"inbox-reply:{inbox_event_id}"
+                                if len(result.outbound_texts) == 1
+                                else f"inbox-reply:{inbox_event_id}:{index}"
+                            ),
+                            correlation_id=event.correlation_id,
+                            available_at=available_at,
+                        )
                     )
-                    for index, text in enumerate(result.outbound_texts)
-                )
+                    available_at += timedelta(
+                        seconds=outbound_delay_seconds(
+                            dialog_settings.outbound_splitting,
+                            text=text,
+                            seed=f"{inbox_event_id}:{index}",
+                        )
+                    )
+                outbox = tuple(outbox_items)
                 if result.handoff_reason:
                     project = await db.get(Project, context.project_id)
                     if project is None:
@@ -303,12 +569,12 @@ def build_inbound_event_handler(
                         summary="No published scenario matched the inbound message.",
                         occurred_at=datetime.now(UTC),
                         operator_accept_timeout_seconds=(
-                            response_settings.operator_accept_timeout_seconds
+                            dialog_settings.operator.handoff.accept_timeout_seconds
                         ),
                         operator_search_window_minutes=(
-                            response_settings.operator_search_window_minutes
+                            dialog_settings.operator.handoff.search_window_minutes
                         ),
-                        after_missed_action=response_settings.after_missed_action,
+                        after_missed_action=dialog_settings.operator.handoff.after_missed_action,
                         correlation_id=event.correlation_id,
                     )
                 logging.getLogger(__name__).debug(
@@ -336,6 +602,18 @@ def build_inbound_event_handler(
                 )
                 event.status = "processed"
                 event.processed_at = datetime.now(UTC)
+                if buffered_sibling_ids:
+                    await db.execute(
+                        update(InboxEvent)
+                        .where(
+                            InboxEvent.id.in_(buffered_sibling_ids),
+                            InboxEvent.status == "queued",
+                        )
+                        .values(
+                            status="processed",
+                            processed_at=event.processed_at,
+                        )
+                    )
         except asyncio.CancelledError:
             await _reset_inbox_event_for_retry(
                 inbox_event_id,
@@ -368,13 +646,18 @@ async def _load_history(
     *,
     session_id: str,
     limit: int,
+    max_age_seconds: int | None = None,
 ) -> tuple[dict[str, object], ...]:
     if limit == 0:
         return ()
+    history_query = select(ChatMessage).where(ChatMessage.session_id == session_id)
+    if max_age_seconds is not None:
+        history_query = history_query.where(
+            ChatMessage.created_at >= datetime.now(UTC) - timedelta(seconds=max_age_seconds)
+        )
     rows = (
         await db.scalars(
-            select(ChatMessage)
-            .where(ChatMessage.session_id == session_id)
+            history_query
             .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
             .limit(limit)
         )
@@ -400,6 +683,7 @@ async def _respond_with_heartbeat(
     text: str,
     history: tuple[dict[str, object], ...],
     project_currency: str | None,
+    dialog_settings: dict[str, object],
     correlation_id: str,
     lease_seconds: int,
 ) -> str | DialogRuntimeResult:
@@ -415,6 +699,7 @@ async def _respond_with_heartbeat(
                 active_node_id=getattr(context, "active_node_id", None),
                 variables=getattr(context, "variables", {}),
                 project_currency=project_currency,
+                dialog_settings=dialog_settings,
             )
         )
     )

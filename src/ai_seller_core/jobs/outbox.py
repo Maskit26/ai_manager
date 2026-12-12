@@ -23,6 +23,7 @@ async def enqueue_outbound_message(
     idempotency_key: str,
     correlation_id: str,
     deadline_at: datetime | None = None,
+    available_at: datetime | None = None,
     message_kind: str = "outbound_message",
     lease: SessionLease,
 ) -> OutboxMessage:
@@ -85,6 +86,7 @@ async def enqueue_outbound_message(
         payload={"outbox_id": message.id, "project_id": project_id},
         idempotency_key=f"outbox:{idempotency_key}",
         correlation_id=correlation_id,
+        available_at=available_at,
     )
     return message
 

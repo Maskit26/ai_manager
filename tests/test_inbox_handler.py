@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -39,15 +39,20 @@ def _lease() -> SessionLease:
 
 
 @pytest.mark.parametrize(
-    ("latest_status", "expected_unpaused"),
+    ("latest_status", "resume_due", "expected_unpaused"),
     [
-        ("missed", True),
-        ("open", False),
-        ("searching", False),
-        ("resolved", False),
+        ("missed", False, True),
+        ("open", True, True),
+        ("open", False, False),
+        ("searching", True, True),
+        ("resolved", False, False),
     ],
 )
-def test_unpause_if_missed(latest_status, expected_unpaused):
+def test_unpause_if_missed(latest_status, resume_due, expected_unpaused):
+    class _Result:
+        def scalar_one_or_none(self):
+            return "session-1" if resume_due else None
+
     class _Db:
         def __init__(self):
             self.updated = False
@@ -56,7 +61,11 @@ def test_unpause_if_missed(latest_status, expected_unpaused):
             return latest_status
 
         async def execute(self, statement):
-            self.updated = True
+            if latest_status == "missed":
+                self.updated = True
+                return None
+            self.updated = resume_due
+            return _Result()
 
     async def scenario():
         db = _Db()
@@ -69,6 +78,21 @@ def test_unpause_if_missed(latest_status, expected_unpaused):
     updated, unpaused = asyncio.run(scenario())
     assert updated is expected_unpaused
     assert unpaused is expected_unpaused
+
+
+def test_join_buffered_messages_preserves_arrival_order_and_newlines():
+    first = datetime(2026, 1, 1, tzinfo=UTC)
+    second = first + timedelta(seconds=1)
+
+    text = inbox_handler._join_buffered_messages(
+        [
+            (second, "event-2", "second"),
+            (first, "event-1", "first"),
+            (first, "event-0", ""),
+        ]
+    )
+
+    assert text == "first\nsecond"
 
 
 def test_retry_reset_releases_lease_and_restores_received_status(monkeypatch):

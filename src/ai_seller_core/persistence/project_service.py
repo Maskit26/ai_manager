@@ -1,9 +1,11 @@
 import re
 from collections.abc import Sequence
+from copy import deepcopy
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.dialog.settings import DEFAULT_DIALOG_SETTINGS
 from ai_seller_core.persistence.access_policy import (
     AuthorizationError,
     Principal,
@@ -17,6 +19,7 @@ from ai_seller_core.persistence.models import (
     AuditLog,
     Project,
     ProjectDeletionRequest,
+    ProjectDialogSettings,
 )
 from ai_seller_core.persistence.project_deletion import archive_project, restore_project
 
@@ -128,6 +131,14 @@ async def create_project(
     )
     session.add(project)
     await session.flush()
+    session.add(
+        ProjectDialogSettings(
+            project_id=project.id,
+            revision=1,
+            settings=deepcopy(DEFAULT_DIALOG_SETTINGS),
+            created_by=principal.user_id,
+        )
+    )
     _audit_project(
         session,
         principal=principal,

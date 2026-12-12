@@ -993,11 +993,11 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
   "schema_version": 1,
   "history": {
     "max_messages": 20,
-    "max_tokens": null,
-    "max_age_seconds": null
+    "max_tokens": 10000,
+    "max_age_seconds": 3600
   },
   "operator": {
-    "pause_on_operator_message": false,
+    "pause_on_operator_message": true,
     "ignore_first_operator_message": false,
     "auto_resume_after_seconds": null,
     "exclude_phrases": [],
@@ -1010,16 +1010,16 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
     }
   },
   "inbound_buffer": {
-    "enabled": false,
+    "enabled": true,
     "quiet_period_seconds": 10
   },
   "outbound_splitting": {
-    "enabled": false,
-    "split_mode": "double_newline",
+    "enabled": true,
+    "split_mode": "single_newline",
     "sentences_per_message": 3,
     "custom_separator": null,
-    "delay_mode": "none",
-    "fixed_delay_seconds": 0,
+    "delay_mode": "fixed",
+    "fixed_delay_seconds": 4,
     "random_delay_min_seconds": 1,
     "random_delay_max_seconds": 5,
     "seconds_per_100_characters": 1,
@@ -1027,49 +1027,48 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
     "interrupt_on_customer_message": true
   },
   "schedule": {
-    "enabled": false,
+    "enabled": true,
     "timezone": null,
-    "days_of_week": [],
-    "work_intervals": []
+    "days_of_week": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+    "work_intervals": [{"start": "08:00", "end": "20:00"}]
   },
   "media": {
     "audio": {
-      "mode": "ignore",
+      "mode": "fallback_reply",
       "transcription_model_id": null,
       "transcribe_operator_audio": false,
-      "fallback_text": null
+      "fallback_text": "Пожалуйста, отправьте голосовое сообщение текстом."
     },
     "voice_reply": {
       "enabled": false,
       "voice_id": null
     },
     "image": {
-      "mode": "ignore",
-      "fallback_text": null
+      "mode": "fallback_reply",
+      "fallback_text": "Пожалуйста, опишите изображение текстом."
     },
     "video": {
-      "mode": "ignore",
-      "fallback_text": null
+      "mode": "fallback_reply",
+      "fallback_text": "Пожалуйста, опишите видео текстом."
     },
     "files": {
       "pdf_processing": false,
-      "unsupported_action": "ignore",
-      "fallback_text": null
+      "unsupported_action": "fallback_reply",
+      "fallback_text": "К сожалению, я не могу обработать этот файл."
     }
   }
 }
 ```
 
-Defaults, types, limits and conditional validation:
+Значения по умолчанию, типы, ограничения и условная валидация:
 
-- Functional controls follow the Nextbot reference. Where it does not prescribe a default or numeric bound, the values in this contract are explicit project v1 choices, not claimed Nextbot defaults. These defaults intentionally preserve the current runtime: history remains limited to 20 prior messages; operator-triggered pause, buffering, splitting, schedule restriction and media processing are off. `10` seconds for the buffer is the Nextbot documentation's recommendation, not a claimed Nextbot default.
-- `schema_version` is integer constant `1`. `history.max_messages` is an integer from 1 to 1000; `max_tokens` is `null` (disabled) or an integer from 1 to 1,000,000; `max_age_seconds` is `null` (disabled) or an integer from 60 to 31,536,000. Enabled limits apply together to prior context; the current inbound message is not counted. They restrict only messages sent to the model, never stored chat history. If the current input alone exceeds the model context, return `MODEL_CONTEXT_LIMIT_EXCEEDED`; do not silently truncate it.
-- `operator.pause_on_operator_message` and `ignore_first_operator_message` are booleans. The latter affects only whether the first operator message can trigger this configured pause. `auto_resume_after_seconds` is `null` (disabled) or an integer from 1 to 604,800; after the interval elapses, resume only when the next customer message arrives. Existing pause-on-handoff behavior remains in effect. `exclude_phrases`, `stop_phrases` and `resume_phrases` are arrays of at most 100 trimmed strings, each 1–200 characters, matched as case-insensitive substrings. An excluded phrase suppresses operator-message pause; stop/resume phrases act on customer messages; stop wins if both match one message. `operator.handoff.accept_timeout_seconds` is an integer 1–3600, `search_window_minutes` is an integer 1–1440, and `after_missed_action` is `pause` or `resume_on_unmatched`.
-- `inbound_buffer.quiet_period_seconds` is an integer 1–300. When enabled, sequential customer messages and supported media are collected in arrival order; every new arrival restarts the quiet-period timer.
-- `outbound_splitting.split_mode` is `double_newline`, `single_newline`, `sentence_count` or `custom_separator`. `sentences_per_message` is an integer 1–30. `custom_separator` is `null` or a 1–100 character literal and is required when the selected mode is `custom_separator`; the separator is removed and empty chunks are omitted. `delay_mode` is `none`, `fixed`, `random` or `text_length`. Fixed delay is an integer 0–30 seconds; random minimum/maximum are integers 1–30 with maximum greater than or equal to minimum; `seconds_per_100_characters` and `max_delay_seconds` are integers 0–30. Text-length delay is `min(max_delay_seconds, ceil(chunk_characters / 100 * seconds_per_100_characters))`. Delay is between consecutive chunks. If `interrupt_on_customer_message` is true, a new customer message cancels the unsent chunks.
-- `schedule.enabled=false` means the agent is available at all times. When enabled, `timezone=null` inherits `Project.timezone`; otherwise it must be a valid IANA timezone. `days_of_week` contains unique values from `monday` through `sunday`; `work_intervals` contains `{ "start": "HH:MM", "end": "HH:MM" }` entries. Enabled schedules require at least one day and interval. Intervals are same-day, `start < end`, non-overlapping, start-inclusive and end-exclusive; overnight windows are represented as separate intervals on adjacent days. Outside the schedule, retain inbound events but do not start an automated turn.
-- `media.audio.mode` is `ignore`, `transcribe` or `fallback_reply`. Transcription requires `transcription_model_id` identifying an available audio-transcription model; `transcribe_operator_audio=true` is valid only when mode is `transcribe`. `media.image.mode` and `media.video.mode` are `ignore`, `recognize` or `fallback_reply`; recognition requires the effective LLM-node model to advertise the relevant vision/video capability. `media.voice_reply.enabled=true` requires an available `voice_id`. `media.files.pdf_processing` enables PDF processing; when false, PDFs follow `unsupported_action`. That action is `ignore` or `fallback_reply` and applies to unsupported file types. For each `fallback_reply` mode, `fallback_text` is required and non-empty; otherwise it is `null`. `ignore` sends no automatic reply. Requesting an unavailable model capability returns `422 MODEL_CAPABILITY_MISMATCH`, without silent fallback.
-
+- Для новых проектов используются значения по умолчанию, основанные на примерах настроек [Agent в Nextbot](https://doc.nextbot.ru/functional/setting-up-agent): история из 20 предыдущих сообщений, до 10 000 токенов и глубиной до 1 часа; пауза при сообщении оператора включена; буферизация входящих сообщений включена с периодом тишины 10 секунд; исходящие сообщения разделяются по одному переводу строки с фиксированной задержкой 4 секунды; расписание на будни с 08:00 до 20:00; для медиа заданы стандартные резервные ответы. Это выбранные значения по умолчанию для данной платформы на основе примеров, а не утверждение о начальных настройках аккаунта Nextbot. При миграции существующих проектов сохраняются фактически действующие настройки.
+- `schema_version` — целочисленная константа `1`. `history.max_messages` — целое число от 1 до 1000; `max_tokens` — `null` (ограничение отключено) либо целое число от 1 до 1 000 000; `max_age_seconds` — `null` (ограничение отключено) либо целое число от 60 до 31 536 000. Все включённые ограничения применяются одновременно к предыдущему контексту; текущее входящее сообщение не учитывается. Они ограничивают только сообщения, передаваемые модели, и не влияют на сохранённую историю чата. Предварительная проверка того, что сам вход превышает эффективный контекст модели, не реализована.
+- `operator.pause_on_operator_message` и `ignore_first_operator_message` — логические значения. Второй параметр определяет только то, может ли первое сообщение оператора вызвать настроенную паузу. `auto_resume_after_seconds` — `null` (автоматическое возобновление отключено) либо целое число от 1 до 604 800; после истечения интервала возобновление происходит только при поступлении следующего сообщения клиента. Существующее поведение паузы при передаче диалога оператору сохраняется. `exclude_phrases`, `stop_phrases` и `resume_phrases` — массивы не более чем из 100 строк после удаления начальных и конечных пробелов; длина каждой строки — от 1 до 200 символов. Сопоставление выполняется без учёта регистра как поиск подстроки. Исключающая фраза отменяет паузу после сообщения оператора; фразы остановки и возобновления обрабатываются в сообщениях клиента; если совпали обе, приоритет у остановки. `operator.handoff.accept_timeout_seconds` — целое число от 1 до 3600, `search_window_minutes` — от 1 до 1440, а `after_missed_action` принимает `pause` или `resume_on_unmatched`.
+- `inbound_buffer.quiet_period_seconds` — целое число от 1 до 300. Если буферизация включена, последовательные сообщения клиента и поддерживаемые медиа собираются в порядке поступления; каждое новое сообщение запускает период тишины заново.
+- `outbound_splitting.split_mode` принимает `double_newline`, `single_newline`, `sentence_count` или `custom_separator`. `sentences_per_message` — целое число от 1 до 30. `custom_separator` — `null` либо литеральный разделитель длиной от 1 до 100 символов; он обязателен при режиме `custom_separator`. Разделитель удаляется, пустые фрагменты пропускаются. `delay_mode` принимает `none`, `fixed`, `random` или `text_length`. Фиксированная задержка — от 0 до 30 секунд; минимальная и максимальная случайные задержки — от 1 до 30 секунд, максимум должен быть не меньше минимума; `seconds_per_100_characters` и `max_delay_seconds` — целые числа от 0 до 30. Задержка с учётом длины текста вычисляется как `min(max_delay_seconds, ceil(chunk_characters / 100 * seconds_per_100_characters))`. Задержка применяется между последовательными фрагментами. Если `interrupt_on_customer_message` равен `true`, новое сообщение клиента отменяет ещё не отправленные фрагменты.
+- Если `schedule.enabled=false`, агент доступен постоянно. Если расписание включено, `timezone=null` означает использовать `Project.timezone`; иначе значение должно быть корректной временной зоной IANA. `days_of_week` содержит уникальные значения от `monday` до `sunday`; `work_intervals` содержит интервалы вида `{ "start": "HH:MM", "end": "HH:MM" }`. Для включённого расписания необходимо указать хотя бы один день и один интервал. Интервалы относятся к одному дню, имеют условие `start < end`, не пересекаются; начало включено, конец не включён. Ночные интервалы задаются отдельно для соседних дней. Вне расписания входящие события сохраняются, но автоматический ход не запускается.
+- `media.audio.mode` принимает `ignore` или `fallback_reply`; транскрипция не поддерживается, поэтому `transcription_model_id` должен быть `null`, а `transcribe_operator_audio` — `false`. `media.image.mode` и `media.video.mode` принимают `ignore` или `fallback_reply`; распознавание изображений и видео не поддерживается. `media.voice_reply.enabled` должен быть `false`, а `voice_id` — `null`; голосовые ответы не поддерживаются. `media.files.pdf_processing` должен быть `false`; обработка PDF не поддерживается. `unsupported_action` принимает `ignore` или `fallback_reply` и применяется к неподдерживаемым типам файлов. Для каждого режима `fallback_reply` требуется непустой `fallback_text`; в остальных случаях он должен быть `null`. При `ignore` автоматический ответ не отправляется.
 ### API для Bitrix BFF и revision
 
 Настройки — независимый revisioned ресурс проекта, а не поля `AgentRelease.snapshot`. В начале каждой worker-операции runtime получает проверенную проекцию release сессии и активную revision настроек проекта, затем собирает runtime-конфигурацию в памяти. Новая revision автоматически действует на все диалоги проекта при следующей обработке; текущая выполняющаяся операция сохраняет загруженный snapshot. Объединённый объект не сохраняется в release или projection.
@@ -1083,9 +1082,9 @@ Defaults, types, limits and conditional validation:
 
 Форма ответа GET/PATCH: `{ "project_id": "<project UUID>", "revision": <integer >= 1>, "settings": <полный объект v1>, "updated_at": "<RFC 3339 UTC timestamp>" }`; GET передаёт ту же revision также в заголовке `ETag: "<revision>"`. Тело PATCH имеет форму `{ "settings": <полный объект v1> }`, все ключи схемы обязательны; частичное обновление и неизвестные ключи не допускаются.
 
-Ошибки API используют объект `{ "error": { "code": "...", "message": "...", "details": [{ "field": "...", "reason": "..." }] } }`. Устаревший `If-Match` возвращает `409 SETTINGS_REVISION_CONFLICT` с текущей revision; неверная структура или значение — `422 INVALID_DIALOG_SETTINGS` с путями полей. Несовместимые настройки модели возвращают `422 MODEL_PARAMETER_UNSUPPORTED`, `422 MODEL_CAPABILITY_MISMATCH` или `422 MODEL_CONTEXT_LIMIT_EXCEEDED`. При несовместимости, обнаруженной после публикации нового release, runtime блокирует вызов провайдера и выдаёт безопасную диагностику; автоматического downgrade нет.
+Ошибки API используют объект `{ "error": { "code": "...", "message": "...", "details": [{ "field": "...", "reason": "..." }] } }`. Устаревший `If-Match` возвращает `409 SETTINGS_REVISION_CONFLICT` с текущей revision; отсутствующий `If-Match` — `428 PRECONDITION_REQUIRED`; неверная структура или значение — `422 INVALID_DIALOG_SETTINGS` с путями полей.
 
-`agent_release_runtime_projections` остаются чистой проекцией одного immutable `AgentRelease.snapshot`. Отдельное хранение и API являются целевым контрактом, а не уже реализованной сущностью или маршрутом; миграция и rollout выполняются на последующем этапе реализации.
+`agent_release_runtime_projections` остаются чистой проекцией одного immutable `AgentRelease.snapshot`. Операционные настройки диалога хранятся отдельно в `project_dialog_settings` и доступны через `GET/PATCH /api/v1/projects/{project_id}/dialog-settings`; новые проекты получают revision 1 с defaults v1. Миграция включена в код; проверка и применение к Серверной БД выполняются отдельно в изолированной схеме до rollout.
 
 ### Совместимость и хранение `response_settings`
 

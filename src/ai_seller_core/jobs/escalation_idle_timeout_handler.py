@@ -134,6 +134,7 @@ def build_escalation_idle_timeout_handler(
                 system_actor="operator_reply_idle_timeout",
             )
             dialog.automation_paused = False
+            dialog.automation_resume_at = None
             correlation_id = str(uuid4())
             await commit_turn(
                 session,

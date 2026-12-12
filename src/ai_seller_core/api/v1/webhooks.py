@@ -80,6 +80,51 @@ def _ignored_update(update: MaxWebhookUpdate, reason: str) -> tuple[str, dict[st
     )
 
 
+def _normalize_media_attachments(body: dict[str, Any]) -> list[dict[str, Any]]:
+    attachments = body.get("attachments")
+    if attachments is None:
+        return []
+    if not isinstance(attachments, list):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid MAX update: message.body.attachments must be an array",
+        )
+
+    kind_by_type = {
+        "audio": "audio",
+        "file": "file",
+        "image": "image",
+        "photo": "image",
+        "video": "video",
+    }
+    media: list[dict[str, Any]] = []
+    for index, value in enumerate(attachments):
+        attachment = _required_object(
+            value,
+            f"message.body.attachments[{index}]",
+        )
+        attachment_type = _required_string(
+            attachment,
+            "type",
+            f"message.body.attachments[{index}].type",
+        )
+        payload_value = attachment.get("payload")
+        if payload_value is not None:
+            _required_object(
+                payload_value,
+                f"message.body.attachments[{index}].payload",
+            )
+        item: dict[str, Any] = {
+            "kind": kind_by_type.get(attachment_type, "other"),
+            "provider_type": attachment_type,
+        }
+        filename = attachment.get("filename")
+        if isinstance(filename, str) and filename:
+            item["is_pdf"] = filename.casefold().endswith(".pdf")
+        media.append(item)
+    return media
+
+
 def _normalize_update(update: MaxWebhookUpdate) -> tuple[str, dict[str, Any], bool]:
     if update.update_type == "message_created":
         message = _required_object(update.message, "message")
@@ -112,15 +157,17 @@ def _normalize_update(update: MaxWebhookUpdate) -> tuple[str, dict[str, Any], bo
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Invalid MAX update: message.body.text must be a string",
             )
+        media = _normalize_media_attachments(body)
         normalized_event = {
             "customer_id": f"max:{sender_id}",
             "external_chat_id": f"max:{chat_type}:{chat_id}",
             "external_message_id": message_id,
             "text": text or "",
+            "media": media,
             "update_type": update.update_type,
             "timestamp": update.timestamp,
         }
-        if not text:
+        if not text and not media:
             return "max_ignored", normalized_event, True
         return "message", normalized_event, False
 

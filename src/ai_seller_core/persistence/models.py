@@ -465,6 +465,38 @@ class Project(Base):
         return value if isinstance(value, str) else None
 
 
+class ProjectDialogSettings(Base):
+    __tablename__ = "project_dialog_settings"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id"],
+            ["projects.id"],
+            name="fk_project_dialog_settings_project",
+            ondelete="CASCADE",
+        ),
+        PrimaryKeyConstraint(
+            "project_id",
+            "revision",
+            name="pk_project_dialog_settings",
+        ),
+        CheckConstraint("revision >= 1", name="ck_project_dialog_settings_revision_positive"),
+        CheckConstraint(
+            "jsonb_typeof(settings) = 'object'",
+            name="ck_project_dialog_settings_object",
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    settings: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+
 class TenantSecret(Base):
     __tablename__ = "tenant_secrets"
     __table_args__ = (
@@ -1146,6 +1178,9 @@ class DialogSession(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     automation_paused: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
+    )
+    automation_resume_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

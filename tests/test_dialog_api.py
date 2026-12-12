@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router as v1_router
 from ai_seller_core.core.config import Settings
+from ai_seller_core.dialog.settings import DEFAULT_DIALOG_SETTINGS
 from ai_seller_core.jobs import inbox_handler
 from ai_seller_core.jobs.delivery import DeliveryRetryableError
 from ai_seller_core.jobs.development_handlers import build_development_handlers
@@ -39,6 +41,7 @@ from ai_seller_core.persistence.models import (
     InboxEvent,
     OutboxMessage,
     Project,
+    ProjectDialogSettings,
     ProjectOperator,
     User,
 )
@@ -46,11 +49,19 @@ from ai_seller_core.persistence.models import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _upgrade_head(sync_connection) -> None:
+def _upgrade_head(sync_connection, schema: str) -> None:
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "migrations"))
-    config.attributes["connection"] = sync_connection
-    command.upgrade(config, "head")
+    dialect = sync_connection.dialect
+    original_default_schema = dialect.default_schema_name
+    dialect.default_schema_name = schema
+    try:
+        config.attributes["connection"] = sync_connection.execution_options(
+            schema_translate_map={None: schema}
+        )
+        command.upgrade(config, "head")
+    finally:
+        dialect.default_schema_name = original_default_schema
 
 
 class _TestChannelSender:
@@ -83,21 +94,30 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
         schema = f"test_dialog_api_{uuid4().hex}"
         async with admin_engine.begin() as connection:
             await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await connection.execute(
+                text(
+                    f'CREATE TABLE "{schema}".alembic_version '
+                    "(version_num VARCHAR(32) NOT NULL, "
+                    "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+                )
+            )
 
         engine = create_async_engine(
             database_url,
-            connect_args={"server_settings": {"search_path": schema}},
+            connect_args={"server_settings": {"search_path": f"{schema},public"}},
         )
         try:
             async with engine.begin() as connection:
-                await connection.run_sync(_upgrade_head)
+                await connection.run_sync(_upgrade_head, schema)
 
             session_factory = async_sessionmaker(engine, expire_on_commit=False)
             account_id = str(uuid4())
             project_id = str(uuid4())
+            principal_user_id = str(uuid4())
             channel_id = "max:test-channel"
             async with session_factory() as session, session.begin():
                 await session.execute(insert(Account).values(id=account_id, status="active"))
+                await session.execute(insert(User).values(id=principal_user_id))
                 await session.execute(
                     insert(Project).values(
                         id=project_id,
@@ -106,6 +126,13 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                         timezone="UTC",
                         settings={},
                         status="active",
+                    )
+                )
+                await session.execute(
+                    insert(ProjectDialogSettings).values(
+                        project_id=project_id,
+                        revision=1,
+                        settings=deepcopy(DEFAULT_DIALOG_SETTINGS),
                     )
                 )
                 await session.execute(
@@ -168,12 +195,13 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 agent.active_release_id = release.id
                 agent.status = "active"
 
-            principal_user_id = str(uuid4())
             principal = Principal(
                 user_id=principal_user_id,
                 account_id=account_id,
                 role=AccountRole.ADMIN,
-                scopes=frozenset({"dialogs:read", "dialogs:write"}),
+                scopes=frozenset(
+                    {"dialogs:read", "dialogs:write", "projects:read", "projects:write"}
+                ),
             )
             current_principal = [principal]
             app = FastAPI()
@@ -253,6 +281,7 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 transport=ASGITransport(app=app),
                 base_url="http://test",
             ) as client:
+                # --- inbound message tests (require worker) ---
                 request_body = {
                     "channel_id": channel_id,
                     "customer_id": "customer-1",
@@ -313,8 +342,6 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                     )
                     assert dialog is not None
                     dialog_id = dialog.id
-                    session.add(User(id=principal_user_id))
-                    await session.flush()
                     session.add(
                         AccountMembership(
                             id=str(uuid4()),
@@ -903,6 +930,133 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 assert automatic_outbox.status == "delivered"
         finally:
             await engine.dispose()
+            async with admin_engine.begin() as connection:
+                await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            await admin_engine.dispose()
+
+    asyncio.run(run())
+
+def test_dialog_settings_api_revision_lifecycle() -> None:
+    try:
+        database_url = Settings().database_url.get_secret_value()
+    except ValidationError:
+        pytest.skip("Configure DATABASE_URL for PostgreSQL dialog API tests")
+
+    async def run() -> None:
+        admin_engine = create_async_engine(database_url)
+        schema = f"test_dialog_settings_{uuid4().hex}"
+        try:
+            async with admin_engine.begin() as connection:
+                await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+                await connection.execute(
+                    text(
+                        f'CREATE TABLE "{schema}".alembic_version '
+                        "(version_num VARCHAR(32) NOT NULL, "
+                        "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+                    )
+                )
+
+            engine = create_async_engine(
+                database_url,
+                connect_args={"server_settings": {"search_path": f"{schema},public"}},
+            )
+            try:
+                async with engine.begin() as connection:
+                    await connection.run_sync(_upgrade_head, schema)
+
+                session_factory = async_sessionmaker(engine, expire_on_commit=False)
+                account_id = str(uuid4())
+                project_id = str(uuid4())
+                user_id = str(uuid4())
+                async with session_factory() as session, session.begin():
+                    await session.execute(insert(Account).values(id=account_id, status="active"))
+                    await session.execute(insert(User).values(id=user_id))
+                    await session.execute(
+                        insert(Project).values(
+                            id=project_id,
+                            account_id=account_id,
+                            locale="en",
+                            timezone="UTC",
+                            settings={},
+                            status="active",
+                        )
+                    )
+                    await session.execute(
+                        insert(ProjectDialogSettings).values(
+                            project_id=project_id,
+                            revision=1,
+                            settings=deepcopy(DEFAULT_DIALOG_SETTINGS),
+                        )
+                    )
+
+                principal = Principal(
+                    user_id=user_id,
+                    account_id=account_id,
+                    role=AccountRole.ADMIN,
+                    scopes=frozenset({"projects:read", "projects:write"}),
+                )
+                app = FastAPI()
+                register_exception_handlers(app)
+                app.include_router(v1_router)
+
+                async def override_session():
+                    async with session_factory() as session:
+                        yield session
+
+                app.dependency_overrides[get_session] = override_session
+                app.dependency_overrides[get_current_principal] = lambda: principal
+
+                async with AsyncClient(
+                    transport=ASGITransport(app=app),
+                    base_url="http://test",
+                ) as client:
+                    path = f"/api/v1/projects/{project_id}/dialog-settings"
+                    initial = await client.get(path)
+                    assert initial.status_code == 200
+                    assert initial.json()["revision"] == 1
+                    assert initial.headers["etag"] == '"1"'
+                    assert initial.json()["settings"]["history"]["max_messages"] == 20
+
+                    missing_if_match = await client.patch(
+                        path,
+                        json={"settings": initial.json()["settings"]},
+                        headers={"Idempotency-Key": "settings-missing-if-match"},
+                    )
+                    assert missing_if_match.status_code == 428
+                    assert missing_if_match.json()["error"]["code"] == "PRECONDITION_REQUIRED"
+
+                    updated_settings = deepcopy(initial.json()["settings"])
+                    updated_settings["history"]["max_messages"] = 25
+                    updated = await client.patch(
+                        path,
+                        json={"settings": updated_settings},
+                        headers={
+                            "If-Match": initial.headers["etag"],
+                            "Idempotency-Key": "settings-update-1",
+                        },
+                    )
+                    assert updated.status_code == 200
+                    assert updated.json()["revision"] == 2
+                    assert updated.headers["etag"] == '"2"'
+
+                    reread = await client.get(path)
+                    assert reread.status_code == 200
+                    assert reread.json()["revision"] == 2
+                    assert reread.json()["settings"]["history"]["max_messages"] == 25
+
+                    stale = await client.patch(
+                        path,
+                        json={"settings": updated_settings},
+                        headers={
+                            "If-Match": '"1"',
+                            "Idempotency-Key": "settings-stale-update",
+                        },
+                    )
+                    assert stale.status_code == 409
+                    assert stale.json()["error"]["code"] == "SETTINGS_REVISION_CONFLICT"
+            finally:
+                await engine.dispose()
+        finally:
             async with admin_engine.begin() as connection:
                 await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
             await admin_engine.dispose()
