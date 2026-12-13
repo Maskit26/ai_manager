@@ -221,7 +221,7 @@ async def test_runtime_semantically_matches_conditions_values() -> None:
 
 
 @pytest.mark.anyio
-async def test_runtime_semantic_matching_uses_active_embedding_price(
+async def test_runtime_semantic_matching_ignores_release_embedding_price_pin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     scenario = _scenario(
@@ -233,16 +233,19 @@ async def test_runtime_semantic_matching_uses_active_embedding_price(
     )
     provider = _BilledEmbeddingProvider(vectors=((1.0, 0.0), (0.8, 0.6)))
     captured_price_versions: list[int | None] = []
+    captured_model_ids: list[str] = []
 
     async def fake_run_billed_embedding_call(
         session_factory: object,
         *,
         provider: _BilledEmbeddingProvider,
+        model_id: str,
         price_version: int | None,
         texts: list[str],
         **kwargs: object,
     ) -> SimpleNamespace:
         del session_factory, kwargs
+        captured_model_ids.append(model_id)
         captured_price_versions.append(price_version)
         return SimpleNamespace(response=await provider.embed(texts=texts))
 
@@ -260,6 +263,7 @@ async def test_runtime_semantic_matching_uses_active_embedding_price(
     ).respond(_message("how much is this"))
 
     assert result.outbound_texts == ("matched",)
+    assert captured_model_ids == ["embedding-model"]
     assert captured_price_versions == [None]
 
 

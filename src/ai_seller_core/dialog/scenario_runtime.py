@@ -464,8 +464,6 @@ async def _matches_conditions(
             if session_factory is None:
                 embedding = await embedding_provider.embed(texts=texts)
             else:
-                # Resolve the current active price for each call, not the snapshot pin.
-                price_version = None
                 if not project_id or not correlation_id:
                     raise LLMNodeExecutionError(
                         "Billed semantic matching requires project and correlation context"
@@ -490,7 +488,7 @@ async def _matches_conditions(
                     project_id=project_id,
                     operation_id=operation_id,
                     model_id=embedding_provider.model_id,
-                    price_version=price_version,
+                    price_version=None,
                     texts=texts,
                 )
                 embedding = billed.response

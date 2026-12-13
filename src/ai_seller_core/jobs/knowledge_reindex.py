@@ -88,6 +88,7 @@ def build_knowledge_reindex_handler(
                 if (
                     settings is None
                     or settings.embedding_model_id != generation.model_id
+                    or settings.embedding_model_version != generation.model_version
                 ):
                     generation.status = "failed"
                     generation.error_code = "project_model_changed"
@@ -136,7 +137,6 @@ def build_knowledge_reindex_handler(
                 generation.total_chunks = len(chunks)
                 indexed_chunks = generation.indexed_chunks
                 model_id = generation.model_id
-                model_version = generation.model_version
                 dimension = generation.dimension
                 if generation.cancel_requested:
                     should_cancel = True
@@ -183,7 +183,7 @@ def build_knowledge_reindex_handler(
                     project_id=project_id,
                     operation_id=operation_id,
                     model_id=model_id,
-                    price_version=model_version,
+                    price_version=None,
                     texts=[content for _, _, content in batch],
                 )
                 vectors = billed.response.vectors

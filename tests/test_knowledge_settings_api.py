@@ -222,7 +222,10 @@ def test_project_knowledge_settings_revision_and_capability_filter() -> None:
 
                     updated = await client.patch(
                         path,
-                        json={"embedding_model_id": "embedding-model"},
+                        json={
+                            "embedding_model_id": "embedding-model",
+                            "embedding_model_version": 1,
+                        },
                         headers={
                             "If-Match": initial.headers["etag"],
                             "Idempotency-Key": "knowledge-settings-update",
@@ -236,7 +239,10 @@ def test_project_knowledge_settings_revision_and_capability_filter() -> None:
 
                     replayed = await client.patch(
                         path,
-                        json={"embedding_model_id": "embedding-model"},
+                        json={
+                            "embedding_model_id": "embedding-model",
+                            "embedding_model_version": 1,
+                        },
                         headers={
                             "If-Match": initial.headers["etag"],
                             "Idempotency-Key": "knowledge-settings-update",
@@ -257,7 +263,10 @@ def test_project_knowledge_settings_revision_and_capability_filter() -> None:
 
                     unsupported = await client.patch(
                         path,
-                        json={"embedding_model_id": "chat-only-model"},
+                        json={
+                            "embedding_model_id": "chat-only-model",
+                            "embedding_model_version": 1,
+                        },
                         headers={
                             "If-Match": updated.headers["etag"],
                             "Idempotency-Key": "knowledge-settings-unsupported",

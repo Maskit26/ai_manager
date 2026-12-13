@@ -26,6 +26,7 @@ from ai_seller_core.dialog.provider_errors import (
     LLMProviderTemporaryError,
 )
 from ai_seller_core.dialog.provider_service import (
+    PricingConfigurationError,
     ProviderConfigurationError,
     _redact_provider_messages,
     prepare_embedding_call,
@@ -618,7 +619,7 @@ async def test_billed_embedding_uses_provider_usage_under_reserved_bound(
 ) -> None:
     model = SimpleNamespace(
         version=1,
-        is_active=False,
+        is_active=True,
         input_price_per_1k=Decimal("0.50"),
         output_price_per_1k=Decimal("0.00"),
         long_context_threshold_tokens=None,
@@ -651,13 +652,36 @@ async def test_billed_embedding_uses_provider_usage_under_reserved_bound(
         project_id="project",
         operation_id="operation",
         model_id="beget/embedding",
-        price_version=1,
+        price_version=None,
         texts=["hello"],
     )
 
     assert result.response.input_tokens == 7
     assert captured["input_tokens"] == 7
     assert captured["maximum_cost"] == Decimal("0.05")
+
+
+@pytest.mark.anyio
+async def test_embedding_preflight_rejects_inactive_price_version() -> None:
+    model = SimpleNamespace(
+        model_id="beget/embedding",
+        version=1,
+        is_active=False,
+        input_price_per_1k=Decimal("0.50"),
+        output_price_per_1k=Decimal("0.00"),
+        long_context_threshold_tokens=None,
+        long_context_input_price_per_1k=None,
+        long_context_output_price_per_1k=None,
+        capabilities={"embeddings": True, "context_window_tokens": 100},
+    )
+
+    with pytest.raises(PricingConfigurationError, match="not active"):
+        await prepare_embedding_call(
+            _session_factory(model),
+            model_id="beget/embedding",
+            price_version=1,
+            texts=["hello"],
+        )
 
 
 def test_provider_messages_are_redacted_before_dispatch() -> None:

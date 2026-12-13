@@ -99,8 +99,9 @@ def build_development_handlers(
         project_id: str,
         release_id: str,
         release_snapshot: dict[str, object],
+        active_embedding_model_id: str | None = None,
     ) -> ScenarioRuntime:
-        del project_id, release_id
+        del project_id, release_id, active_embedding_model_id
         selected_executor = (
             llm_node_executor_factory(release_snapshot)
             if llm_node_executor_factory is not None

@@ -36,6 +36,10 @@ from ai_seller_core.persistence.dialog_settings_service import get_active_dialog
 from ai_seller_core.persistence.escalation_service import (
     handoff_dialog_to_operator,
 )
+from ai_seller_core.persistence.knowledge_settings_service import (
+    get_active_knowledge_generation,
+    get_active_knowledge_settings,
+)
 from ai_seller_core.persistence.models import (
     AgentRelease,
     ChatMessage,
@@ -112,9 +116,62 @@ class DialogRuntime(Protocol):
 
 
 RuntimeFactory = Callable[
-    [str, str, dict[str, object]],
+    [str, str, dict[str, object], str | None],
     DialogRuntime,
 ]
+
+
+def _snapshot_requires_semantic_embeddings(
+    release_snapshot: dict[str, object],
+) -> bool:
+    scenario_graph = release_snapshot.get("scenario_graph")
+    if not isinstance(scenario_graph, dict):
+        return False
+    scenarios = scenario_graph.get("scenarios")
+    if not isinstance(scenarios, list):
+        return False
+    for scenario in scenarios:
+        if not isinstance(scenario, dict):
+            continue
+        nodes = scenario.get("nodes")
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            conditions = node.get("conditions")
+            if not isinstance(conditions, list):
+                continue
+            if any(
+                isinstance(condition, dict)
+                and condition.get("match_type") == "semantic"
+                for condition in conditions
+            ):
+                return True
+    return False
+
+
+async def _active_knowledge_generation_model_id(
+    db: AsyncSession,
+    *,
+    project_id: str,
+) -> str | None:
+    knowledge_settings = await get_active_knowledge_settings(
+        db,
+        project_id=project_id,
+    )
+    active_generation = await get_active_knowledge_generation(
+        db,
+        project_id=project_id,
+        generation_id=(
+            knowledge_settings.active_generation_id
+            if knowledge_settings is not None
+            else None
+        ),
+    )
+    if active_generation is None or active_generation.status != "active":
+        return None
+    return active_generation.model_id
 
 
 async def _reset_inbox_event_for_retry(
@@ -441,10 +498,19 @@ def build_inbound_event_handler(
                     outbound_texts=(media_fallback_reply,)
                 )
             else:
+                active_embedding_model_id = None
+                if _snapshot_requires_semantic_embeddings(release_snapshot):
+                    active_embedding_model_id = (
+                        await _active_knowledge_generation_model_id(
+                            db,
+                            project_id=context.project_id,
+                        )
+                    )
                 runtime = runtime_for_project(
                     context.project_id,
                     context.release_id,
                     release_snapshot,
+                    active_embedding_model_id,
                 )
                 response_text = await _respond_with_heartbeat(
                     runtime=runtime,

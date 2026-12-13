@@ -71,6 +71,7 @@ async def update_knowledge_settings(
     project_id: str,
     expected_revision: int,
     embedding_model_id: str | None,
+    embedding_model_version: int | None,
 ) -> ProjectKnowledgeSettings | None:
     _require_transaction(session)
     project = await require_project_access(
@@ -89,12 +90,17 @@ async def update_knowledge_settings(
         raise DialogSettingsRevisionConflictError(current_revision)
 
     if embedding_model_id is not None:
+        if embedding_model_version is None:
+            raise ValueError(
+                "embedding_model_version is required when embedding_model_id is provided"
+            )
         models = list(
             (
                 await session.scalars(
                     select(LlmModel)
                     .where(
                         LlmModel.model_id == embedding_model_id,
+                        LlmModel.version == embedding_model_version,
                         LlmModel.is_active.is_(True),
                     )
                     .with_for_update()
@@ -107,7 +113,11 @@ async def update_knowledge_settings(
         ):
             raise EmbeddingModelUnavailableError(embedding_model_id)
 
-    if current is not None and current.embedding_model_id == embedding_model_id:
+    if (
+        current is not None
+        and current.embedding_model_id == embedding_model_id
+        and current.embedding_model_version == embedding_model_version
+    ):
         return current
     if current is None and embedding_model_id is None:
         return None
@@ -117,6 +127,7 @@ async def update_knowledge_settings(
         project_id=project_id,
         revision=revision,
         embedding_model_id=embedding_model_id,
+        embedding_model_version=embedding_model_version,
         active_generation_id=(
             current.active_generation_id if current is not None else None
         ),

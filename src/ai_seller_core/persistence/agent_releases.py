@@ -14,6 +14,7 @@ from ai_seller_core.persistence.agent_release_projection_service import (
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.knowledge_settings_service import (
+    get_active_knowledge_generation,
     get_active_knowledge_settings,
 )
 from ai_seller_core.persistence.models import (
@@ -180,10 +181,8 @@ def _has_semantic_conditions(config: dict[str, Any]) -> bool:
 async def _pin_model_price_versions(
     db: AsyncSession,
     model_ids: set[str],
-    *,
-    embedding_model_id: str | None = None,
 ) -> dict[str, int]:
-    if not model_ids and embedding_model_id is None:
+    if not model_ids:
         return {}
     active_models = list(
         (
@@ -194,38 +193,6 @@ async def _pin_model_price_versions(
             )
         ).all()
     )
-    if embedding_model_id is not None:
-        embedding_models = [
-            model for model in active_models if model.model_id == embedding_model_id
-        ]
-        if len(embedding_models) != 1:
-            raise AgentConfigValidationError(
-                "A release with semantic conditions requires an active price "
-                f"version for embedding model {embedding_model_id!r}"
-            )
-        embedding_model = embedding_models[0]
-        embedding_capability = embedding_model.capabilities.get("embeddings")
-        if embedding_capability is False:
-            raise AgentConfigValidationError(
-                f"Embedding model {embedding_model.model_id!r} explicitly does not "
-                "support embeddings"
-            )
-        if embedding_capability is not True:
-            raise AgentConfigValidationError(
-                f"Embedding model {embedding_model.model_id!r} does not explicitly "
-                "support embeddings"
-            )
-        context_window = embedding_model.capabilities.get("context_window_tokens")
-        if (
-            not isinstance(context_window, int)
-            or isinstance(context_window, bool)
-            or context_window <= 0
-        ):
-            raise AgentConfigValidationError(
-                f"Embedding model {embedding_model.model_id!r} must configure "
-                "a positive context_window_tokens"
-            )
-        model_ids.add(embedding_model.model_id)
     if not model_ids:
         return {}
     versions: dict[str, int] = {}
@@ -750,15 +717,22 @@ async def publish_agent_release(
         if uses_semantic_embeddings
         else None
     )
-    embedding_model_id = (
-        knowledge_settings.embedding_model_id
-        if knowledge_settings is not None
-        else None
-    )
-    if uses_semantic_embeddings and embedding_model_id is None:
-        raise AgentConfigValidationError(
-            "A release with semantic conditions requires a project embedding model"
+    embedding_model_id = None
+    if uses_semantic_embeddings:
+        if knowledge_settings is None or knowledge_settings.active_generation_id is None:
+            raise AgentConfigValidationError(
+                "A release with semantic conditions requires an active project knowledge generation"
+            )
+        active_generation = await get_active_knowledge_generation(
+            db,
+            project_id=project_id,
+            generation_id=knowledge_settings.active_generation_id,
         )
+        if active_generation is None or active_generation.status != "active":
+            raise AgentConfigValidationError(
+                "A release with semantic conditions requires an active project knowledge generation"
+            )
+        embedding_model_id = active_generation.model_id
     compatibility_warnings = await _agent_model_compatibility_warnings(
         db,
         canonical_config,
@@ -787,7 +761,6 @@ async def publish_agent_release(
     model_price_versions = await _pin_model_price_versions(
         db,
         _configured_model_ids(canonical_config),
-        embedding_model_id=embedding_model_id,
     )
     draft.config = canonical_config
 
@@ -801,7 +774,6 @@ async def publish_agent_release(
         snapshot={
             **deepcopy(canonical_config),
             "model_price_versions": model_price_versions,
-            "embedding_model_id": embedding_model_id,
             "response_settings": ResponseSettings.model_validate(
                 canonical_config.get("response_settings", {})
             ).model_dump(exclude_none=True),

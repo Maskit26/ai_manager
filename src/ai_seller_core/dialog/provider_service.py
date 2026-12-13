@@ -247,14 +247,19 @@ async def prepare_embedding_call(
                 )
             model = models[0] if models else None
         else:
-            model = await session.scalar(statement.where(LlmModel.version == price_version))
-    if model is None:
+            model = await session.scalar(
+                statement.where(
+                    LlmModel.version == price_version,
+                    LlmModel.is_active.is_(True),
+                )
+            )
+    if model is None or not model.is_active:
         if price_version is None:
             raise PricingConfigurationError(
                 f"Embedding model {model_id!r} has no active price version"
             )
         raise PricingConfigurationError(
-            f"Price version {model_id!r} v{price_version} does not exist"
+            f"Price version {model_id!r} v{price_version} is not active or does not exist"
         )
     if model.input_price_per_1k is None or model.output_price_per_1k is None:
         raise PricingConfigurationError("Embedding model requires complete pricing")

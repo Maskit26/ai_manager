@@ -45,7 +45,8 @@ router = APIRouter(tags=["projects"])
 class KnowledgeSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    embedding_model_id: str | None = Field(max_length=255)
+    embedding_model_id: str | None = Field(default=None, max_length=255)
+    embedding_model_version: int | None = Field(default=None, ge=1)
 
 
 class KnowledgeGenerationRead(BaseModel):
@@ -64,6 +65,7 @@ class KnowledgeSettingsRead(BaseModel):
     project_id: UUID
     revision: int = Field(ge=0)
     embedding_model_id: str | None
+    embedding_model_version: int | None
     active_generation_id: UUID | None
     active_generation: KnowledgeGenerationRead | None
     updated_at: datetime | None
@@ -96,6 +98,9 @@ def _read_model(
         revision=record.revision if record is not None else 0,
         embedding_model_id=(
             record.embedding_model_id if record is not None else None
+        ),
+        embedding_model_version=(
+            record.embedding_model_version if record is not None else None
         ),
         active_generation_id=(
             record.active_generation_id if record is not None else None
@@ -204,6 +209,7 @@ async def patch_knowledge_settings(
                     "project_id": str(project_id),
                     "if_match": if_match,
                     "embedding_model_id": body.embedding_model_id,
+                    "embedding_model_version": body.embedding_model_version,
                 },
                 action=lambda: _update_response(
                     session,
@@ -211,9 +217,15 @@ async def patch_knowledge_settings(
                     project_id=str(project_id),
                     expected_revision=expected_revision,
                     embedding_model_id=body.embedding_model_id,
+                    embedding_model_version=body.embedding_model_version,
                 ),
             )
     except EmbeddingModelUnavailableError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
         raise HTTPException(
             status_code=422,
             detail=str(exc),
@@ -231,6 +243,7 @@ async def _update_response(
     project_id: str,
     expected_revision: int,
     embedding_model_id: str | None,
+    embedding_model_version: int | None,
 ) -> dict[str, object]:
     record = await update_knowledge_settings(
         session,
@@ -238,6 +251,7 @@ async def _update_response(
         project_id=project_id,
         expected_revision=expected_revision,
         embedding_model_id=embedding_model_id,
+        embedding_model_version=embedding_model_version,
     )
     generation = await get_active_knowledge_generation(
         session,
@@ -339,6 +353,7 @@ async def start_knowledge_reindex(
         model = await session.scalar(
             select(LlmModel).where(
                 LlmModel.model_id == current.embedding_model_id,
+                LlmModel.version == current.embedding_model_version,
                 LlmModel.is_active.is_(True),
             )
         )
@@ -347,7 +362,7 @@ async def start_knowledge_reindex(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail={
                     "code": "embedding_model_unavailable",
-                    "message": "The selected embedding model is unavailable.",
+                    "message": "The configured embedding model version is not active or unavailable.",
                 },
             )
 

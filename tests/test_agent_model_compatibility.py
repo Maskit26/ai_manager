@@ -5,7 +5,6 @@ import pytest
 
 from ai_seller_core.dialog.model_contract import ModelSettingsError, validate_model_settings
 from ai_seller_core.persistence.agent_releases import (
-    AgentConfigValidationError,
     _agent_model_compatibility_warnings,
     _pin_model_price_versions,
 )
@@ -198,14 +197,11 @@ def test_semantic_embedding_model_with_unknown_capability_is_not_pinned():
             embedding_model_id="embedding-model",
         )
     )
-    with pytest.raises(AgentConfigValidationError, match="does not explicitly support"):
-        asyncio.run(
-            _pin_model_price_versions(
-                _MemorySession([embedding_model]),
-                set(),
-                embedding_model_id="embedding-model",
-            )
-        )
+    versions = asyncio.run(
+        _pin_model_price_versions(_MemorySession([embedding_model]), set())
+    )
+    assert versions == {}
+    assert "embedding-model" not in versions
 
     assert warnings[0]["setting"] == "embeddings"
     assert warnings[0]["status"] == "unverified"
@@ -216,12 +212,32 @@ def test_semantic_embedding_model_explicitly_without_embeddings_is_rejected():
         "embedding-model",
         {"embeddings": False, "context_window_tokens": 100},
     )
-
-    with pytest.raises(AgentConfigValidationError, match="does not support embeddings"):
-        asyncio.run(
-            _pin_model_price_versions(
-                _MemorySession([model]),
-                set(),
-                embedding_model_id="embedding-model",
-            )
+    config = {
+        "model_settings": {},
+        "scenario_graph": {
+            "scenarios": [
+                {
+                    "nodes": [
+                        {
+                            "conditions": [
+                                {"match_type": "semantic", "values": ["question"]}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        },
+    }
+    warnings = asyncio.run(
+        _agent_model_compatibility_warnings(
+            _MemorySession([model]),
+            config,
+            embedding_model_id="embedding-model",
         )
+    )
+    assert warnings[0]["setting"] == "embeddings"
+    assert warnings[0]["status"] == "incompatible"
+    assert "does not support 'embeddings'" in warnings[0]["message"]
+    versions = asyncio.run(_pin_model_price_versions(_MemorySession([model]), set()))
+    assert versions == {}
+    assert "embedding-model" not in versions

@@ -472,6 +472,12 @@ class ProjectKnowledgeSettings(Base):
             name="fk_project_knowledge_settings_active_generation",
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["embedding_model_id", "embedding_model_version"],
+            ["llm_models.model_id", "llm_models.version"],
+            name="fk_project_knowledge_settings_embedding_model",
+            ondelete="RESTRICT",
+        ),
     )
 
     project_id: Mapped[str] = mapped_column(
@@ -481,6 +487,7 @@ class ProjectKnowledgeSettings(Base):
     )
     revision: Mapped[int] = mapped_column(Integer, primary_key=True, nullable=False)
     embedding_model_id: Mapped[str | None] = mapped_column(String(255))
+    embedding_model_version: Mapped[int | None] = mapped_column(Integer)
     active_generation_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

@@ -46,9 +46,10 @@ def build_production_handlers(
     knowledge_vector_store: QdrantProjectVectorStore | None = None,
 ) -> dict[str, JobHandler]:
     def _scenario_runtime(
-        _project_id: str,
+        project_id: str,
         _release_id: str,
         release_snapshot: dict[str, object],
+        active_embedding_model_id: str | None = None,
     ) -> ScenarioRuntime:
         selected_executor = (
             llm_node_executor_factory(release_snapshot)
@@ -61,20 +62,11 @@ def build_production_handlers(
                 raise RuntimeError(
                     "Semantic scenario matching requires a configured embedding provider"
                 )
-            embedding_model_id = release_snapshot.get("embedding_model_id")
-            if not isinstance(embedding_model_id, str) or not embedding_model_id:
+            if not active_embedding_model_id:
                 raise RuntimeError(
-                    "Published release does not include its embedding model"
+                    "Semantic scenario matching requires an active project knowledge generation"
                 )
-            embedding_provider = embedding_provider_factory(embedding_model_id)
-            raw_price_versions = release_snapshot.get("model_price_versions")
-            if (
-                isinstance(raw_price_versions, dict)
-                and embedding_provider.model_id not in raw_price_versions
-            ):
-                raise RuntimeError(
-                    "Published release does not include its configured embedding model"
-                )
+            embedding_provider = embedding_provider_factory(active_embedding_model_id)
         return ScenarioRuntime(
             release_snapshot,
             llm_node_executor=selected_executor,
