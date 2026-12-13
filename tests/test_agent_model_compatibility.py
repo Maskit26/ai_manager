@@ -1,10 +1,8 @@
 import asyncio
 from decimal import Decimal
-from types import SimpleNamespace
 
 import pytest
 
-import ai_seller_core.persistence.agent_releases as agent_releases
 from ai_seller_core.dialog.model_contract import ModelSettingsError, validate_model_settings
 from ai_seller_core.persistence.agent_releases import (
     AgentConfigValidationError,
@@ -172,14 +170,7 @@ def test_runtime_allows_unknown_temperature_capability_but_rejects_explicit_fals
         )
 
 
-def test_semantic_embedding_model_with_unknown_capability_is_pinned_and_warned(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(
-        agent_releases,
-        "get_settings",
-        lambda: SimpleNamespace(beget_embedding_model_id="embedding-model"),
-    )
+def test_semantic_embedding_model_with_unknown_capability_is_not_pinned():
     config = {
         "model_settings": {},
         "scenario_graph": {
@@ -204,29 +195,23 @@ def test_semantic_embedding_model_with_unknown_capability_is_pinned_and_warned(
         _agent_model_compatibility_warnings(
             _MemorySession([embedding_model]),
             config,
+            embedding_model_id="embedding-model",
         )
     )
-    versions = asyncio.run(
-        _pin_model_price_versions(
-            _MemorySession([embedding_model]),
-            set(),
-            include_embedding_model=True,
+    with pytest.raises(AgentConfigValidationError, match="does not explicitly support"):
+        asyncio.run(
+            _pin_model_price_versions(
+                _MemorySession([embedding_model]),
+                set(),
+                embedding_model_id="embedding-model",
+            )
         )
-    )
 
     assert warnings[0]["setting"] == "embeddings"
     assert warnings[0]["status"] == "unverified"
-    assert versions == {"embedding-model": 1}
 
 
-def test_semantic_embedding_model_explicitly_without_embeddings_is_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(
-        agent_releases,
-        "get_settings",
-        lambda: SimpleNamespace(beget_embedding_model_id="embedding-model"),
-    )
+def test_semantic_embedding_model_explicitly_without_embeddings_is_rejected():
     model = _model(
         "embedding-model",
         {"embeddings": False, "context_window_tokens": 100},
@@ -237,6 +222,6 @@ def test_semantic_embedding_model_explicitly_without_embeddings_is_rejected(
             _pin_model_price_versions(
                 _MemorySession([model]),
                 set(),
-                include_embedding_model=True,
+                embedding_model_id="embedding-model",
             )
         )

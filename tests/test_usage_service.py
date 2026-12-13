@@ -1,6 +1,6 @@
 import asyncio
+import hashlib
 import io
-import os
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -22,6 +22,7 @@ from ai_seller_core.persistence.application_models import UsageCounter
 from ai_seller_core.persistence.billing_models import (
     DancoinBalance,
     DancoinReservation,
+    DancoinTransaction,
     LlmModel,
     Subscription,
     TariffPlan,
@@ -30,9 +31,11 @@ from ai_seller_core.persistence.billing_models import (
 from ai_seller_core.persistence.billing_service import (
     IdempotencyConflictError,
     InsufficientDancoinError,
+    InvalidReservationStateError,
     ReservationAlreadyClaimedError,
     grant_dancoin,
     reconcile_expired_reservations,
+    release_reservation,
     reserve_dancoin,
     timeout_reservation,
 )
@@ -115,7 +118,6 @@ def alembic_config() -> Config:
 
 
 def test_usage_record_counter_and_settlement_postgresql() -> None:
-    original_database_url = os.environ.pop("DATABASE_URL", None)
     try:
         database_url = Settings().database_url.get_secret_value()
     except ValidationError as error:
@@ -125,9 +127,6 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
         ):
             pytest.skip("Configure DATABASE_URL for PostgreSQL usage tests")
         raise
-    finally:
-        if original_database_url is not None:
-            os.environ["DATABASE_URL"] = original_database_url
 
     async def verify() -> None:
         schema = f"test_usage_{uuid4().hex}"
@@ -709,12 +708,115 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
                 )
             assert ambiguous_provider_calls == 1
 
+            await in_transaction(
+                lambda db: release_reservation(
+                    db,
+                    account_id=account_id,
+                    operation_id="llm-call-rollback",
+                )
+            )
+            reconciled_at = datetime.now(UTC) + timedelta(days=2)
+            assert (
+                await in_transaction(
+                    lambda db: reconcile_expired_reservations(
+                        db,
+                        now=reconciled_at,
+                    )
+                )
+                == 1
+            )
+
+            ambiguous_reservation = await read_one(
+                select(DancoinReservation).where(
+                    DancoinReservation.operation_id == ambiguous_operation_id
+                )
+            )
+            assert ambiguous_reservation is not None
+            assert ambiguous_reservation.status == "timeout_charged"
+            assert ambiguous_reservation.provider_claimed_at is not None
+
+            operation_digest = hashlib.sha256(
+                ambiguous_operation_id.encode("utf-8")
+            ).hexdigest()
+            timeout_reference = f"dancoin:timeout:{operation_digest}"
+            timeout_charge = await read_one(
+                select(DancoinTransaction).where(
+                    DancoinTransaction.reference == timeout_reference
+                )
+            )
+            assert timeout_charge is not None
+            assert timeout_charge.type == "timeout_charge"
+            assert timeout_charge.amount == Decimal("-1.00")
+
+            with pytest.raises(InvalidReservationStateError):
+                await run_llm_handoff(
+                    session_factory,
+                    provider_call=ambiguous_provider_call,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    maximum_cost=Decimal("1.00"),
+                    model_id="test-provider/model",
+                    price_version=1,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            assert ambiguous_provider_calls == 1
+            assert (
+                await in_transaction(
+                    lambda db: reconcile_expired_reservations(
+                        db,
+                        now=reconciled_at,
+                    )
+                )
+                == 0
+            )
+
+            late_usage, late_adjustment = await record(
+                ambiguous_operation_id,
+                101,
+                10,
+            )
+            assert late_usage.dancoin_cost == Decimal("0.24")
+            assert late_adjustment is not None
+            assert late_adjustment.type == "adjustment"
+            assert late_adjustment.amount == Decimal("0.76")
+
+            adjustment_reference = (
+                f"dancoin:timeout-correction:{operation_digest}"
+            )
+            adjustment_count = await read_one(
+                select(func.count())
+                .select_from(DancoinTransaction)
+                .where(DancoinTransaction.reference == adjustment_reference)
+            )
+            assert adjustment_count == 1
+
+            replayed_usage, replayed_adjustment = await record(
+                ambiguous_operation_id,
+                101,
+                10,
+            )
+            assert replayed_usage.id == late_usage.id
+            assert replayed_adjustment is not None
+            assert replayed_adjustment.id == late_adjustment.id
+            assert await read_one(
+                select(func.count())
+                .select_from(DancoinTransaction)
+                .where(DancoinTransaction.reference == timeout_reference)
+            ) == 1
+            assert await read_one(
+                select(func.count())
+                .select_from(DancoinTransaction)
+                .where(DancoinTransaction.reference == adjustment_reference)
+            ) == 1
+
             persisted_ambiguous_reservation = await read_one(
                 select(DancoinReservation).where(
                     DancoinReservation.operation_id == ambiguous_operation_id
                 )
             )
-            assert persisted_ambiguous_reservation.status == "reserved"
+            assert persisted_ambiguous_reservation.status == "timeout_charged"
             assert persisted_ambiguous_reservation.provider_claimed_at == claimed_at
 
             initial_entitlements = await in_transaction(
@@ -793,7 +895,6 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
 
 
 def test_billed_embedding_call_postgresql() -> None:
-    original_database_url = os.environ.pop("DATABASE_URL", None)
     try:
         database_url = Settings().database_url.get_secret_value()
     except ValidationError as error:
@@ -803,9 +904,6 @@ def test_billed_embedding_call_postgresql() -> None:
         ):
             pytest.skip("Configure DATABASE_URL for PostgreSQL usage tests")
         raise
-    finally:
-        if original_database_url is not None:
-            os.environ["DATABASE_URL"] = original_database_url
 
     async def verify() -> None:
         schema = f"test_embedding_{uuid4().hex}"
@@ -1078,6 +1176,199 @@ def test_billed_embedding_call_postgresql() -> None:
                     DancoinReservation.operation_id == denied_operation_id
                 )
             ) is None
+
+            ambiguous_operation_id = f"{operation_id}-ambiguous"
+
+            class AmbiguousEmbeddingProvider:
+                model_id = "test-provider/embedding"
+
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                async def embed(self, *, texts: list[str]) -> EmbeddingResult:
+                    self.calls += 1
+                    assert texts == ["hello"]
+                    reservation = await read_one(
+                        select(DancoinReservation).where(
+                            DancoinReservation.operation_id == ambiguous_operation_id
+                        )
+                    )
+                    assert reservation is not None
+                    assert reservation.status == "reserved"
+                    assert reservation.provider_claimed_at is not None
+                    raise LLMProviderAmbiguousError("embedding outcome is unknown")
+
+            ambiguous_provider = AmbiguousEmbeddingProvider()
+            with pytest.raises(LLMProviderAmbiguousError):
+                await run_billed_embedding_call(
+                    session_factory,
+                    provider=ambiguous_provider,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    model_id=model_id,
+                    price_version=None,
+                    texts=["hello"],
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            assert ambiguous_provider.calls == 1
+            assert await read_one(
+                select(UsageRecord.id).where(
+                    UsageRecord.idempotency_key == ambiguous_operation_id
+                )
+            ) is None
+
+            with pytest.raises(ReservationAlreadyClaimedError):
+                await run_billed_embedding_call(
+                    session_factory,
+                    provider=ambiguous_provider,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    model_id=model_id,
+                    price_version=None,
+                    texts=["hello"],
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            assert ambiguous_provider.calls == 1
+
+            reconciled_at = datetime.now(UTC) + timedelta(days=2)
+            assert (
+                await in_transaction(
+                    lambda db: reconcile_expired_reservations(
+                        db,
+                        now=reconciled_at,
+                    )
+                )
+                == 1
+            )
+            ambiguous_reservation = await read_one(
+                select(DancoinReservation).where(
+                    DancoinReservation.operation_id == ambiguous_operation_id
+                )
+            )
+            assert ambiguous_reservation is not None
+            assert ambiguous_reservation.status == "timeout_charged"
+            assert ambiguous_reservation.provider_claimed_at is not None
+
+            operation_digest = hashlib.sha256(
+                ambiguous_operation_id.encode("utf-8")
+            ).hexdigest()
+            timeout_reference = f"dancoin:timeout:{operation_digest}"
+            timeout_charge = await read_one(
+                select(DancoinTransaction).where(
+                    DancoinTransaction.reference == timeout_reference
+                )
+            )
+            assert timeout_charge is not None
+            assert timeout_charge.type == "timeout_charge"
+            assert timeout_charge.amount == -ambiguous_reservation.amount
+
+            with pytest.raises(InvalidReservationStateError):
+                await run_billed_embedding_call(
+                    session_factory,
+                    provider=ambiguous_provider,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    model_id=model_id,
+                    price_version=None,
+                    texts=["hello"],
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            assert ambiguous_provider.calls == 1
+            assert (
+                await in_transaction(
+                    lambda db: reconcile_expired_reservations(
+                        db,
+                        now=reconciled_at,
+                    )
+                )
+                == 0
+            )
+
+            late_usage, late_adjustment = await in_transaction(
+                lambda db: record_llm_usage_and_settle(
+                    db,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    input_tokens=7,
+                    output_tokens=0,
+                    model_id=model_id,
+                    price_version=2,
+                    period_start=period_start,
+                    period_end=period_end,
+                    metric="embedding_calls",
+                )
+            )
+            assert late_usage.metric == "embedding_calls"
+            assert late_usage.input_tokens == 7
+            assert late_usage.output_tokens == 0
+            assert late_usage.price_version == 2
+            assert late_usage.dancoin_cost == Decimal("0.01")
+            assert late_adjustment is not None
+            assert late_adjustment.type == "adjustment"
+            assert late_adjustment.amount == (
+                ambiguous_reservation.amount - late_usage.dancoin_cost
+            )
+            adjustment_reference = (
+                f"dancoin:timeout-correction:{operation_digest}"
+            )
+
+            with pytest.raises(LLMOperationAlreadyCompletedError):
+                await run_billed_embedding_call(
+                    session_factory,
+                    provider=ambiguous_provider,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    model_id=model_id,
+                    price_version=None,
+                    texts=["hello"],
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            assert ambiguous_provider.calls == 1
+
+            replayed_usage, replayed_adjustment = await in_transaction(
+                lambda db: record_llm_usage_and_settle(
+                    db,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    input_tokens=7,
+                    output_tokens=0,
+                    model_id=model_id,
+                    price_version=2,
+                    period_start=period_start,
+                    period_end=period_end,
+                    metric="embedding_calls",
+                )
+            )
+            assert replayed_usage.id == late_usage.id
+            assert replayed_adjustment is not None
+            assert replayed_adjustment.id == late_adjustment.id
+            assert await read_one(
+                select(func.count())
+                .select_from(DancoinTransaction)
+                .where(DancoinTransaction.reference == timeout_reference)
+            ) == 1
+            assert await read_one(
+                select(func.count())
+                .select_from(DancoinTransaction)
+                .where(DancoinTransaction.reference == adjustment_reference)
+            ) == 1
+            assert await read_one(
+                select(UsageCounter.value).where(
+                    UsageCounter.project_id == project_id,
+                    UsageCounter.period_start == period_start,
+                    UsageCounter.metric == "embedding_calls",
+                )
+            ) == Decimal("2.000000")
         finally:
             try:
                 if engine is not None:

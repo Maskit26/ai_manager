@@ -852,7 +852,7 @@ API endpoints для подключения фронтенда:
 | `GET` | `/api/v1/projects/{project_id}/catalog/products/{product_id}` | Карточка товара и актуальность коммерческих данных |
 | `GET`, `POST` | `/api/v1/projects/{project_id}/knowledge/documents` | Список документов и асинхронная загрузка документа |
 | `GET`, `DELETE` | `/api/v1/projects/{project_id}/knowledge/documents/{document_id}` | Просмотр состояния и удаление документа |
-| `GET`, `PATCH` | `/api/v1/projects/{project_id}/knowledge/settings` | Настройки поиска/RAG проекта |
+| `GET`, `PATCH` | `/api/v1/projects/{project_id}/knowledge/settings` | Настройки knowledge-проекта: выбранная embedding-модель, revision и активное поколение индекса. До первой записи `GET` возвращает `revision=0` и `null` для модели/поколения. `GET` возвращает ETag; `PATCH` требует актуальный `If-Match` и `Idempotency-Key`, принимает `embedding_model_id` (включая `null`) и не переключает активное поколение до успешного reindex. Модель должна иметь `capabilities.embeddings = true`. |
 
 Endpoints для leads и analytics фиксируются в соответствующих частях ТЗ. Все endpoints реализуются только вместе с соответствующими application services; не добавлять заглушки или переносить доменную логику в роутеры. Для длительного импорта или обработки документа возвращается `202` и operation ID. Секреты channel credentials никогда не возвращаются в read DTO.
 
@@ -878,7 +878,7 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
 
 | Method | Path |
 |---|---|
-| `GET` | `/api/v1/llm/models` |
+| `GET` | `/api/v1/llm/models` (optional `capability=embeddings` filter) |
 | `GET` | `/api/v1/llm/provider-models` |
 | `POST` | `/api/v1/llm/models/sync` |
 | `GET` | `/api/v1/llm/admin/models` |

@@ -25,7 +25,7 @@ def build_handlers(
     max_api_client: httpx.AsyncClient,
     llm_api_client: httpx.AsyncClient,
 ) -> dict[str, JobHandler]:
-    from ai_seller_core.dialog.embedding_provider import BegetEmbeddingProvider
+    from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
     from ai_seller_core.dialog.llm_node_executor import (
         LLMNodeExecutionError,
         ProviderLLMNodeExecutor,
@@ -113,16 +113,24 @@ def build_handlers(
             model_settings=generation_settings,
         )
 
-    def _embedding_provider_factory() -> BegetEmbeddingProvider:
-        try:
-            return BegetEmbeddingProvider.from_settings(
-                client=llm_api_client,
-                settings=settings,
-            )
-        except ValueError as exc:
+    def _embedding_provider_factory(model_id: str) -> EmbeddingProvider:
+        if settings.llm_base_url is None or settings.llm_api_key is None:
             raise LLMNodeExecutionError(
-                "Beget embedding provider configuration is incomplete"
-            ) from exc
+                "LLM_BASE_URL and LLM_API_KEY must be configured for embeddings"
+            )
+        return OpenAICompatibleProvider(
+            client=llm_api_client,
+            base_url=str(settings.llm_base_url),
+            api_key=settings.llm_api_key,
+            model_id=model_id,
+            auth_url=(
+                str(settings.llm_auth_url)
+                if settings.llm_auth_url is not None
+                else None
+            ),
+            auth_scope=settings.llm_auth_scope,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
 
     if settings.app_env in {"local", "development", "test"}:
         from ai_seller_core.jobs.development_handlers import (

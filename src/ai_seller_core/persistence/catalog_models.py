@@ -350,11 +350,22 @@ class KbDocument(Base):
 class KbChunk(Base):
     __tablename__ = "kb_chunks"
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_kb_chunks_legacy_document_index",
             "project_id",
             "document_id",
             "chunk_index",
-            name="uq_kb_chunks_document_index",
+            unique=True,
+            postgresql_where=text("generation_id IS NULL"),
+        ),
+        Index(
+            "uq_kb_chunks_generation_index",
+            "project_id",
+            "document_id",
+            "generation_id",
+            "chunk_index",
+            unique=True,
+            postgresql_where=text("generation_id IS NOT NULL"),
         ),
         CheckConstraint("chunk_index >= 0", name="ck_kb_chunks_index"),
         ForeignKeyConstraint(
@@ -369,7 +380,14 @@ class KbChunk(Base):
             name="fk_kb_chunks_document_project",
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["project_id", "generation_id"],
+            ["knowledge_generations.project_id", "knowledge_generations.id"],
+            name="fk_kb_chunks_generation_project",
+            ondelete="RESTRICT",
+        ),
         Index("ix_kb_chunks_document", "project_id", "document_id"),
+        Index("ix_kb_chunks_generation", "project_id", "generation_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
@@ -378,6 +396,82 @@ class KbChunk(Base):
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     vector_id: Mapped[str | None] = mapped_column(String(255))
+    generation_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class KnowledgeGeneration(Base):
+    __tablename__ = "knowledge_generations"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "id",
+            name="uq_knowledge_generations_project_id",
+        ),
+        CheckConstraint(
+            "model_version >= 1",
+            name="ck_knowledge_generations_model_version_positive",
+        ),
+        CheckConstraint(
+            "dimension > 0",
+            name="ck_knowledge_generations_dimension_positive",
+        ),
+        CheckConstraint(
+            "status IN ('building', 'active', 'failed', 'retired')",
+            name="ck_knowledge_generations_status",
+        ),
+        ForeignKeyConstraint(
+            ["project_id"],
+            ["projects.id"],
+            name="fk_knowledge_generations_project",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_knowledge_generations_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    model_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ProjectKnowledgeSettings(Base):
+    __tablename__ = "project_knowledge_settings"
+    __table_args__ = (
+        CheckConstraint(
+            "revision >= 1",
+            name="ck_project_knowledge_settings_revision_positive",
+        ),
+        ForeignKeyConstraint(
+            ["project_id"],
+            ["projects.id"],
+            name="fk_project_knowledge_settings_project",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "active_generation_id"],
+            ["knowledge_generations.project_id", "knowledge_generations.id"],
+            name="fk_project_knowledge_settings_active_generation",
+            ondelete="RESTRICT",
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        nullable=False,
+    )
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, nullable=False)
+    embedding_model_id: Mapped[str | None] = mapped_column(String(255))
+    active_generation_id: Mapped[str | None] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    created_by: Mapped[str | None] = mapped_column(String(36))

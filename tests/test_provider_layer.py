@@ -12,16 +12,14 @@ import pytest
 from pydantic import SecretStr
 
 from ai_seller_core.dialog import provider_service
-from ai_seller_core.dialog.embedding_provider import (
-    BegetEmbeddingProvider,
-    EmbeddingResult,
-)
+from ai_seller_core.dialog.embedding_provider import EmbeddingResult
 from ai_seller_core.dialog.model_contract import (
     ModelSettingsError,
     TokenCounterConfigurationError,
     TokenCounterRegistry,
     validate_model_settings,
 )
+from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
 from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
     LLMProviderCircuitOpenError,
@@ -436,9 +434,12 @@ async def test_billed_call_does_not_invoke_model_without_tool_support() -> None:
 
 
 @pytest.mark.anyio
-async def test_beget_embedding_provider_parses_vectors_and_usage() -> None:
+async def test_openai_compatible_provider_parses_embedding_vectors_and_usage() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/embeddings"
+        assert request.headers["Authorization"] == "Bearer test-secret"
+        body = json.loads(request.content)
+        assert body == {"model": "test-embedding", "input": ["one", "two"]}
         return httpx.Response(
             200,
             json={
@@ -451,9 +452,9 @@ async def test_beget_embedding_provider_parses_vectors_and_usage() -> None:
         )
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    provider = BegetEmbeddingProvider(
+    provider = OpenAICompatibleProvider(
         client=client,
-        base_url="https://api-llm.beget.com/v1/",
+        base_url="https://llm.example/v1/",
         api_key=SecretStr("test-secret"),
         model_id="test-embedding",
     )
@@ -466,7 +467,7 @@ async def test_beget_embedding_provider_parses_vectors_and_usage() -> None:
 
 
 @pytest.mark.anyio
-async def test_beget_embedding_provider_redacts_at_provider_boundary() -> None:
+async def test_openai_compatible_provider_redacts_embedding_inputs() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         assert body["input"] == ["[REDACTED_EMAIL], [REDACTED_PHONE], token=[REDACTED]"]
@@ -479,15 +480,53 @@ async def test_beget_embedding_provider_redacts_at_provider_boundary() -> None:
         )
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    provider = BegetEmbeddingProvider(
+    provider = OpenAICompatibleProvider(
         client=client,
-        base_url="https://api-llm.beget.com/v1/",
+        base_url="https://llm.example/v1/",
         api_key=SecretStr("test-secret"),
         model_id="test-embedding",
     )
 
     async with client:
         await provider.embed(texts=["buyer@example.com, +7 999 123-45-67, token=secret"])
+
+
+@pytest.mark.anyio
+async def test_openai_compatible_provider_uses_oauth_for_embeddings() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "auth.example":
+            assert request.headers["Authorization"] == "Basic client:secret"
+            assert request.content.decode("utf-8") == "scope=scope-name"
+            assert request.headers["RqUID"]
+            return httpx.Response(
+                200,
+                json={"access_token": "oauth-token", "expires_at": 4_102_444_800},
+            )
+
+        assert request.url.path == "/v1/embeddings"
+        assert request.headers["Authorization"] == "Bearer oauth-token"
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": 0, "embedding": [0.1, 0.2]}],
+                "usage": {"prompt_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(
+        client=client,
+        base_url="https://llm.example/v1/",
+        api_key=SecretStr("client:secret"),
+        model_id="embedding-model",
+        auth_url="https://auth.example/token",
+        auth_scope="scope-name",
+    )
+    async with client:
+        result = await provider.embed(texts=["hello"])
+
+    assert result.vectors == ((0.1, 0.2),)
+    assert result.input_tokens == 2
 
 
 @pytest.mark.anyio

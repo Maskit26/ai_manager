@@ -40,7 +40,7 @@ def build_production_handlers(
     llm_node_executor_factory: Callable[
         [dict[str, object]], LLMNodeExecutor
     ] | None = None,
-    embedding_provider_factory: Callable[[], EmbeddingProvider] | None = None,
+    embedding_provider_factory: Callable[[str], EmbeddingProvider] | None = None,
 ) -> dict[str, JobHandler]:
     def _scenario_runtime(
         _project_id: str,
@@ -58,7 +58,12 @@ def build_production_handlers(
                 raise RuntimeError(
                     "Semantic scenario matching requires a configured embedding provider"
                 )
-            embedding_provider = embedding_provider_factory()
+            embedding_model_id = release_snapshot.get("embedding_model_id")
+            if not isinstance(embedding_model_id, str) or not embedding_model_id:
+                raise RuntimeError(
+                    "Published release does not include its embedding model"
+                )
+            embedding_provider = embedding_provider_factory(embedding_model_id)
             raw_price_versions = release_snapshot.get("model_price_versions")
             if (
                 isinstance(raw_price_versions, dict)

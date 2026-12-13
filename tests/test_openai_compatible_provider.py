@@ -13,6 +13,7 @@ from ai_seller_core.dialog.provider_errors import (
     LLMProviderCallError,
     LLMProviderTemporaryError,
 )
+from ai_seller_core.dialog.runtime import ModelTurn, ToolCall
 
 
 def _provider(handler, *, api_key: SecretStr | None = None, **kwargs):
@@ -48,8 +49,16 @@ async def test_list_models_uses_bearer_auth_and_normalizes_models():
         models = await provider.list_models()
 
     assert models == [
-        {"id": "model-a", "name": "Model A"},
-        {"id": "model-b", "name": "model-b"},
+        {
+            "id": "model-a",
+            "name": "Model A",
+            "provider_metadata": {"id": "model-a", "name": "Model A"},
+        },
+        {
+            "id": "model-b",
+            "name": "model-b",
+            "provider_metadata": {"id": "model-b"},
+        },
     ]
 
 
@@ -114,7 +123,13 @@ async def test_provider_model_catalog_uses_oauth_access_token():
     async with client:
         models = await provider.list_models()
 
-    assert models == [{"id": "model-a", "name": "model-a"}]
+    assert models == [
+        {
+            "id": "model-a",
+            "name": "model-a",
+            "provider_metadata": {"id": "model-a"},
+        }
+    ]
 
 
 @pytest.mark.anyio
@@ -281,3 +296,175 @@ async def test_count_request_rejects_non_gigachat_host() -> None:
             match="only available for GigaChat",
         ):
             await provider.count_request(messages=[], tools=[])
+
+
+@pytest.mark.anyio
+async def test_generate_redacts_data_at_provider_boundary() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["messages"][0]["content"] == (
+            "[REDACTED_EMAIL], [REDACTED_PHONE], token=[REDACTED]"
+        )
+        serialized_tools = json.dumps(body["tools"], ensure_ascii=False)
+        assert "buyer@example.com" not in serialized_tools
+        assert "token=secret" not in serialized_tools
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        await provider.generate(
+            messages=[
+                {
+                    "role": "user",
+                    "content": "buyer@example.com, +7 999 123-45-67, token=secret",
+                }
+            ],
+            tools=[
+                {
+                    "name": "lookup",
+                    "description": "Lookup buyer@example.com",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "credential": {
+                                "type": "string",
+                                "default": "token=secret",
+                            }
+                        },
+                    },
+                }
+            ],
+        )
+
+
+@pytest.mark.anyio
+async def test_generate_normalizes_and_parses_tool_calls() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["tools"] == [
+            {
+                "type": "function",
+                "function": {"name": "lookup", "description": "Look up a value"},
+            }
+        ]
+        assert body["messages"] == [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": '{"key":"x"}',
+                        },
+                    }
+                ],
+            }
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call-2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "lookup",
+                                        "arguments": '{"key":"y"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+            },
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        result = await provider.generate(
+            messages=[
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "name": "lookup",
+                            "arguments": {"key": "x"},
+                        }
+                    ],
+                }
+            ],
+            tools=[{"name": "lookup", "description": "Look up a value"}],
+        )
+    assert result == ModelTurn(
+        text=None,
+        tool_calls=(ToolCall(name="lookup", arguments={"key": "y"}, call_id="call-2"),),
+        input_tokens=11,
+        output_tokens=3,
+    )
+
+
+@pytest.mark.anyio
+async def test_generate_forwards_model_settings_and_output_limit() -> None:
+    sent_body = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sent_body
+        sent_body = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    provider, client = _provider(
+        handler,
+        model_settings={"temperature": 0.2},
+        maximum_output_tokens=128,
+    )
+    async with client:
+        await provider.generate(messages=[{"role": "user", "content": "x"}], tools=[])
+
+    assert sent_body is not None
+    assert sent_body["temperature"] == 0.2
+    assert sent_body["max_tokens"] == 128
+
+
+@pytest.mark.anyio
+async def test_generate_treats_missing_usage_as_ambiguous() -> None:
+    provider, client = _provider(
+        lambda request: httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        )
+    )
+    async with client:
+        with pytest.raises(LLMProviderAmbiguousError, match="token usage"):
+            await provider.generate(messages=[{"role": "user", "content": "x"}], tools=[])
+
+
+@pytest.mark.anyio
+async def test_generate_retains_ambiguous_after_transport_failure() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    provider, client = _provider(handler)
+    async with client:
+        with pytest.raises(LLMProviderAmbiguousError, match="transport failure"):
+            await provider.generate(messages=[{"role": "user", "content": "x"}], tools=[])

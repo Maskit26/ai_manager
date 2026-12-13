@@ -101,7 +101,7 @@ async def test_production_handlers_share_v2_factories_with_test_chat(
     def llm_factory(snapshot: dict[str, object]) -> object:
         return object()
 
-    def embedding_factory() -> object:
+    def embedding_factory(model_id: str) -> object:
         return object()
     monkeypatch.setattr(
         production_handlers,

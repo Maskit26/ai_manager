@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, status
@@ -324,12 +325,14 @@ def _validate_price_request(body: LlmModelPricingUpdateRequest) -> bool:
     summary="Список доступных LLM-моделей",
     description=(
         "Возвращает только активные модели из каталога платформы, включая цены "
-        "и capabilities. Tenant-редактор использует этот каталог для выбора модели."
+        "и capabilities. Параметр capability=embeddings оставляет только модели "
+        "с явной поддержкой embeddings."
     ),
 )
 async def list_llm_models(
     session: DatabaseSession,
     _principal: BillingReader,
+    capability: Literal["embeddings"] | None = None,
 ) -> LlmModelsResponse:
     async with session.begin():
         models = (
@@ -339,6 +342,12 @@ async def list_llm_models(
                 .order_by(LlmModel.model_id, LlmModel.version)
             )
         ).all()
+    if capability == "embeddings":
+        models = [
+            model
+            for model in models
+            if model.capabilities.get("embeddings") is True
+        ]
     return LlmModelsResponse(
         items=[_model_read(model) for model in models]
     )

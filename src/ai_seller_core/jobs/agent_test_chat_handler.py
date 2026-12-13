@@ -10,6 +10,9 @@ from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.llm_node_executor import LLMNodeExecutor
 from ai_seller_core.dialog.runtime import InboundMessage
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+from ai_seller_core.persistence.knowledge_settings_service import (
+    get_active_knowledge_settings,
+)
 from ai_seller_core.persistence.models import (
     AgentDraft,
     AgentTestChatEvent,
@@ -76,7 +79,7 @@ def build_agent_test_chat_handler(
         [dict[str, object]], LLMNodeExecutor
     ]
     | None = None,
-    embedding_provider_factory: Callable[[], EmbeddingProvider] | None = None,
+    embedding_provider_factory: Callable[[str], EmbeddingProvider] | None = None,
 ) -> JobHandler:
     async def process_test_chat_message(payload: dict[str, Any]) -> None:
         test_session_id = str(payload["test_session_id"])
@@ -161,9 +164,19 @@ def build_agent_test_chat_handler(
                     if llm_node_executor_factory is not None
                     else None
                 )
+                knowledge_settings = await get_active_knowledge_settings(
+                    session,
+                    project_id=test_session.project_id,
+                )
+                embedding_model_id = (
+                    knowledge_settings.embedding_model_id
+                    if knowledge_settings is not None
+                    else None
+                )
                 embedding_provider = (
-                    embedding_provider_factory()
+                    embedding_provider_factory(embedding_model_id)
                     if embedding_provider_factory is not None
+                    and embedding_model_id is not None
                     else None
                 )
                 runtime = ScenarioRuntime(

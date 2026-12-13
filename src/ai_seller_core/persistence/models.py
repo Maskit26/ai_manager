@@ -107,7 +107,13 @@ from ai_seller_core.persistence.catalog_models import (
     KbDocument as KbDocument,
 )
 from ai_seller_core.persistence.catalog_models import (
+    KnowledgeGeneration as KnowledgeGeneration,
+)
+from ai_seller_core.persistence.catalog_models import (
     Product as Product,
+)
+from ai_seller_core.persistence.catalog_models import (
+    ProjectKnowledgeSettings as ProjectKnowledgeSettings,
 )
 from ai_seller_core.persistence.safe_json import (
     PrivacyRedactedJSONB,

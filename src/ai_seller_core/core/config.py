@@ -26,14 +26,6 @@ class Settings(BaseSettings):
     qdrant_url: AnyHttpUrl | None = None
     qdrant_api_key: SecretStr | None = None
     qdrant_collection_name: str = Field(default="ai_seller_vectors", min_length=1)
-    beget_base_url: AnyHttpUrl = Field(
-        default="https://api-llm.beget.com/v1/",
-        validate_default=True,
-    )
-    beget_api_key: SecretStr | None = None
-    beget_model_id: str | None = None
-    beget_embedding_model_id: str | None = None
-    beget_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
     llm_base_url: AnyHttpUrl | None = None
     llm_api_key: SecretStr | None = None
     llm_auth_url: AnyHttpUrl | None = None
@@ -85,7 +77,6 @@ class Settings(BaseSettings):
 
     @field_validator(
         "qdrant_api_key",
-        "beget_api_key",
         "llm_api_key",
         "secret_encryption_key",
         "jwt_standalone_secret",
@@ -143,18 +134,7 @@ class Settings(BaseSettings):
             raise ValueError("PUBLIC_API_BASE_URL must not contain query or fragment")
         return value
 
-    @field_validator("beget_base_url")
-    @classmethod
-    def validate_beget_base_url(cls, value: AnyHttpUrl) -> AnyHttpUrl:
-        if value.scheme != "https":
-            raise ValueError("BEGET_BASE_URL must use HTTPS")
-        if value.port not in (None, 443):
-            raise ValueError("BEGET_BASE_URL must use port 443")
-        if value.username is not None or value.password is not None:
-            raise ValueError("BEGET_BASE_URL must not contain credentials")
-        if value.query is not None or value.fragment is not None:
-            raise ValueError("BEGET_BASE_URL must not contain query or fragment")
-        return value
+
 
     @field_validator("llm_base_url", "llm_auth_url")
     @classmethod
@@ -181,17 +161,7 @@ class Settings(BaseSettings):
             raise ValueError("LLM_AUTH_SCOPE must not contain a placeholder")
         return value
 
-    @field_validator("beget_model_id", "beget_embedding_model_id")
-    @classmethod
-    def validate_beget_model_id(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            raise ValueError("BEGET_MODEL_ID must not be empty")
-        if _is_placeholder(value):
-            raise ValueError("BEGET_MODEL_ID must not contain a placeholder")
-        return value
+
 
     @field_validator("auth_exchange_server_credential")
     @classmethod
