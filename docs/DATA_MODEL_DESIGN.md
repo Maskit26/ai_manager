@@ -411,6 +411,14 @@ API шаблонов зарегистрирован и описан в OpenAPI. 
 
 Координаты и оформление узлов хранятся отдельно от исполняемого графа в `agent_drafts.layout` (JSONB object). API возвращает это поле как `draft_layout`; `PATCH /agent/draft` принимает `layout` отдельно от `config`. Отсутствующее или `null` значение сохраняет существующую раскладку, `{}` очищает её, объект заменяет целиком. Layout остаётся изменяемым состоянием draft, не копируется в `agent_releases.snapshot` и не передаётся runtime. Миграция `20261215_agent_draft_layout` добавляет колонку с default `{}` и проверкой `jsonb_typeof(layout) = 'object'`; она применена к Clover, а PostgreSQL-тест проверил сохранение, сохранение при пропуске поля, очистку и отсутствие layout в release snapshot.
 
+### Результаты сверки сквозных инвариантов
+
+- Production handlers передают обязательный `session_factory`; production LLM- и embedding-вызовы проходят через `run_llm_handoff`, где выполняются entitlement check, reservation и claim до вызова провайдера. В `local`/`development`/`test` остаются явные ветки с `session_factory=None`, выполняющие прямой вызов без billing; они не являются production-путём.
+- `test_production_provider_factory_uses_resilience_per_model` проверяет, что один и тот же non-`None` `session_factory` передаётся production handlers и созданным LLM executors; embedding provider factory также настроен.
+- `test_billed_embedding_call_postgresql` выполняет `run_billed_embedding_call` с настоящими Entitlements и billing в изолированной временной PostgreSQL-схеме. Deterministic fake provider проверяет уже claimed reservation до ответа; тест проверяет отказ Entitlements до provider/reserve, метрику `embedding_calls`, фактические input tokens, settlement и сохранение активной версии цены. Fake ограничен границей `EmbeddingProvider`.
+- Тест `test_usage_record_counter_and_settlement_postgresql` подтверждает сохранение `reserved` и `provider_claimed_at` после `LLMProviderAmbiguousError`; повтор блокируется до повторного вызова провайдера. После `expires_at` reconciler не различает claimed reservation и переводит её в `timeout_charged` со списанием полного резерва; отдельного теста timeout/compensation после ambiguous исхода пока нет. Идемпотентность успешного повтора проверяется существующими assertions на `LLMOperationAlreadyCompletedError` и повторные billing-операции.
+- Отдельный PostgreSQL-тест test-chat подтверждает, что после редактирования последней реплики runtime получает только предшествующие завершённые ходы, а заменённый ход и прежний ответ отсутствуют в истории. Новых объектов схемы для этих проверок не требуется.
+
 ## 7. Решения, которые ТЗ оставляет открытыми
 
 - ТЗ не задаёт действия SQL `ON DELETE` для всех FK; для реализованных связей они зафиксированы в миграциях. Отдельная политика удаления аккаунта не входит в текущий поток удаления проекта и должна быть определена, если удаление аккаунтов будет добавлено.

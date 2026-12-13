@@ -18,7 +18,8 @@ async def test_production_provider_factory_uses_resilience_per_model(
         captured.update(kwargs)
         return {}
 
-    monkeypatch.setattr(cli, "get_session_factory", lambda: object())
+    session_factory = object()
+    monkeypatch.setattr(cli, "get_session_factory", lambda: session_factory)
     monkeypatch.setattr(
         "ai_seller_core.jobs.production_handlers.build_production_handlers",
         capture_production_handlers,
@@ -44,6 +45,10 @@ async def test_production_provider_factory_uses_resilience_per_model(
             llm_api_client=llm_api_client,
         )
 
+        assert captured["session_factory"] is session_factory
+        assert captured["embedding_provider_factory"] is not None
+        assert callable(captured["embedding_provider_factory"])
+
         executor_factory = captured["llm_node_executor_factory"]
         assert callable(executor_factory)
         release_snapshot = {
@@ -55,6 +60,11 @@ async def test_production_provider_factory_uses_resilience_per_model(
         release_snapshot["model_settings"]["temperature"] = 1.4
         assert isinstance(first_executor, ProviderLLMNodeExecutor)
         assert isinstance(second_executor, ProviderLLMNodeExecutor)
+        assert captured["session_factory"] is not None
+        assert first_executor._session_factory is session_factory
+        assert second_executor._session_factory is session_factory
+        assert first_executor._session_factory is not None
+        assert second_executor._session_factory is not None
         assert first_executor._provider_factory is not None
         assert second_executor._provider_factory is not None
 

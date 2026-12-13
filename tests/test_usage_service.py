@@ -15,6 +15,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ai_seller_core.core.config import Settings
+from ai_seller_core.dialog.embedding_provider import EmbeddingResult
+from ai_seller_core.dialog.provider_errors import LLMProviderAmbiguousError
+from ai_seller_core.dialog.provider_service import run_billed_embedding_call
 from ai_seller_core.persistence.application_models import UsageCounter
 from ai_seller_core.persistence.billing_models import (
     DancoinBalance,
@@ -660,6 +663,60 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
             )
             assert released_reservation.status == "released"
 
+            ambiguous_operation_id = f"handoff-provider-ambiguous-{uuid4()}"
+            ambiguous_provider_calls = 0
+
+            async def ambiguous_provider_call() -> LLMProviderResult[str]:
+                nonlocal ambiguous_provider_calls
+                ambiguous_provider_calls += 1
+                raise LLMProviderAmbiguousError("provider outcome is unknown")
+
+            with pytest.raises(LLMProviderAmbiguousError):
+                await run_llm_handoff(
+                    session_factory,
+                    provider_call=ambiguous_provider_call,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    maximum_cost=Decimal("1.00"),
+                    model_id="test-provider/model",
+                    price_version=1,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+
+            ambiguous_reservation = await read_one(
+                select(DancoinReservation).where(
+                    DancoinReservation.operation_id == ambiguous_operation_id
+                )
+            )
+            assert ambiguous_reservation.status == "reserved"
+            assert ambiguous_reservation.provider_claimed_at is not None
+            claimed_at = ambiguous_reservation.provider_claimed_at
+
+            with pytest.raises(ReservationAlreadyClaimedError):
+                await run_llm_handoff(
+                    session_factory,
+                    provider_call=ambiguous_provider_call,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=ambiguous_operation_id,
+                    maximum_cost=Decimal("1.00"),
+                    model_id="test-provider/model",
+                    price_version=1,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+            assert ambiguous_provider_calls == 1
+
+            persisted_ambiguous_reservation = await read_one(
+                select(DancoinReservation).where(
+                    DancoinReservation.operation_id == ambiguous_operation_id
+                )
+            )
+            assert persisted_ambiguous_reservation.status == "reserved"
+            assert persisted_ambiguous_reservation.provider_claimed_at == claimed_at
+
             initial_entitlements = await in_transaction(
                 lambda db: check_access(
                     db,
@@ -711,11 +768,334 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
             if isinstance(failures[0], EntitlementAccessError):
                 assert failures[0].code == "insufficient_dancoin"
         finally:
-            if engine is not None:
-                await engine.dispose()
-            if schema_created:
-                async with bootstrap_engine.begin() as connection:
-                    await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-            await bootstrap_engine.dispose()
+            try:
+                if engine is not None:
+                    await engine.dispose()
+            finally:
+                try:
+                    if schema_created:
+                        cleanup_engine = create_async_engine(
+                            database_url,
+                            pool_size=1,
+                            max_overflow=0,
+                        )
+                        try:
+                            async with cleanup_engine.begin() as connection:
+                                await connection.execute(
+                                    text(f'DROP SCHEMA "{schema}" CASCADE')
+                                )
+                        finally:
+                            await cleanup_engine.dispose()
+                finally:
+                    await bootstrap_engine.dispose()
+
+    asyncio.run(verify())
+
+
+def test_billed_embedding_call_postgresql() -> None:
+    original_database_url = os.environ.pop("DATABASE_URL", None)
+    try:
+        database_url = Settings().database_url.get_secret_value()
+    except ValidationError as error:
+        if any(
+            item["loc"] == ("database_url",) and item["type"] == "missing"
+            for item in error.errors()
+        ):
+            pytest.skip("Configure DATABASE_URL for PostgreSQL usage tests")
+        raise
+    finally:
+        if original_database_url is not None:
+            os.environ["DATABASE_URL"] = original_database_url
+
+    async def verify() -> None:
+        schema = f"test_embedding_{uuid4().hex}"
+        bootstrap_engine = create_async_engine(database_url)
+        schema_created = False
+        engine = None
+        account_id = str(uuid4())
+        project_id = str(uuid4())
+        plan_id = str(uuid4())
+        subscription_id = str(uuid4())
+        denied_account_id = str(uuid4())
+        denied_project_id = str(uuid4())
+        denied_subscription_id = str(uuid4())
+        now = datetime.now(UTC)
+        period_start = now - timedelta(days=1)
+        period_end = now + timedelta(days=30)
+        model_id = "test-provider/embedding"
+        operation_id = f"embedding-call-{uuid4()}"
+        events: list[str] = []
+
+        async def in_transaction(operation):
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                async with db.begin():
+                    await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                    return await operation(db)
+
+        async def read_one(statement):
+            return await in_transaction(lambda db: db.scalar(statement))
+
+        class FakeEmbeddingProvider:
+            model_id = "test-provider/embedding"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def embed(self, *, texts: list[str]) -> EmbeddingResult:
+                self.calls += 1
+                assert texts == ["hello"]
+
+                reservation = await read_one(
+                    select(DancoinReservation).where(
+                        DancoinReservation.operation_id == operation_id
+                    )
+                )
+                assert reservation is not None
+                assert reservation.status == "reserved"
+                assert reservation.provider_claimed_at is not None
+                events.append("reservation_claimed")
+
+                return EmbeddingResult(vectors=((0.1,),), input_tokens=7)
+
+        provider = FakeEmbeddingProvider()
+
+        try:
+            async with bootstrap_engine.begin() as connection:
+                await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            schema_created = True
+            engine = create_async_engine(
+                database_url,
+                pool_size=4,
+                max_overflow=0,
+                connect_args={"server_settings": {"search_path": schema}},
+            )
+            session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+            async with engine.begin() as connection:
+
+                def upgrade(sync_connection) -> None:
+                    config = alembic_config()
+                    config.attributes["connection"] = sync_connection
+                    command.upgrade(config, "head")
+
+                await connection.run_sync(upgrade)
+                await connection.execute(
+                    insert(Account),
+                    {"id": account_id, "status": "active"},
+                )
+                await connection.execute(
+                    insert(Project),
+                    {
+                        "id": project_id,
+                        "account_id": account_id,
+                        "locale": "ru",
+                        "timezone": "UTC",
+                        "settings": {},
+                        "status": "active",
+                    },
+                )
+                features = {
+                    "llm_calls_enabled": True,
+                    "catalog_import_enabled": True,
+                    "knowledge_base_enabled": False,
+                    "multi_channel_enabled": False,
+                }
+                await connection.execute(
+                    insert(TariffPlan),
+                    {
+                        "id": plan_id,
+                        "code": f"embedding-test-{plan_id}",
+                        "version": 1,
+                        "name": "Embedding test",
+                        "is_active": True,
+                        "included_agents": 1,
+                        "max_agents": 1,
+                        "features": features,
+                        "limits": {},
+                    },
+                )
+                await connection.execute(
+                    insert(Subscription),
+                    {
+                        "id": subscription_id,
+                        "account_id": account_id,
+                        "tariff_plan_id": plan_id,
+                        "status": "active",
+                        "current_period_start": now - timedelta(days=1),
+                        "current_period_end": now + timedelta(days=30),
+                        "snapshot": {
+                            "schema_version": 1,
+                            "features": features,
+                            "limits": {},
+                            "included_agents": 1,
+                            "max_agents": 1,
+                        },
+                    },
+                )
+                denied_features = {**features, "llm_calls_enabled": False}
+                await connection.execute(
+                    insert(Account),
+                    {"id": denied_account_id, "status": "active"},
+                )
+                await connection.execute(
+                    insert(Project),
+                    {
+                        "id": denied_project_id,
+                        "account_id": denied_account_id,
+                        "locale": "ru",
+                        "timezone": "UTC",
+                        "settings": {},
+                        "status": "active",
+                    },
+                )
+                await connection.execute(
+                    insert(Subscription),
+                    {
+                        "id": denied_subscription_id,
+                        "account_id": denied_account_id,
+                        "tariff_plan_id": plan_id,
+                        "status": "active",
+                        "current_period_start": now - timedelta(days=1),
+                        "current_period_end": now + timedelta(days=30),
+                        "snapshot": {
+                            "schema_version": 1,
+                            "features": denied_features,
+                            "limits": {},
+                            "included_agents": 1,
+                            "max_agents": 1,
+                        },
+                    },
+                )
+                await connection.execute(
+                    insert(LlmModel),
+                    [
+                        {
+                            "id": "test-provider-embedding-v1",
+                            "model_id": model_id,
+                            "version": 1,
+                            "name": "Inactive embedding price",
+                            "is_active": False,
+                            "input_price_per_1k": Decimal("0.25000000"),
+                            "output_price_per_1k": Decimal("0.25000000"),
+                            "capabilities": {
+                                "embeddings": True,
+                                "context_window_tokens": 100,
+                            },
+                        },
+                        {
+                            "id": "test-provider-embedding-v2",
+                            "model_id": model_id,
+                            "version": 2,
+                            "name": "Active embedding price",
+                            "is_active": True,
+                            "input_price_per_1k": Decimal("1.00000000"),
+                            "output_price_per_1k": Decimal("0.50000000"),
+                            "capabilities": {
+                                "embeddings": True,
+                                "context_window_tokens": 100,
+                            },
+                        },
+                    ],
+                )
+
+            await in_transaction(
+                lambda db: grant_dancoin(
+                    db,
+                    account_id=account_id,
+                    reference="embedding-test-grant",
+                    amount=Decimal("10.00"),
+                )
+            )
+
+            handoff = await run_billed_embedding_call(
+                session_factory,
+                provider=provider,
+                account_id=account_id,
+                project_id=project_id,
+                operation_id=operation_id,
+                model_id=model_id,
+                price_version=None,
+                texts=["hello"],
+                period_start=period_start,
+                period_end=period_end,
+            )
+
+            assert events == ["reservation_claimed"]
+            assert provider.calls == 1
+            assert handoff.response == EmbeddingResult(
+                vectors=((0.1,),),
+                input_tokens=7,
+            )
+            assert handoff.usage_record.metric == "embedding_calls"
+            assert handoff.usage_record.input_tokens == 7
+            assert handoff.usage_record.output_tokens == 0
+            assert handoff.usage_record.model_id == model_id
+            assert handoff.usage_record.price_version == 2
+            assert handoff.usage_record.dancoin_cost == Decimal("0.01")
+            assert handoff.settlement is not None
+            assert handoff.settlement.type == "settle"
+            assert handoff.settlement.amount == Decimal("-0.01")
+            assert (
+                await read_one(
+                    select(LlmModel.version).where(
+                        LlmModel.model_id == model_id,
+                        LlmModel.is_active.is_(True),
+                    )
+                )
+                == 2
+            )
+            assert await read_one(
+                select(UsageCounter.value).where(
+                    UsageCounter.project_id == project_id,
+                    UsageCounter.period_start == period_start,
+                    UsageCounter.metric == "embedding_calls",
+                )
+            ) == Decimal("1.000000")
+            settled_reservation = await read_one(
+                select(DancoinReservation).where(DancoinReservation.operation_id == operation_id)
+            )
+            assert settled_reservation.status == "settled"
+
+            denied_operation_id = f"{operation_id}-denied"
+            with pytest.raises(EntitlementAccessError) as access_error:
+                await run_billed_embedding_call(
+                    session_factory,
+                    provider=provider,
+                    account_id=denied_account_id,
+                    project_id=denied_project_id,
+                    operation_id=denied_operation_id,
+                    model_id=model_id,
+                    price_version=None,
+                    texts=["hello"],
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+
+            assert access_error.value.code == "feature_unavailable"
+            assert provider.calls == 1
+            assert await read_one(
+                select(DancoinReservation.id).where(
+                    DancoinReservation.operation_id == denied_operation_id
+                )
+            ) is None
+        finally:
+            try:
+                if engine is not None:
+                    await engine.dispose()
+            finally:
+                try:
+                    if schema_created:
+                        cleanup_engine = create_async_engine(
+                            database_url,
+                            pool_size=1,
+                            max_overflow=0,
+                        )
+                        try:
+                            async with cleanup_engine.begin() as connection:
+                                await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+                        finally:
+                            await cleanup_engine.dispose()
+                finally:
+                    await bootstrap_engine.dispose()
 
     asyncio.run(verify())
