@@ -152,3 +152,46 @@ async def test_knowledge_search_returns_empty_without_active_generation(monkeypa
     )
     assert result == {"chunks": []}
     billed.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_knowledge_search_ignores_non_active_generation(monkeypatch) -> None:
+    monkeypatch.setattr(
+        knowledge_search,
+        "get_active_knowledge_settings",
+        AsyncMock(return_value=SimpleNamespace(active_generation_id="generation-building")),
+    )
+    monkeypatch.setattr(
+        knowledge_search,
+        "get_active_knowledge_generation",
+        AsyncMock(return_value=SimpleNamespace(
+            id="generation-building", model_id="embed-current", status="building"
+        )),
+    )
+    billed = AsyncMock()
+    monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)
+
+    class _VectorStore:
+        async def search_knowledge_points(self, **_kwargs):
+            pytest.fail("No Qdrant call expected for a non-active generation")
+
+    executor = knowledge_search.build_knowledge_search_executor(
+        session_factory=lambda: _Session(),
+        embedding_provider_factory=lambda _model_id: pytest.fail("No provider expected"),
+        vector_store=_VectorStore(),
+        registry=ToolRegistry(),
+    )
+    executor._audit_sink = _Audit()
+    result = await executor.execute(
+        project_id="project-1",
+        session_id="session-1",
+        call=ToolCall(
+            name="knowledge.search",
+            arguments={"query": "boots"},
+            call_id="call-1",
+        ),
+        allowed_names=["knowledge.search"],
+    )
+
+    assert result == {"chunks": []}
+    billed.assert_not_awaited()

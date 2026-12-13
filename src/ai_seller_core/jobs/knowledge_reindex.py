@@ -496,6 +496,7 @@ async def _activate_generation(
                         project_id=project_id,
                         revision=revision,
                         embedding_model_id=current.embedding_model_id,
+                        embedding_model_version=current.embedding_model_version,
                         active_generation_id=generation_id,
                         created_by=requested_by,
                     )
