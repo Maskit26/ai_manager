@@ -34,6 +34,7 @@ class StrictToolArguments(BaseModel):
 class ToolContext:
     project_id: str
     session_id: str
+    call_id: str = ""
 
 
 ToolHandler = Callable[[ToolContext, dict[str, object]], Awaitable[dict[str, object]]]
@@ -229,7 +230,11 @@ class RegisteredToolExecutor:
             validated_arguments = validated.model_dump(mode="json")
             result = await asyncio.wait_for(
                 definition.handler(
-                    ToolContext(project_id=project_id, session_id=session_id),
+                    ToolContext(
+                        project_id=project_id,
+                        session_id=session_id,
+                        call_id=call.call_id,
+                    ),
                     validated_arguments,
                 ),
                 timeout=definition.timeout_seconds,

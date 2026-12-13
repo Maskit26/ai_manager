@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable
+
+from pydantic import Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
+from ai_seller_core.dialog.provider_service import run_billed_embedding_call
+from ai_seller_core.dialog.tool_executor import (
+    DEFAULT_TOOL_REGISTRY,
+    DatabaseToolAuditSink,
+    RegisteredToolExecutor,
+    StrictToolArguments,
+    ToolContext,
+    ToolDefinition,
+    ToolExecutionError,
+    ToolRegistry,
+)
+from ai_seller_core.persistence.catalog_models import KbChunk
+from ai_seller_core.persistence.knowledge_settings_service import (
+    get_active_knowledge_generation,
+    get_active_knowledge_settings,
+)
+from ai_seller_core.persistence.project_deletion import QdrantProjectVectorStore
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
+
+
+class KnowledgeSearchArguments(StrictToolArguments):
+    query: str = Field(min_length=1, max_length=4000)
+    top_k: int = Field(default=5, ge=1, le=5)
+
+
+def build_knowledge_search_executor(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    embedding_provider_factory: Callable[[str], EmbeddingProvider],
+    vector_store: QdrantProjectVectorStore,
+    registry: ToolRegistry | None = None,
+) -> RegisteredToolExecutor:
+    selected_registry = registry or ToolRegistry()
+
+    async def search(
+        context: ToolContext, arguments: dict[str, object]
+    ) -> dict[str, object]:
+        query = arguments["query"]
+        top_k = arguments["top_k"]
+        if not isinstance(query, str) or not isinstance(top_k, int):
+            raise ToolExecutionError("Invalid knowledge search arguments")
+        async with session_factory() as session, session.begin():
+            settings = await get_active_knowledge_settings(
+                session, project_id=context.project_id
+            )
+            if settings is None or settings.active_generation_id is None:
+                return {"chunks": []}
+            generation = await get_active_knowledge_generation(
+                session,
+                project_id=context.project_id,
+                generation_id=settings.active_generation_id,
+            )
+            if generation is None or generation.status != "active":
+                return {"chunks": []}
+            generation_id = generation.id
+            model_id = generation.model_id
+
+        call_key = hashlib.sha256(
+            f"{context.session_id}:{context.call_id}".encode()
+        ).hexdigest()
+        provider = embedding_provider_factory(model_id)
+        billed = await run_billed_embedding_call(
+            session_factory,
+            provider=provider,
+            account_id=None,
+            project_id=context.project_id,
+            operation_id=f"knowledge-search:{call_key}",
+            model_id=model_id,
+            price_version=None,
+            texts=[query],
+        )
+        query_vector = billed.response.vectors[0]
+        ranked_points = await vector_store.search_knowledge_points(
+            project_id=context.project_id,
+            generation_id=generation_id,
+            vector=list(query_vector),
+            limit=top_k,
+        )
+        if not ranked_points:
+            return {"chunks": []}
+
+        point_ids = [point_id for point_id, _ in ranked_points]
+        async with session_factory() as session, session.begin():
+            chunks = (
+                await session.scalars(
+                    select(KbChunk).where(
+                        KbChunk.project_id == context.project_id,
+                        KbChunk.generation_id == generation_id,
+                        KbChunk.id.in_(point_ids),
+                    )
+                )
+            ).all()
+        by_id = {chunk.id: chunk for chunk in chunks}
+        results: list[dict[str, object]] = []
+        for point_id, score in ranked_points:
+            chunk = by_id.get(point_id)
+            if chunk is None:
+                continue
+            content = redact_sensitive_data(chunk.content, mask_personal_data=True)
+            results.append(
+                {
+                    "content": content[:1200] if isinstance(content, str) else "",
+                    "document_id": chunk.document_id,
+                    "chunk_index": chunk.chunk_index,
+                    "score": score,
+                }
+            )
+        return {"chunks": results}
+
+    definition = ToolDefinition(
+        name="knowledge.search",
+        description="Search the active knowledge generation for relevant text chunks.",
+        arguments_model=KnowledgeSearchArguments,
+        handler=search,
+        timeout_seconds=30,
+        max_result_bytes=32_768,
+    )
+    selected_registry.register(definition)
+    return RegisteredToolExecutor(
+        selected_registry,
+        audit_sink=DatabaseToolAuditSink(session_factory),
+    )
+
+
+async def _unconfigured_search(
+    _context: ToolContext, _arguments: dict[str, object]
+) -> dict[str, object]:
+    raise ToolExecutionError("Knowledge search runtime is not configured")
+
+
+DEFAULT_TOOL_REGISTRY.register(
+    ToolDefinition(
+        name="knowledge.search",
+        description="Search the active knowledge generation for relevant text chunks.",
+        arguments_model=KnowledgeSearchArguments,
+        handler=_unconfigured_search,
+        timeout_seconds=30,
+        max_result_bytes=32_768,
+    )
+)

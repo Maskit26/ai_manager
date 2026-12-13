@@ -89,3 +89,56 @@ async def test_qdrant_rejects_points_from_another_generation() -> None:
                     }
                 ],
             )
+
+
+@pytest.mark.anyio
+async def test_qdrant_search_filters_project_generation_and_chunk_type() -> None:
+    def handler(request) -> Response:
+        assert request.method == "POST"
+        assert request.url.path.endswith("/collections/knowledge/points/search")
+        body = json.loads(request.content)
+        assert body["filter"]["must"] == [
+            {"key": "project_id", "match": {"value": "project-1"}},
+            {"key": "generation_id", "match": {"value": "generation-1"}},
+            {"key": "object_type", "match": {"value": "kb_chunk"}},
+        ]
+        assert body["vector"] == [0.1, 0.2]
+        assert body["limit"] == 2
+        return Response(
+            200,
+            json={"result": [{"id": "chunk-1", "score": 0.9}]},
+        )
+
+    async with AsyncClient(transport=MockTransport(handler)) as client:
+        store = QdrantProjectVectorStore(
+            client,
+            qdrant_url="https://qdrant.example",
+            collection_name="knowledge",
+        )
+        assert await store.search_knowledge_points(
+            project_id="project-1",
+            generation_id="generation-1",
+            vector=[0.1, 0.2],
+            limit=2,
+        ) == [("chunk-1", 0.9)]
+
+
+@pytest.mark.anyio
+async def test_qdrant_search_rejects_unbounded_limit() -> None:
+    async with AsyncClient(
+        transport=MockTransport(
+            lambda request: pytest.fail(f"Unexpected Qdrant request: {request.url}")
+        )
+    ) as client:
+        store = QdrantProjectVectorStore(
+            client,
+            qdrant_url="https://qdrant.example",
+            collection_name="knowledge",
+        )
+        with pytest.raises(ValueError, match="limit or vector"):
+            await store.search_knowledge_points(
+                project_id="project-1",
+                generation_id="generation-1",
+                vector=[0.1],
+                limit=6,
+            )

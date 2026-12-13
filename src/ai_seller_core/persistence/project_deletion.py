@@ -150,6 +150,44 @@ class QdrantProjectVectorStore:
                 "Qdrant did not confirm generation point deletion"
             )
 
+    async def search_knowledge_points(
+        self,
+        *,
+        project_id: str,
+        generation_id: str,
+        vector: list[float],
+        limit: int,
+    ) -> list[tuple[str, float]]:
+        if not 1 <= limit <= 5 or not vector:
+            raise ValueError("Knowledge search limit or vector is invalid")
+        response = await self.client.post(
+            f"{self.base_url}/collections/{self.collection_name}/points/search",
+            headers=self.headers,
+            json={
+                "vector": vector,
+                "limit": limit,
+                "with_payload": False,
+                "with_vector": False,
+                "filter": {
+                    "must": [
+                        {"key": "project_id", "match": {"value": project_id}},
+                        {"key": "generation_id", "match": {"value": generation_id}},
+                        {"key": "object_type", "match": {"value": "kb_chunk"}},
+                    ]
+                },
+            },
+        )
+        try:
+            response.raise_for_status()
+            points = response.json()["result"]
+            return [
+                (str(point["id"]), float(point["score"]))
+                for point in points
+                if isinstance(point, dict) and "id" in point and "score" in point
+            ]
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            raise ProjectVectorIndexError("Qdrant knowledge search failed") from error
+
 
 async def archive_project(
     session: AsyncSession,

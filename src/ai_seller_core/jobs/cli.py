@@ -26,6 +26,7 @@ def build_handlers(
     llm_api_client: httpx.AsyncClient,
 ) -> dict[str, JobHandler]:
     from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
+    from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
     from ai_seller_core.dialog.llm_node_executor import (
         LLMNodeExecutionError,
         ProviderLLMNodeExecutor,
@@ -43,6 +44,7 @@ def build_handlers(
         else None
     )
     circuit_breakers: dict[str, CircuitBreaker] = {}
+    knowledge_search_executor_factory = None
 
     def _llm_node_executor_factory(
         release_snapshot: dict[str, object],
@@ -111,6 +113,11 @@ def build_handlers(
             model_price_versions=raw_price_versions,
             legacy_unpinned_prices="model_price_versions" not in release_snapshot,
             model_settings=generation_settings,
+            tools=(
+                knowledge_search_executor_factory()
+                if knowledge_search_executor_factory is not None
+                else None
+            ),
         )
 
     def _embedding_provider_factory(model_id: str) -> EmbeddingProvider:
@@ -161,6 +168,13 @@ def build_handlers(
                 else None
             ),
         )
+
+        def knowledge_search_executor_factory():
+            return build_knowledge_search_executor(
+                session_factory=session_factory,
+                embedding_provider_factory=_embedding_provider_factory,
+                vector_store=knowledge_vector_store,
+            )
 
     return build_production_handlers(
         worker_id=worker_id,
