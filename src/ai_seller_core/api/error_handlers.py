@@ -26,6 +26,9 @@ from ai_seller_core.persistence.dialog_settings_service import (
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError
 from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
 from ai_seller_core.persistence.identity_service import IdentityConflictError
+from ai_seller_core.persistence.knowledge_settings_service import (
+    KnowledgeDocumentsRequiredError,
+)
 from ai_seller_core.persistence.membership_service import MembershipError
 from ai_seller_core.persistence.payment_service import (
     BillingCatalogConfigurationError,
@@ -391,6 +394,18 @@ async def handle_agent_config_validation_error(
     )
 
 
+async def handle_knowledge_documents_required_error(
+    request: Request,
+    exc: KnowledgeDocumentsRequiredError,
+) -> JSONResponse:
+    return _error_response(
+        request,
+        status_code=422,
+        code="knowledge_documents_required",
+        message=str(exc),
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, handle_http_error)
     app.add_exception_handler(AgentTestChatApiError, handle_agent_test_chat_error)
@@ -400,6 +415,10 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ActiveMembershipRequired, handle_forbidden_error)
     app.add_exception_handler(AuthorizationError, handle_forbidden_error)
     app.add_exception_handler(EntitlementAccessError, handle_entitlement_access_error)
+    app.add_exception_handler(
+        KnowledgeDocumentsRequiredError,
+        handle_knowledge_documents_required_error,
+    )
     app.add_exception_handler(PaymentWorkflowError, handle_payment_workflow_error)
     app.add_exception_handler(BillingPeriodNotFoundError, handle_billing_period_error)
     app.add_exception_handler(PaymentProviderNotConfiguredError, handle_payment_provider_error)

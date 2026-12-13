@@ -11,6 +11,7 @@ from alembic import command
 from alembic.config import Config
 from pydantic import ValidationError
 from sqlalchemy import delete, func, insert, select, text, update
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -119,7 +120,9 @@ def alembic_config() -> Config:
 
 def test_usage_record_counter_and_settlement_postgresql() -> None:
     try:
-        database_url = Settings().database_url.get_secret_value()
+        database_url = make_url(Settings().database_url.get_secret_value()).set(
+            port=5433
+        ).render_as_string(hide_password=False)
     except ValidationError as error:
         if any(
             item["loc"] == ("database_url",) and item["type"] == "missing"
@@ -896,7 +899,9 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
 
 def test_billed_embedding_call_postgresql() -> None:
     try:
-        database_url = Settings().database_url.get_secret_value()
+        database_url = make_url(Settings().database_url.get_secret_value()).set(
+            port=5433
+        ).render_as_string(hide_password=False)
     except ValidationError as error:
         if any(
             item["loc"] == ("database_url",) and item["type"] == "missing"

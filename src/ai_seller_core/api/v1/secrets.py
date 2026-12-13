@@ -14,7 +14,6 @@ from ai_seller_core.persistence.tenant_secret_service import (
     upsert_tenant_secret,
 )
 
-
 router = APIRouter()
 
 

@@ -24,6 +24,10 @@ class EmbeddingModelUnavailableError(ValueError):
         self.model_id = model_id
 
 
+class KnowledgeDocumentsRequiredError(ValueError):
+    pass
+
+
 def _require_transaction(session: AsyncSession) -> None:
     if not session.in_transaction():
         raise RuntimeError("Knowledge settings operations require an active transaction")

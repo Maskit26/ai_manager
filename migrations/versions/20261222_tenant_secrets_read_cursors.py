@@ -6,9 +6,8 @@ Revises: 20261221_test_chat_events
 
 from uuid import uuid4
 
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = "20261222_tenant_secrets_cursor"
 down_revision = "20261221_test_chat_events"

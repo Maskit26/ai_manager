@@ -1,0 +1,534 @@
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
+from ai_seller_core.dialog.provider_errors import LLMProviderCallError
+from ai_seller_core.dialog.provider_service import run_billed_embedding_call
+from ai_seller_core.persistence.billing_models import LlmModel
+from ai_seller_core.persistence.catalog_models import (
+    KbChunk,
+    KbDocument,
+    KnowledgeGeneration,
+    ProjectKnowledgeSettings,
+)
+from ai_seller_core.persistence.knowledge_chunking import split_knowledge_text
+from ai_seller_core.persistence.models import AuditLog, Project
+from ai_seller_core.persistence.project_deletion import (
+    ProjectVectorCleanupError,
+    ProjectVectorIndexError,
+    QdrantProjectVectorStore,
+)
+
+_EMBEDDING_BATCH_SIZE = 32
+
+
+class KnowledgeReindexError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def build_knowledge_reindex_handler(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    embedding_provider_factory: Callable[[str], EmbeddingProvider] | None,
+    vector_store: QdrantProjectVectorStore | None,
+) -> Callable[[dict[str, Any]], Any]:
+    async def handle(payload: dict[str, Any]) -> None:
+        project_id = str(payload["project_id"])
+        generation_id = str(payload["generation_id"])
+        requested_by = str(payload["requested_by"])
+
+        if vector_store is None:
+            await _fail_generation(
+                session_factory,
+                project_id=project_id,
+                generation_id=generation_id,
+                error_code="vector_store_unavailable",
+                vector_store=None,
+            )
+            return
+        if embedding_provider_factory is None:
+            await _fail_generation(
+                session_factory,
+                project_id=project_id,
+                generation_id=generation_id,
+                error_code="embedding_provider_unavailable",
+                vector_store=vector_store,
+            )
+            return
+
+        async with session_factory() as session:
+            async with session.begin():
+                generation = await session.scalar(
+                    select(KnowledgeGeneration)
+                    .where(
+                        KnowledgeGeneration.project_id == project_id,
+                        KnowledgeGeneration.id == generation_id,
+                    )
+                    .with_for_update()
+                )
+                if generation is None or generation.status != "building":
+                    return
+
+                settings = await session.scalar(
+                    select(ProjectKnowledgeSettings)
+                    .where(ProjectKnowledgeSettings.project_id == project_id)
+                    .order_by(ProjectKnowledgeSettings.revision.desc())
+                    .limit(1)
+                )
+                if (
+                    settings is None
+                    or settings.embedding_model_id != generation.model_id
+                ):
+                    generation.status = "failed"
+                    generation.error_code = "project_model_changed"
+                    generation.completed_at = datetime.now(UTC)
+                    return
+
+                model = await session.scalar(
+                    select(LlmModel).where(
+                        LlmModel.model_id == generation.model_id,
+                        LlmModel.version == generation.model_version,
+                        LlmModel.is_active.is_(True),
+                    )
+                )
+                if model is None or model.capabilities.get("embeddings") is not True:
+                    generation.status = "failed"
+                    generation.error_code = "embedding_model_unavailable"
+                    generation.completed_at = datetime.now(UTC)
+                    return
+
+                documents = list(
+                    (
+                        await session.scalars(
+                            select(KbDocument)
+                            .where(
+                                KbDocument.project_id == project_id,
+                                KbDocument.status == "active",
+                                KbDocument.content.is_not(None),
+                            )
+                            .order_by(KbDocument.id)
+                        )
+                    ).all()
+                )
+                chunks = [
+                    (document.id, index, content)
+                    for document in documents
+                    for index, content in enumerate(
+                        split_knowledge_text(document.content or "")
+                    )
+                ]
+                if not chunks:
+                    generation.status = "failed"
+                    generation.error_code = "knowledge_documents_required"
+                    generation.completed_at = datetime.now(UTC)
+                    return
+
+                generation.total_chunks = len(chunks)
+                indexed_chunks = generation.indexed_chunks
+                model_id = generation.model_id
+                model_version = generation.model_version
+                dimension = generation.dimension
+                if generation.cancel_requested:
+                    should_cancel = True
+                else:
+                    should_cancel = False
+
+        if should_cancel:
+            await _cancel_generation(
+                session_factory,
+                project_id=project_id,
+                generation_id=generation_id,
+                vector_store=vector_store,
+            )
+            return
+
+        provider = embedding_provider_factory(model_id)
+        batches = [
+            chunks[index : index + _EMBEDDING_BATCH_SIZE]
+            for index in range(indexed_chunks, len(chunks), _EMBEDDING_BATCH_SIZE)
+        ]
+        for batch_index, batch in enumerate(batches, start=indexed_chunks // _EMBEDDING_BATCH_SIZE):
+            work_state = await _reindex_work_state(
+                session_factory,
+                project_id=project_id,
+                generation_id=generation_id,
+            )
+            if work_state == "cancel":
+                await _cancel_generation(
+                    session_factory,
+                    project_id=project_id,
+                    generation_id=generation_id,
+                    vector_store=vector_store,
+                )
+                return
+            if work_state != "building":
+                return
+
+            operation_id = f"knowledge-reindex:{generation_id}:{batch_index}"
+            try:
+                billed = await run_billed_embedding_call(
+                    session_factory,
+                    provider=provider,
+                    account_id=None,
+                    project_id=project_id,
+                    operation_id=operation_id,
+                    model_id=model_id,
+                    price_version=model_version,
+                    texts=[content for _, _, content in batch],
+                )
+                vectors = billed.response.vectors
+                batch_dimension = _validate_vectors(vectors, len(batch))
+                if dimension is not None and batch_dimension != dimension:
+                    raise KnowledgeReindexError("embedding_dimension_changed")
+                dimension = batch_dimension
+
+                points: list[dict[str, object]] = []
+                new_chunks: list[KbChunk] = []
+                for (document_id, chunk_index, content), vector in zip(
+                    batch, vectors, strict=True
+                ):
+                    chunk_id = str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            f"knowledge:{project_id}:{generation_id}:{document_id}:{chunk_index}",
+                        )
+                    )
+                    vector_id = chunk_id
+                    points.append(
+                        {
+                            "id": vector_id,
+                            "vector": list(vector),
+                            "payload": {
+                                "project_id": project_id,
+                                "generation_id": generation_id,
+                                "document_id": document_id,
+                                "chunk_id": chunk_id,
+                                "chunk_index": chunk_index,
+                                "object_type": "kb_chunk",
+                            },
+                        }
+                    )
+                    new_chunks.append(
+                        KbChunk(
+                            id=chunk_id,
+                            project_id=project_id,
+                            document_id=document_id,
+                            generation_id=generation_id,
+                            chunk_index=chunk_index,
+                            content=content,
+                            vector_id=vector_id,
+                        )
+                    )
+
+                await vector_store.upsert_knowledge_points(
+                    project_id=project_id,
+                    generation_id=generation_id,
+                    points=points,
+                )
+                async with session_factory() as session:
+                    async with session.begin():
+                        generation = await session.scalar(
+                            select(KnowledgeGeneration)
+                            .where(
+                                KnowledgeGeneration.project_id == project_id,
+                                KnowledgeGeneration.id == generation_id,
+                            )
+                            .with_for_update()
+                        )
+                        if generation is None or generation.status != "building":
+                            return
+                        generation.dimension = dimension
+                        generation.indexed_chunks += len(new_chunks)
+                        session.add_all(new_chunks)
+            except (LLMProviderCallError, KnowledgeReindexError, ProjectVectorIndexError) as error:
+                await _fail_generation(
+                    session_factory,
+                    project_id=project_id,
+                    generation_id=generation_id,
+                    error_code=(
+                        error.code if isinstance(error, KnowledgeReindexError) else
+                        "embedding_call_failed" if isinstance(error, LLMProviderCallError) else
+                        "vector_upsert_failed"
+                    ),
+                    vector_store=vector_store,
+                )
+                return
+
+        await _activate_generation(
+            session_factory,
+            project_id=project_id,
+            generation_id=generation_id,
+            requested_by=requested_by,
+            vector_store=vector_store,
+        )
+
+    return handle
+
+
+def _validate_vectors(vectors: tuple[tuple[float, ...], ...], expected: int) -> int:
+    if len(vectors) != expected or not vectors:
+        raise KnowledgeReindexError("embedding_result_count_mismatch")
+    dimension = len(vectors[0])
+    if dimension <= 0 or any(
+        len(vector) != dimension
+        or any(not math.isfinite(value) for value in vector)
+        for vector in vectors
+    ):
+        raise KnowledgeReindexError("embedding_dimension_invalid")
+    return dimension
+
+
+async def _reindex_work_state(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    project_id: str,
+    generation_id: str,
+) -> str:
+    async with session_factory() as session:
+        generation = await session.scalar(
+            select(KnowledgeGeneration).where(
+                KnowledgeGeneration.project_id == project_id,
+                KnowledgeGeneration.id == generation_id,
+            )
+        )
+        if generation is None:
+            return "missing"
+        if generation.status != "building":
+            return generation.status
+        if generation.cancel_requested:
+            return "cancel"
+        return "building"
+
+
+async def _fail_generation(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    project_id: str,
+    generation_id: str,
+    error_code: str,
+    vector_store: QdrantProjectVectorStore | None,
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            generation = await session.scalar(
+                select(KnowledgeGeneration)
+                .where(
+                    KnowledgeGeneration.project_id == project_id,
+                    KnowledgeGeneration.id == generation_id,
+                )
+                .with_for_update()
+            )
+            if generation is None or generation.status != "building":
+                return
+            await session.execute(
+                delete(KbChunk).where(
+                    KbChunk.project_id == project_id,
+                    KbChunk.generation_id == generation_id,
+                )
+            )
+            generation.status = "failed"
+            generation.error_code = error_code
+            generation.completed_at = datetime.now(UTC)
+
+    if vector_store is not None:
+        try:
+            await vector_store.delete_generation_points(
+                project_id=project_id,
+                generation_id=generation_id,
+            )
+        except ProjectVectorCleanupError:
+            async with session_factory() as session:
+                async with session.begin():
+                    generation = await session.scalar(
+                        select(KnowledgeGeneration)
+                        .where(
+                            KnowledgeGeneration.project_id == project_id,
+                            KnowledgeGeneration.id == generation_id,
+                        )
+                        .with_for_update()
+                    )
+                    if generation is not None and generation.status == "failed":
+                        generation.error_code = "generation_cleanup_failed"
+
+
+async def _cancel_generation(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    project_id: str,
+    generation_id: str,
+    vector_store: QdrantProjectVectorStore,
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            generation = await session.scalar(
+                select(KnowledgeGeneration)
+                .where(
+                    KnowledgeGeneration.project_id == project_id,
+                    KnowledgeGeneration.id == generation_id,
+                )
+                .with_for_update()
+            )
+            if generation is None or generation.status != "building":
+                return
+            await session.execute(
+                delete(KbChunk).where(
+                    KbChunk.project_id == project_id,
+                    KbChunk.generation_id == generation_id,
+                )
+            )
+            generation.status = "cancelled"
+            generation.completed_at = datetime.now(UTC)
+
+    try:
+        await vector_store.delete_generation_points(
+            project_id=project_id,
+            generation_id=generation_id,
+        )
+    except ProjectVectorCleanupError:
+        async with session_factory() as session:
+            async with session.begin():
+                generation = await session.scalar(
+                    select(KnowledgeGeneration)
+                    .where(
+                        KnowledgeGeneration.project_id == project_id,
+                        KnowledgeGeneration.id == generation_id,
+                    )
+                    .with_for_update()
+                )
+                if generation is not None and generation.status == "cancelled":
+                    generation.error_code = "generation_cleanup_failed"
+
+
+async def _activate_generation(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    project_id: str,
+    generation_id: str,
+    requested_by: str,
+    vector_store: QdrantProjectVectorStore,
+) -> None:
+    cleanup = False
+    async with session_factory() as session:
+        async with session.begin():
+            await session.scalar(
+                select(Project.id).where(Project.id == project_id).with_for_update()
+            )
+            generation = await session.scalar(
+                select(KnowledgeGeneration)
+                .where(
+                    KnowledgeGeneration.project_id == project_id,
+                    KnowledgeGeneration.id == generation_id,
+                )
+                .with_for_update()
+            )
+            current = await session.scalar(
+                select(ProjectKnowledgeSettings)
+                .where(ProjectKnowledgeSettings.project_id == project_id)
+                .order_by(ProjectKnowledgeSettings.revision.desc())
+                .limit(1)
+                .with_for_update()
+            )
+            chunk_count = await session.scalar(
+                select(func.count(KbChunk.id)).where(
+                    KbChunk.project_id == project_id,
+                    KbChunk.generation_id == generation_id,
+                )
+            )
+            if generation is None or generation.status != "building":
+                return
+            if generation.cancel_requested:
+                generation.status = "cancelled"
+                generation.completed_at = datetime.now(UTC)
+                await session.execute(
+                    delete(KbChunk).where(
+                        KbChunk.project_id == project_id,
+                        KbChunk.generation_id == generation_id,
+                    )
+                )
+                cleanup = True
+            elif (
+                current is None
+                or current.embedding_model_id != generation.model_id
+                or generation.dimension is None
+                or generation.indexed_chunks != generation.total_chunks
+                or generation.indexed_chunks != chunk_count
+            ):
+                generation.status = "failed"
+                generation.error_code = "generation_validation_failed"
+                generation.completed_at = datetime.now(UTC)
+                await session.execute(
+                    delete(KbChunk).where(
+                        KbChunk.project_id == project_id,
+                        KbChunk.generation_id == generation_id,
+                    )
+                )
+                cleanup = True
+            else:
+                old_generation = None
+                if current.active_generation_id is not None:
+                    old_generation = await session.scalar(
+                        select(KnowledgeGeneration)
+                        .where(
+                            KnowledgeGeneration.project_id == project_id,
+                            KnowledgeGeneration.id == current.active_generation_id,
+                        )
+                        .with_for_update()
+                    )
+                if old_generation is not None:
+                    old_generation.status = "retired"
+                    await session.flush()
+
+                generation.status = "active"
+                generation.completed_at = datetime.now(UTC)
+                revision = current.revision + 1
+                session.add(
+                    ProjectKnowledgeSettings(
+                        project_id=project_id,
+                        revision=revision,
+                        embedding_model_id=current.embedding_model_id,
+                        active_generation_id=generation_id,
+                        created_by=requested_by,
+                    )
+                )
+                project = await session.get(Project, project_id)
+                if project is not None:
+                    session.add(
+                        AuditLog(
+                            account_id=project.account_id,
+                            project_id=project_id,
+                            actor_id=requested_by,
+                            action="project.knowledge_settings.updated",
+                            entity_type="project_knowledge_settings",
+                            entity_id=project_id,
+                            diff={"revision": str(revision)},
+                        )
+                    )
+    if cleanup:
+        try:
+            await vector_store.delete_generation_points(
+                project_id=project_id,
+                generation_id=generation_id,
+            )
+        except ProjectVectorCleanupError:
+            async with session_factory() as session:
+                async with session.begin():
+                    generation = await session.scalar(
+                        select(KnowledgeGeneration)
+                        .where(
+                            KnowledgeGeneration.project_id == project_id,
+                            KnowledgeGeneration.id == generation_id,
+                        )
+                        .with_for_update()
+                    )
+                    if generation is not None:
+                        generation.error_code = "generation_cleanup_failed"

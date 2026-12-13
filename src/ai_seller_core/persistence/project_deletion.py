@@ -24,6 +24,10 @@ class ProjectVectorCleanupError(RuntimeError):
     pass
 
 
+class ProjectVectorIndexError(RuntimeError):
+    pass
+
+
 class ProjectVectorStore(Protocol):
     async def delete_project_points(self, project_id: str) -> None: ...
 
@@ -75,6 +79,76 @@ class QdrantProjectVectorStore:
                 ) from error
             if status != "completed":
                 raise ProjectVectorCleanupError("Qdrant did not confirm project point deletion")
+
+    async def upsert_knowledge_points(
+        self,
+        *,
+        project_id: str,
+        generation_id: str,
+        points: list[dict[str, object]],
+    ) -> None:
+        for point in points:
+            payload = point.get("payload")
+            if not isinstance(payload, dict) or (
+                payload.get("project_id") != project_id
+                or payload.get("generation_id") != generation_id
+                or payload.get("object_type") != "kb_chunk"
+            ):
+                raise ValueError("Knowledge vector payload is outside the target generation")
+
+        response = await self.client.put(
+            f"{self.base_url}/collections/{self.collection_name}/points?wait=true",
+            headers=self.headers,
+            json={"points": points},
+        )
+        try:
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise ProjectVectorIndexError("Qdrant rejected knowledge point upsert") from error
+        try:
+            status = response.json()["result"]["status"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ProjectVectorIndexError(
+                "Qdrant returned an invalid point upsert response"
+            ) from error
+        if status != "completed":
+            raise ProjectVectorIndexError("Qdrant did not confirm knowledge point upsert")
+
+    async def delete_generation_points(
+        self,
+        *,
+        project_id: str,
+        generation_id: str,
+    ) -> None:
+        response = await self.client.post(
+            f"{self.base_url}/collections/{self.collection_name}/points/delete?wait=true",
+            headers=self.headers,
+            json={
+                "filter": {
+                    "must": [
+                        {"key": "project_id", "match": {"value": project_id}},
+                        {"key": "generation_id", "match": {"value": generation_id}},
+                        {"key": "object_type", "match": {"value": "kb_chunk"}},
+                    ]
+                }
+            },
+        )
+        try:
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise ProjectVectorCleanupError(
+                "Qdrant rejected generation point deletion"
+            ) from error
+        try:
+            status = response.json()["result"]["status"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ProjectVectorCleanupError(
+                "Qdrant returned an invalid generation deletion response"
+            ) from error
+        if status != "completed":
+            raise ProjectVectorCleanupError(
+                "Qdrant did not confirm generation point deletion"
+            )
 
 
 async def archive_project(

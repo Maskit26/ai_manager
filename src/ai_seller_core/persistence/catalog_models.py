@@ -415,11 +415,11 @@ class KnowledgeGeneration(Base):
             name="ck_knowledge_generations_model_version_positive",
         ),
         CheckConstraint(
-            "dimension > 0",
+            "dimension IS NULL OR dimension > 0",
             name="ck_knowledge_generations_dimension_positive",
         ),
         CheckConstraint(
-            "status IN ('building', 'active', 'failed', 'retired')",
+            "status IN ('building', 'active', 'failed', 'retired', 'cancelled')",
             name="ck_knowledge_generations_status",
         ),
         ForeignKeyConstraint(
@@ -435,11 +435,22 @@ class KnowledgeGeneration(Base):
     project_id: Mapped[str] = mapped_column(String(100), nullable=False)
     model_id: Mapped[str] = mapped_column(String(255), nullable=False)
     model_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    dimension: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
+    total_chunks: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    indexed_chunks: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    cancel_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    error_code: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ProjectKnowledgeSettings(Base):

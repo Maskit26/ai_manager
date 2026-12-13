@@ -26,8 +26,10 @@ from ai_seller_core.jobs.escalation_offer_handler import (
     build_escalation_offer_handler,
 )
 from ai_seller_core.jobs.inbox_handler import build_inbound_event_handler
+from ai_seller_core.jobs.knowledge_reindex import build_knowledge_reindex_handler
 from ai_seller_core.jobs.max_sender import MaxChannelSender
 from ai_seller_core.jobs.worker import JobHandler
+from ai_seller_core.persistence.project_deletion import QdrantProjectVectorStore
 
 
 def build_production_handlers(
@@ -41,6 +43,7 @@ def build_production_handlers(
         [dict[str, object]], LLMNodeExecutor
     ] | None = None,
     embedding_provider_factory: Callable[[str], EmbeddingProvider] | None = None,
+    knowledge_vector_store: QdrantProjectVectorStore | None = None,
 ) -> dict[str, JobHandler]:
     def _scenario_runtime(
         _project_id: str,
@@ -123,6 +126,11 @@ def build_production_handlers(
                 }
             ),
             session_factory=session_factory,
+        ),
+        "reindex_knowledge": build_knowledge_reindex_handler(
+            session_factory=session_factory,
+            embedding_provider_factory=embedding_provider_factory,
+            vector_store=knowledge_vector_store,
         ),
     }
 

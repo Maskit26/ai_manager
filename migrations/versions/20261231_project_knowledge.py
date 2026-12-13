@@ -4,9 +4,8 @@ Revision ID: 20261231_knowledge
 Revises: 20261230_zero_dancoin
 """
 
-from alembic import op
 import sqlalchemy as sa
-
+from alembic import op
 
 revision = "20261231_knowledge"
 down_revision = "20261230_zero_dancoin"

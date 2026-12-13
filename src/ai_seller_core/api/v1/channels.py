@@ -52,6 +52,7 @@ from ai_seller_core.persistence.tenant_secret_service import (
     upsert_tenant_secret,
 )
 
+
 class ChannelListItem(BaseModel):
     project_id: str
     channel_id: str
