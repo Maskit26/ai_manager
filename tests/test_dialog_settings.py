@@ -29,6 +29,14 @@ def test_default_dialog_settings_are_valid() -> None:
     ]
 
 
+def test_dialog_settings_reject_agent_prompt_field() -> None:
+    invalid_settings = deepcopy(DEFAULT_DIALOG_SETTINGS)
+    invalid_settings["prompt"] = "Agent prompt belongs to the Agent config"
+
+    with pytest.raises(ValidationError):
+        DialogSettingsV1.model_validate(invalid_settings)
+
+
 def test_dialog_settings_reject_invalid_conditional_fields() -> None:
     invalid_settings = deepcopy(DEFAULT_DIALOG_SETTINGS)
     invalid_settings["outbound_splitting"]["split_mode"] = "custom_separator"

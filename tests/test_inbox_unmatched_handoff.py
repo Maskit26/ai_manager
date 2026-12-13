@@ -1,14 +1,34 @@
 import asyncio
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from ai_seller_core.dialog.runtime import DialogRuntimeResult
+from ai_seller_core.dialog.settings import DEFAULT_DIALOG_SETTINGS
 from ai_seller_core.jobs import inbox_handler
 
 
 def test_unmatched_scenario_creates_operator_escalation() -> None:
     async def run() -> None:
+        dialog_settings = deepcopy(DEFAULT_DIALOG_SETTINGS)
+        dialog_settings["history"] = {
+            "max_messages": 3,
+            "max_tokens": 10000,
+            "max_age_seconds": 3600,
+        }
+        dialog_settings["outbound_splitting"] = {
+            **dialog_settings["outbound_splitting"],
+            "interrupt_on_customer_message": False,
+        }
+        dialog_settings["inbound_buffer"] = {
+            **dialog_settings["inbound_buffer"],
+            "enabled": False,
+        }
+        dialog_settings["schedule"] = {
+            **dialog_settings["schedule"],
+            "enabled": False,
+        }
         event = SimpleNamespace(
             id="event-1",
             project_id="project-1",
@@ -37,7 +57,9 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
         project = SimpleNamespace(account_id="account-1")
 
         first_session = SimpleNamespace(
-            scalar=AsyncMock(side_effect=[event, release, False]),
+            scalar=AsyncMock(
+                side_effect=[event, release, False, False, "UTC", None, None]
+            ),
             get=AsyncMock(),
         )
         second_session = SimpleNamespace(
@@ -70,6 +92,7 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
             sanitizer=sanitizer,
             runtime_for_project=lambda *_: object(),
             lease_seconds=30,
+            history_limit=5,
         )
 
         with (
@@ -90,9 +113,11 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
             ),
             patch.object(
                 inbox_handler,
-                "_load_history",
-                new=AsyncMock(return_value=()),
-            ),
+                "get_active_dialog_settings",
+                new=AsyncMock(return_value=SimpleNamespace(settings=dialog_settings)),
+            ) as get_dialog_settings,
+            patch.object(inbox_handler, "_load_history", new=AsyncMock(return_value=()))
+            as load_history,
             patch.object(
                 inbox_handler,
                 "_respond_with_heartbeat",
@@ -120,6 +145,11 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
         assert handoff.await_args.kwargs["reason"] == "No scenario matched"
         assert handoff.await_args.kwargs["correlation_id"] == "correlation-1"
         assert commit_turn.await_args.args[0] is second_session
+        get_dialog_settings.assert_awaited_once()
+        assert get_dialog_settings.await_args.kwargs["project_id"] == "project-1"
+        load_history.assert_awaited_once()
+        assert load_history.await_args.kwargs["limit"] == 3
+        assert load_history.await_args.kwargs["max_age_seconds"] == 3600
         assert event.status == "processed"
 
     asyncio.run(run())

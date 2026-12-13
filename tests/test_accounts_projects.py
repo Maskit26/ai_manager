@@ -3059,6 +3059,14 @@ def test_agent_release_lifecycle_postgresql() -> None:
 
                     config_v2 = deepcopy(draft_v1)
                     config_v2["scenario_graph"]["groups"][0]["name"] = "Greetings v2"
+                    response = await client.post(
+                        f"/api/v1/projects/{project_id}/agent/draft/validate",
+                        json={"config": config_v2},
+                        headers=tenant_headers,
+                    )
+                    assert response.status_code == 200, response.text
+                    assert response.json()["valid"] is True
+
                     response = await client.patch(
                         f"/api/v1/projects/{project_id}/agent/draft",
                         json={"config": config_v2},
@@ -3222,8 +3230,18 @@ def test_agent_release_lifecycle_postgresql() -> None:
         finally:
             try:
                 if schema_created:
-                    async with engine.begin() as connection:
-                        await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+                    cleanup_engine = create_async_engine(
+                        database_url,
+                        pool_size=1,
+                        max_overflow=0,
+                    )
+                    try:
+                        async with cleanup_engine.begin() as connection:
+                            await connection.execute(
+                                text(f'DROP SCHEMA "{schema}" CASCADE')
+                            )
+                    finally:
+                        await cleanup_engine.dispose()
             finally:
                 await engine.dispose()
 

@@ -447,6 +447,93 @@ async def test_node_model_override_and_agent_default_select_provider() -> None:
 
 
 @pytest.mark.anyio
+async def test_node_model_override_preserves_release_model_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from ai_seller_core.dialog import llm_node_executor
+
+    provider = _Provider(
+        json.dumps(
+            {
+                "stage_complete": True,
+                "outcome": "ready",
+                "response_text": "Done",
+                "extracted_values": {"product_type": "boots"},
+            }
+        )
+    )
+    provider.maximum_output_tokens = 20
+    release_settings = {"temperature": 0.2, "top_p": 0.85}
+    selected_models: list[str] = []
+    captured: dict[str, object] = {}
+
+    async def count_request(
+        *,
+        messages: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        response_format: dict[str, object] | None = None,
+    ) -> int:
+        assert messages
+        assert tools == []
+        assert response_format is None
+        return 10
+
+    provider.count_request = count_request
+
+    def provider_factory(model_id: str) -> _Provider:
+        selected_models.append(model_id)
+        return provider
+
+    async def fake_billed_call(
+        session_factory: object,
+        token_counters: object,
+        **kwargs: object,
+    ) -> SimpleNamespace:
+        captured.update(kwargs)
+        turn = await provider.generate(
+            messages=kwargs["messages"],
+            tools=kwargs["tools"],
+        )
+        return SimpleNamespace(
+            response=turn,
+            usage_record=SimpleNamespace(
+                input_tokens=10,
+                output_tokens=4,
+                dancoin_cost=Decimal("0.05"),
+            ),
+        )
+
+    sentinel = object()
+    monkeypatch.setattr(llm_node_executor, "run_billed_llm_call", fake_billed_call)
+    executor = ProviderLLMNodeExecutor(
+        provider_factory=provider_factory,
+        default_model_id="agent-model",
+        session_factory=sentinel,
+        model_settings=release_settings,
+    )
+    node = next(node for node in _snapshot_model().nodes if node.id == "collect")
+
+    result = await executor.execute(
+        node=node.model_copy(update={"model_id": "node-model"}),
+        scenario_id="recommend",
+        message="I need boots",
+        history=(),
+        variables={},
+        project_currency="RUB",
+        project_id="project",
+        session_id="session",
+        correlation_id="correlation",
+    )
+
+    assert result.response_text == "Done"
+    assert selected_models == ["node-model"]
+    assert captured["model_id"] == "node-model"
+    assert captured["model_settings"] == release_settings
+
+
+@pytest.mark.anyio
 async def test_llm_node_sends_one_system_message_before_history() -> None:
     provider = _Provider(
         json.dumps(
