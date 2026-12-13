@@ -358,15 +358,15 @@ Condition поддерживает `exact`, `partial` и `semantic`. Для `sem
 | `PATCH` | `/api/v1/projects/{project_id}/agent/draft` | Сохранение черновика агента |
 | `POST` | `/api/v1/projects/{project_id}/agent/publish` | Создание release snapshot |
 | `POST` | `/api/v1/projects/{project_id}/agent/rollback` | Переключение active release |
-| `GET` | `/api/v1/scenario-templates` | Список опубликованных общих шаблонов |
-| `GET` | `/api/v1/scenario-templates/{template_id}` | Общий шаблон и опубликованные версии |
+| `GET` | `/api/v1/templates?type={agent|scenario|skill}` | Список опубликованных шаблонов сценариев, скиллов и агентов |
+| `GET` | `/api/v1/templates/{template_id}` | Шаблон сценария, скилла или агента и опубликованные версии |
 | `GET`, `POST` | `/api/v1/projects/{project_id}/scenario-templates` | Список и создание проектных шаблонов |
 | `GET`, `PATCH` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}` | Чтение шаблона проекта и изменение его метаданных |
 | `POST` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}/versions` | Создание версии проектного шаблона |
-| `POST` | `/api/v1/projects/{project_id}/agent/draft/scenario-template-installations` | Установка опубликованной версии в draft агента |
-| `POST` | `/api/v1/platform/scenario-templates` | Создание общего шаблона platform admin |
-| `POST` | `/api/v1/platform/scenario-templates/{template_id}/versions` | Создание версии общего шаблона |
-| `POST` | `/api/v1/platform/scenario-templates/{template_id}/publish` | Публикация общей версии |
+| `POST` | `/api/v1/projects/{project_id}/agent/draft/template-installations` | Установка опубликованной версии в draft агента |
+| `POST` | `/api/v1/platform/templates` | Создание шаблона сценария, скилла или агента администратором платформы |
+| `POST` | `/api/v1/platform/templates/{template_id}/versions` | Создание версии шаблона сценария, скилла или агента |
+| `POST` | `/api/v1/platform/templates/{template_id}/publish` | Публикация шаблона сценария, скилла или агента |
 
 Маршруты используют request-scoped DB-сессию и типизированный `Principal`/scopes. Роли, проверка tenant ownership и операции membership/project/agent остаются в persistence services; DTO проектов не раскрывают `Project.settings`. Список account members ограничен `owner`/`admin`. Onboarding напрямую проверяет `AUTH_EXCHANGE_SERVER_CREDENTIAL` в Bearer-заголовке; отдельный S2S JWT не выпускается. Создание проекта проверяет активную подписку и `max_projects`; изменение настроек проекта и agent draft/release проверяют `configuration` entitlement (активная подписка или configuration grace period). Agent create атомарно проверяет Entitlements Engine и резервирует `agent_slots`; project purge удаляет принадлежащую проекту строку слота.
 

@@ -47,11 +47,6 @@ router = APIRouter(
     tags=["scenario templates"],
     responses=COMMON_ERROR_RESPONSES,
 )
-platform_router = APIRouter(
-    prefix="/platform/scenario-templates",
-    tags=["platform scenario templates"],
-    responses=COMMON_ERROR_RESPONSES,
-)
 catalog_platform_router = APIRouter(
     prefix="/platform/templates",
     tags=["platform templates"],
@@ -103,17 +98,10 @@ async def _execute_platform_write(
 @router.get(
     "/templates",
     response_model=ScenarioTemplateListResponse,
-    summary="Список общих шаблонов",
+    summary="Список шаблонов агентов, сценариев и скиллов",
     description=(
-        "Возвращает опубликованные шаблоны общего каталога, с необязательным фильтром type."
-    ),
-)
-@router.get(
-    "/scenario-templates",
-    response_model=ScenarioTemplateListResponse,
-    summary="Список общих шаблонов",
-    description=(
-        "Возвращает опубликованные версии шаблонов общего каталога для tenant-пользователя."
+        "Возвращает опубликованные шаблоны агентов, сценариев и скиллов с необязательным "
+        "фильтром type."
     ),
 )
 async def list_shared_scenario_templates(
@@ -137,14 +125,11 @@ async def list_shared_scenario_templates(
 @router.get(
     "/templates/{template_id}",
     response_model=ScenarioTemplateDetailResponse,
-    summary="Общий шаблон и опубликованные версии",
-    description="Возвращает метаданные общего шаблона и только опубликованные версии.",
-)
-@router.get(
-    "/scenario-templates/{template_id}",
-    response_model=ScenarioTemplateDetailResponse,
-    summary="Общий шаблон и опубликованные версии",
-    description="Возвращает метаданные общего шаблона и только опубликованные версии.",
+    summary="Получить шаблон агента, сценария или скилла",
+    description=(
+        "Возвращает метаданные шаблона агента, сценария или скилла и только опубликованные "
+        "версии."
+    ),
 )
 async def get_shared_scenario_template(
     template_id: UUID,
@@ -382,17 +367,10 @@ async def publish_project_scenario_template_version(
     "/projects/{project_id}/agent/draft/template-installations",
     response_model=ScenarioTemplateInstallationRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Установить шаблон в draft агента",
-    description="Устанавливает опубликованную типизированную копию шаблона в draft агента.",
-)
-@router.post(
-    "/projects/{project_id}/agent/draft/scenario-template-installations",
-    response_model=ScenarioTemplateInstallationRead,
-    status_code=status.HTTP_201_CREATED,
-    summary="Установить шаблон в draft агента",
+    summary="Установить шаблон агента, сценария или скилла",
     description=(
-        "Устанавливает указанную опубликованную версию как независимую копию в draft "
-        "единственного агента проекта; требуется agents:write и Idempotency-Key."
+        "Устанавливает опубликованный шаблон агента, сценария или скилла в черновик агента "
+        "проекта."
     ),
 )
 async def install_project_scenario_template(
@@ -441,17 +419,11 @@ async def install_project_scenario_template(
     "",
     response_model=ScenarioTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Создать общий шаблон",
-    description="Создаёт шаблон общего каталога; доступен только platform admin.",
-)
-@platform_router.post(
-    "",
-    response_model=ScenarioTemplateRead,
-    status_code=status.HTTP_201_CREATED,
-    summary="Создать общий шаблон",
+    summary="Создать шаблон сценария, скилла или агента",
     description=(
-        "Создаёт шаблон общего каталога; доступен только platform admin "
-        "с настроенным PLATFORM_ADMIN_API_KEY и Idempotency-Key."
+        "Создаёт шаблон сценария, скилла или агента для публикации в общем каталоге. "
+        "Требуются авторизация администратора платформы через PLATFORM_ADMIN_API_KEY "
+        "и Idempotency-Key."
     ),
 )
 async def create_shared_scenario_template(
@@ -484,15 +456,11 @@ async def create_shared_scenario_template(
     "/{template_id}/versions",
     response_model=ScenarioTemplateVersionRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Создать версию общего шаблона",
-    description="Создаёт draft-версию общего шаблона; доступен только platform admin.",
-)
-@platform_router.post(
-    "/{template_id}/versions",
-    response_model=ScenarioTemplateVersionRead,
-    status_code=status.HTTP_201_CREATED,
-    summary="Создать версию общего шаблона",
-    description="Создаёт draft-версию общего шаблона; доступен только platform admin.",
+    summary="Создать версию шаблона сценария, скилла или агента",
+    description=(
+        "Создаёт черновую версию шаблона сценария, скилла или агента; доступно только "
+        "администратору платформы."
+    ),
 )
 async def create_shared_scenario_template_version(
     template_id: UUID,
@@ -528,14 +496,11 @@ async def create_shared_scenario_template_version(
 @catalog_platform_router.post(
     "/{template_id}/publish",
     response_model=ScenarioTemplateVersionRead,
-    summary="Опубликовать версию общего шаблона",
-    description="Публикует draft-версию в общем каталоге; доступен только platform admin.",
-)
-@platform_router.post(
-    "/{template_id}/publish",
-    response_model=ScenarioTemplateVersionRead,
-    summary="Опубликовать версию общего шаблона",
-    description="Публикует draft-версию в общем каталоге; доступен только platform admin.",
+    summary="Опубликовать шаблон сценария, скилла или агента",
+    description=(
+        "Публикует черновую версию шаблона сценария, скилла или агента для общего каталога; "
+        "доступно только администратору платформы."
+    ),
 )
 async def publish_shared_scenario_template_version(
     template_id: UUID,
@@ -566,5 +531,4 @@ async def publish_shared_scenario_template_version(
     return ScenarioTemplateVersionRead.model_validate(response_data)
 
 
-router.include_router(platform_router)
 router.include_router(catalog_platform_router)

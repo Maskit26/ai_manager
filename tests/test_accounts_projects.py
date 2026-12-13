@@ -2662,7 +2662,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     base_url="http://test",
                 ) as client:
                     response = await client.post(
-                        "/api/v1/platform/scenario-templates",
+                        "/api/v1/platform/templates",
                         json={"name": "Lifecycle template"},
                         headers=template_headers,
                     )
@@ -2671,7 +2671,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     created_template = response.json()
 
                     replay = await client.post(
-                        "/api/v1/platform/scenario-templates",
+                        "/api/v1/platform/templates",
                         json={"name": "Lifecycle template"},
                         headers=template_headers,
                     )
@@ -2679,14 +2679,14 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert replay.json() == created_template
 
                     conflict = await client.post(
-                        "/api/v1/platform/scenario-templates",
+                        "/api/v1/platform/templates",
                         json={"name": "Different template body"},
                         headers=template_headers,
                     )
                     assert conflict.status_code == 409, conflict.text
 
                     response = await client.post(
-                        f"/api/v1/platform/scenario-templates/{template_id}/versions",
+                        f"/api/v1/platform/templates/{template_id}/versions",
                         json={"scenario_graph": graph_v1, "kind": "single"},
                         headers={
                             "Authorization": f"Bearer {platform_api_key}",
@@ -2698,7 +2698,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     stored_graph_v1 = response.json()["scenario_graph"]
 
                     response = await client.post(
-                        f"/api/v1/platform/scenario-templates/{template_id}/publish",
+                        f"/api/v1/platform/templates/{template_id}/publish",
                         json={"version": 1},
                         headers={
                             "Authorization": f"Bearer {platform_api_key}",
@@ -2741,7 +2741,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
 
                     response = await client.post(
                         f"/api/v1/projects/{project_id}/agent/draft/"
-                        "scenario-template-installations",
+                        "template-installations",
                         json={"template_id": template_id, "version": 1},
                         headers={
                             **tenant_headers,
@@ -2791,7 +2791,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
 
                     response = await client.post(
                         f"/api/v1/projects/{project_b_id}/agent/draft/"
-                        "scenario-template-installations",
+                        "template-installations",
                         json={"template_id": template_id, "version": 1},
                         headers={
                             **tenant_headers,
@@ -2912,7 +2912,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
 
                     response = await client.post(
                         f"/api/v1/projects/{project_b_id}/agent/draft/"
-                        "scenario-template-installations",
+                        "template-installations",
                         json={"template_id": project_template_id, "version": 1},
                         headers={
                             **tenant_headers,
@@ -3205,7 +3205,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     assert persisted_installations == expected_installations
 
                     response = await client.get(
-                        f"/api/v1/scenario-templates/{template_id}",
+                        f"/api/v1/templates/{template_id}",
                         headers=tenant_headers,
                     )
                     assert response.status_code == 200, response.text

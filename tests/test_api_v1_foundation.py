@@ -454,13 +454,22 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
         "/api/v1/projects/{project_id}/scenario-templates/{template_id}": "patch",
         "/api/v1/projects/{project_id}/scenario-templates/{template_id}/versions": "post",
         "/api/v1/projects/{project_id}/scenario-templates/{template_id}/publish": "post",
-        "/api/v1/projects/{project_id}/agent/draft/scenario-template-installations": "post",
-        "/api/v1/platform/scenario-templates": "post",
-        "/api/v1/platform/scenario-templates/{template_id}/versions": "post",
-        "/api/v1/platform/scenario-templates/{template_id}/publish": "post",
+        "/api/v1/projects/{project_id}/agent/draft/template-installations": "post",
+        "/api/v1/platform/templates": "post",
+        "/api/v1/platform/templates/{template_id}/versions": "post",
+        "/api/v1/platform/templates/{template_id}/publish": "post",
     }
-    assert "/api/v1/scenario-templates" in schema["paths"]
-    assert "/api/v1/scenario-templates/{template_id}" in schema["paths"]
+    assert "/api/v1/templates" in schema["paths"]
+    assert "/api/v1/templates/{template_id}" in schema["paths"]
+    assert "/api/v1/scenario-templates" not in schema["paths"]
+    assert "/api/v1/scenario-templates/{template_id}" not in schema["paths"]
+    assert "/api/v1/platform/scenario-templates" not in schema["paths"]
+    assert "/api/v1/platform/scenario-templates/{template_id}/versions" not in schema["paths"]
+    assert "/api/v1/platform/scenario-templates/{template_id}/publish" not in schema["paths"]
+    assert (
+        "/api/v1/projects/{project_id}/agent/draft/scenario-template-installations"
+        not in schema["paths"]
+    )
     assert "/api/v1/projects/{project_id}/scenario-templates/{template_id}" in schema["paths"]
     for path, method in template_write_operations.items():
         operation = schema["paths"][path][method]
@@ -519,18 +528,18 @@ def test_platform_template_api_key_is_separate_and_required(api_client, monkeypa
             base_url="http://test",
         ) as client:
             no_configured_key = await client.post(
-                "/api/v1/platform/scenario-templates",
+                "/api/v1/platform/templates",
                 json={"name": "Common template"},
                 headers={"Idempotency-Key": "key-unconfigured"},
             )
             app.dependency_overrides[get_settings] = lambda: configured_settings
             unauthenticated = await client.post(
-                "/api/v1/platform/scenario-templates",
+                "/api/v1/platform/templates",
                 json={"name": "Common template"},
                 headers={"Idempotency-Key": "key-no-auth"},
             )
             invalid = await client.post(
-                "/api/v1/platform/scenario-templates",
+                "/api/v1/platform/templates",
                 json={"name": "Common template"},
                 headers={
                     "Authorization": "Bearer invalid-platform-key",
@@ -538,7 +547,7 @@ def test_platform_template_api_key_is_separate_and_required(api_client, monkeypa
                 },
             )
             valid = await client.post(
-                "/api/v1/platform/scenario-templates",
+                "/api/v1/platform/templates",
                 json={"name": "Common template"},
                 headers={
                     "Authorization": f"Bearer {platform_key}",

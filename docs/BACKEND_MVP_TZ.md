@@ -859,18 +859,15 @@ API управления (изменение конфигурации, наст�
    | `POST` | `/api/v1/projects/{project_id}/agent/draft/validate` | Валидация draft и сценария до публикации |
    | `POST` | `/api/v1/projects/{project_id}/agent/publish` | Публикация immutable release |
    | `POST` | `/api/v1/projects/{project_id}/agent/rollback` | Откат для новых диалогов |
-   | `GET` | `/api/v1/templates?type={agent|scenario|skill}` | Список опубликованных общих шаблонов; `type` необязателен |
-   | `GET` | `/api/v1/templates/{template_id}` | Метаданные и опубликованные версии общего шаблона любого типа |
+   | `GET` | `/api/v1/templates?type={agent|scenario|skill}` | Список опубликованных шаблонов сценариев, скиллов и агентов; `type` необязателен |
+   | `GET` | `/api/v1/templates/{template_id}` | Метаданные и опубликованные версии шаблона сценария, скилла или агента |
    | `POST` | `/api/v1/projects/{project_id}/agent/draft/template-installations` | Установка опубликованной версии шаблона в draft агента; поведение зависит от типа |
-   | `GET` | `/api/v1/scenario-templates...` | Совместимые маршруты общего каталога сценариев |
-   | `POST` | `/api/v1/projects/{project_id}/agent/draft/scenario-template-installations` | Совместимый маршрут установки шаблона сценария |
    | `GET`, `POST` | `/api/v1/projects/{project_id}/scenario-templates` | Список и создание приватных шаблонов проекта |
    | `GET`, `PATCH` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}` | Чтение и изменение draft приватного шаблона проекта |
    | `POST` | `/api/v1/projects/{project_id}/scenario-templates/{template_id}/versions` | Создание новой неизменяемой версии приватного шаблона |
-   | `POST` | `/api/v1/platform/templates` | Создание общего шаблона типа `agent`, `scenario` или `skill` администратором платформы |
-   | `POST` | `/api/v1/platform/templates/{template_id}/versions` | Создание версии общего шаблона администратором платформы |
-   | `POST` | `/api/v1/platform/templates/{template_id}/publish` | Публикация версии в общем каталоге |
-   | `POST` | `/api/v1/platform/scenario-templates...` | Совместимые маршруты управления общими шаблонами сценариев |
+   | `POST` | `/api/v1/platform/templates` | Создание шаблона сценария, скилла или агента администратором платформы |
+   | `POST` | `/api/v1/platform/templates/{template_id}/versions` | Создание версии шаблона сценария, скилла или агента |
+   | `POST` | `/api/v1/platform/templates/{template_id}/publish` | Публикация шаблона сценария, скилла или агента |
    | `GET` | `/api/v1/projects/{project_id}/channels` | Список каналов проекта без credentials |
    | `GET`, `PUT` | `/api/v1/projects/{project_id}/secrets` | Просмотр metadata секретов и зашифрованная запись/обновление значений; plaintext не возвращается |
    | `POST` | `/api/v1/projects/{project_id}/channels/connect` | Provider-neutral connect endpoint; фактически поддерживается только `provider=max` |
