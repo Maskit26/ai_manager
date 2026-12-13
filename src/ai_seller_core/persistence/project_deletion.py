@@ -14,6 +14,7 @@ from ai_seller_core.persistence.models import AuditLog, Project, ProjectDeletion
 
 logger = logging.getLogger(__name__)
 PROJECT_VECTOR_OBJECT_TYPES: Sequence[str] = ("kb_chunk", "product")
+PROJECT_PURGE_RETAINED_TABLES = frozenset({"usage_records"})
 
 
 class ProjectNotFoundError(LookupError):
@@ -347,6 +348,8 @@ async def _retention_elapsed(
     activity_sources = (
         ("projects", "id", ("created_at", "updated_at")),
         ("agent_drafts", "project_id", ("updated_at",)),
+        ("agent_release_runtime_projections", "project_id", ("created_at", "updated_at")),
+        ("agent_test_sessions", "project_id", ("last_activity_at",)),
         ("agent_releases", "project_id", ("created_at",)),
         ("agent_slots", "project_id", ("updated_at",)),
         ("agents", "project_id", ("created_at", "updated_at")),
@@ -357,10 +360,15 @@ async def _retention_elapsed(
         ("catalog_sources", "project_id", ("updated_at",)),
         ("channels", "project_id", ("created_at", "updated_at")),
         ("chat_messages", "project_id", ("created_at",)),
+        ("dialog_operator_assignments", "project_id", ("updated_at",)),
+        ("dialog_operator_read_cursors", "project_id", ("updated_at",)),
+        ("dialog_variables", "project_id", ("updated_at",)),
         ("customer_identities", "project_id", ("updated_at",)),
         ("customers", "project_id", ("updated_at",)),
         ("dialog_sessions", "project_id", ("updated_at", "last_activity_at")),
         ("domain_events", "project_id", ("occurred_at",)),
+        ("dialog_operator_assignments", "project_id", ("updated_at",)),
+        ("dialog_operator_read_cursors", "project_id", ("updated_at",)),
         ("escalations", "project_id", ("updated_at",)),
         ("inbox", "project_id", ("updated_at",)),
         ("kb_chunks", "project_id", ("created_at",)),
@@ -370,6 +378,18 @@ async def _retention_elapsed(
         ("llm_calls", "project_id", ("created_at",)),
         ("outbox", "project_id", ("updated_at",)),
         ("products", "project_id", ("updated_at",)),
+        ("project_dialog_settings", "project_id", ("created_at",)),
+        ("project_operators", "project_id", ("updated_at",)),
+        ("project_knowledge_settings", "project_id", ("created_at",)),
+        ("scenario_templates", "project_id", ("updated_at",)),
+        ("scenario_template_installations", "project_id", ("installed_at",)),
+        ("usage_records", "project_id", ("created_at",)),
+        ("project_dialog_settings", "project_id", ("created_at",)),
+        ("project_operators", "project_id", ("updated_at",)),
+        ("project_knowledge_settings", "project_id", ("created_at",)),
+        ("knowledge_generations", "project_id", ("created_at",)),
+        ("scenario_templates", "project_id", ("updated_at",)),
+        ("scenario_template_installations", "project_id", ("installed_at",)),
         ("tool_executions", "project_id", ("started_at", "completed_at")),
         ("usage_counters", "project_id", ("updated_at",)),
     )
@@ -396,14 +416,27 @@ async def _delete_project_rows(session: AsyncSession, project_id: str) -> None:
         "usage_counters",
         "tool_executions",
         "escalations",
+        "dialog_operator_assignments",
+        "dialog_operator_read_cursors",
         "outbox",
         "inbox",
+        "scenario_template_installations",
+        "project_operators",
+        "project_dialog_settings",
+        "project_knowledge_settings",
         "lead_items",
         "leads",
         "chat_messages",
+        "dialog_variables",
         "dialog_sessions",
+        "agent_test_sessions",
+        "agent_release_runtime_projections",
+        "scenario_templates",
     )
     params = {"project_id": project_id}
+    # This transaction-local flag is honored only by the immutable-event trigger
+    # for explicit project erasure. Regular application writes remain append-only.
+    await session.execute(text("SET LOCAL app.project_purge_allowed = 'true'"))
     for table in delete_tables:
         await session.execute(
             text(f'DELETE FROM "{table}" WHERE project_id = :project_id'),
@@ -419,14 +452,15 @@ async def _delete_project_rows(session: AsyncSession, project_id: str) -> None:
         "agent_releases",
         "agent_slots",
         "agents",
+        "kb_chunks",
+        "kb_documents",
+        "knowledge_generations",
         "products",
         "catalog_import_errors",
         "catalog_imports",
         "catalog_sources",
         "customer_identities",
         "customers",
-        "kb_chunks",
-        "kb_documents",
         "channels",
         "background_jobs",
     ):
@@ -435,10 +469,22 @@ async def _delete_project_rows(session: AsyncSession, project_id: str) -> None:
             params,
         )
     await _assert_no_project_rows(session, project_id)
-    await session.execute(
-        text("DELETE FROM projects WHERE id = :project_id"),
+    has_billing_usage = await session.scalar(
+        text("SELECT EXISTS (SELECT 1 FROM usage_records WHERE project_id = :project_id)"),
         params,
     )
+    if has_billing_usage:
+        # Usage records are immutable billing facts with an RESTRICT FK to projects.
+        # Keep a minimal archived project anchor after removing operational data.
+        await session.execute(
+            text("UPDATE projects SET settings = '{}'::jsonb WHERE id = :project_id"),
+            params,
+        )
+    else:
+        await session.execute(
+            text("DELETE FROM projects WHERE id = :project_id"),
+            params,
+        )
 
 
 async def _assert_no_project_rows(session: AsyncSession, project_id: str) -> None:
@@ -452,6 +498,8 @@ async def _assert_no_project_rows(session: AsyncSession, project_id: str) -> Non
         )
     ).scalars()
     for table in tables:
+        if table in PROJECT_PURGE_RETAINED_TABLES:
+            continue
         quoted_table = '"' + table.replace('"', '""') + '"'
         remaining = await session.scalar(
             text(f"SELECT count(*) FROM {quoted_table} WHERE project_id = :project_id"),

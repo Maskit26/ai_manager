@@ -37,6 +37,7 @@ async def purge_expired_activity(
     active_project_deletions = select(ProjectDeletionRequest.project_id).where(
         ProjectDeletionRequest.status == "pending"
     )
+    await session.execute(text("SET LOCAL app.activity_retention_allowed = 'true'"))
     events_result = await session.execute(
         delete(DomainEvent)
         .where(

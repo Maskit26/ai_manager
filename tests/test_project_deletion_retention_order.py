@@ -172,5 +172,6 @@ def test_activity_purge_uses_configured_retention_cutoff(monkeypatch):
     result = asyncio.run(retention.purge_expired_activity(Session(), now=now))
 
     assert result == (0, 0, 0)
-    assert len(compiled_parameters) == 3
-    assert all(expected_cutoff in parameters for parameters in compiled_parameters)
+    assert len(compiled_parameters) == 4
+    assert not list(compiled_parameters[0])
+    assert all(expected_cutoff in parameters for parameters in compiled_parameters[1:])

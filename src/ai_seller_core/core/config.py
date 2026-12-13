@@ -38,8 +38,8 @@ class Settings(BaseSettings):
     public_api_base_url: AnyHttpUrl | None = None
     job_poll_interval_seconds: float = 1.0
     job_lease_seconds: int = 60
-    project_deletion_retention_days: int | None = Field(default=None, ge=1)
-    activity_retention_days: int | None = Field(default=None, ge=1)
+    project_deletion_retention_days: int | None = Field(default=30, ge=1)
+    activity_retention_days: int | None = Field(default=30, ge=1)
 
     model_config = SettingsConfigDict(
         env_file=".env",

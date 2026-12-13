@@ -213,3 +213,10 @@ def test_database_url_rejects_empty_placeholder_or_unsupported_urls(
 def test_invalid_profile_is_rejected() -> None:
     with pytest.raises(ValidationError, match="app_env"):
         make_settings(app_env="prod")
+
+
+def test_activity_retention_defaults_to_thirty_days() -> None:
+    settings = make_settings()
+
+    assert settings.activity_retention_days == 30
+    assert settings.project_deletion_retention_days == 30

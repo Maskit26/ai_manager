@@ -35,9 +35,11 @@ from ai_seller_core.persistence.retention import purge_expired_activity
 
 PROJECT_SCOPED_TABLES = (
     "agent_drafts",
+    "agent_release_runtime_projections",
     "agent_releases",
     "agent_slots",
     "agents",
+    "agent_test_sessions",
     "audit_log",
     "background_jobs",
     "catalog_import_errors",
@@ -47,7 +49,10 @@ PROJECT_SCOPED_TABLES = (
     "chat_messages",
     "customer_identities",
     "customers",
+    "dialog_operator_assignments",
+    "dialog_operator_read_cursors",
     "dialog_sessions",
+    "dialog_variables",
     "domain_events",
     "escalations",
     "inbox",
@@ -58,8 +63,15 @@ PROJECT_SCOPED_TABLES = (
     "llm_calls",
     "outbox",
     "products",
+    "project_dialog_settings",
+    "project_knowledge_settings",
+    "project_operators",
+    "knowledge_generations",
+    "scenario_template_installations",
+    "scenario_templates",
     "tool_executions",
     "usage_counters",
+    "usage_records",
 )
 
 
@@ -405,3 +417,159 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+def test_explicit_project_purge_can_remove_recent_immutable_domain_events() -> None:
+    import os
+    from decimal import Decimal
+
+    from sqlalchemy.exc import DBAPIError
+
+    from ai_seller_core.persistence.billing_models import UsageRecord
+    from ai_seller_core.persistence.models import (
+        Agent,
+        AgentRelease,
+        DialogSession,
+        DomainEvent,
+    )
+    from ai_seller_core.persistence.project_deletion import _delete_project_rows
+
+    previous_url = os.environ.pop("DATABASE_URL", None)
+    try:
+        try:
+            database_url = Settings().database_url.get_secret_value()
+        except ValidationError:
+            pytest.skip("DATABASE_URL is not configured for PostgreSQL integration tests")
+        schema = f"project_event_purge_{uuid4().hex}"
+
+        async def verify() -> None:
+            engine = create_async_engine(
+                database_url,
+                pool_size=1,
+                max_overflow=0,
+                connect_args={"server_settings": {"search_path": schema}},
+            )
+            try:
+                async with engine.begin() as connection:
+                    await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+                    def upgrade(sync_connection) -> None:
+                        config = Config("alembic.ini")
+                        config.attributes["connection"] = sync_connection
+                        command.upgrade(config, "head")
+
+                    await connection.run_sync(upgrade)
+
+                project_id = "project-event-purge"
+                async with AsyncSession(engine, expire_on_commit=False) as session:
+                    async with session.begin():
+                        account = Account(status="active")
+                        session.add(account)
+                        await session.flush()
+                        session.add(
+                            Project(
+                                id=project_id,
+                                account_id=account.id,
+                                locale="ru",
+                                timezone="UTC",
+                                settings={},
+                                status="active",
+                            )
+                        )
+                        await session.flush()
+                        session.add(Channel(project_id=project_id, channel_id="web"))
+                        agent = Agent(project_id=project_id, status="draft")
+                        session.add(agent)
+                        await session.flush()
+                        release = AgentRelease(
+                            project_id=project_id,
+                            agent_id=agent.id,
+                            version=1,
+                            snapshot={},
+                        )
+                        session.add(release)
+                        await session.flush()
+                        dialog = DialogSession(
+                            id="session-event-purge",
+                            project_id=project_id,
+                            channel_id="web",
+                            customer_id="buyer:1",
+                            external_chat_id="chat:1",
+                            release_id=release.id,
+                        )
+                        session.add(dialog)
+                        await session.flush()
+                        session.add(
+                            DomainEvent(
+                                project_id=project_id,
+                                session_id=dialog.id,
+                                event_type="message.received",
+                                aggregate_type="dialog",
+                                aggregate_id=dialog.id,
+                                tenant_ids={"account_id": account.id},
+                                correlation_id="recent-domain-event",
+                                payload={"text": "recent event"},
+                            )
+                        )
+                        session.add(
+                            UsageRecord(
+                                account_id=account.id,
+                                project_id=project_id,
+                                metric="llm_call",
+                                quantity=Decimal("1.000000"),
+                                unit="call",
+                                dancoin_cost=Decimal("0.01"),
+                                period_start=datetime.now(UTC),
+                                idempotency_key="usage-project-erasure",
+                            )
+                        )
+                        await session.flush()
+                        project = await session.get(Project, project_id)
+                        assert project is not None
+                        project.status = "archived"
+
+                    async with session.begin():
+                        with pytest.raises(DBAPIError):
+                            async with session.begin_nested():
+                                await session.execute(
+                                    text(
+                                        "DELETE FROM domain_events "
+                                        "WHERE project_id = :project_id"
+                                    ),
+                                    {"project_id": project_id},
+                                )
+                        await _delete_project_rows(session, project_id)
+
+                async with engine.connect() as connection:
+                    remaining = await connection.scalar(
+                        text(
+                            "SELECT count(*) FROM information_schema.tables "
+                            "WHERE table_schema = :schema AND table_name = 'projects'"
+                        ),
+                        {"schema": schema},
+                    )
+                    assert remaining == 1
+                    project_count = await connection.scalar(
+                        text("SELECT count(*) FROM projects WHERE id = :project_id"),
+                        {"project_id": project_id},
+                    )
+                    assert project_count == 1
+                    project_settings = await connection.scalar(
+                        text("SELECT settings FROM projects WHERE id = :project_id"),
+                        {"project_id": project_id},
+                    )
+                    assert project_settings == {}
+                    usage_count = await connection.scalar(
+                        text("SELECT count(*) FROM usage_records WHERE project_id = :project_id"),
+                        {"project_id": project_id},
+                    )
+                    assert usage_count == 1
+            finally:
+                async with engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                await engine.dispose()
+
+        asyncio.run(verify())
+    finally:
+        if previous_url is not None:
+            os.environ["DATABASE_URL"] = previous_url
