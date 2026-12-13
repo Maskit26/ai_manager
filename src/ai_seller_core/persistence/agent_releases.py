@@ -49,6 +49,18 @@ class AgentConfigValidationError(ValueError):
         self.details = details or []
 
 
+class AgentDraftPreconditionError(ValueError):
+    """Raised when an agent draft update has a missing or invalid If-Match header."""
+
+
+class AgentDraftRevisionConflictError(Exception):
+    """Raised when an agent draft changed after the client read it."""
+
+    def __init__(self, current_revision: int) -> None:
+        super().__init__("Agent draft revision does not match the current revision")
+        self.current_revision = current_revision
+
+
 class AgentAlreadyExistsError(Exception):
     """Raised when a project already has its single supported agent."""
 
@@ -604,12 +616,33 @@ async def get_agent_state(
     return agent, draft
 
 
+async def get_agent_release(
+    db: AsyncSession,
+    *,
+    principal: Principal,
+    project_id: str,
+    release_id: str,
+) -> AgentRelease:
+    _require_transaction(db)
+    await require_project_access(db, principal, project_id, permission=ProjectPermission.READ)
+    release = await db.scalar(
+        select(AgentRelease).where(
+            AgentRelease.project_id == project_id,
+            AgentRelease.id == release_id,
+        )
+    )
+    if release is None:
+        raise LookupError("Agent release not found")
+    return release
+
+
 async def save_agent_draft(
     db: AsyncSession,
     *,
     principal: Principal,
     project_id: str,
     config: dict[str, Any],
+    expected_revision: int,
     layout: dict[str, Any] | None = None,
 ) -> AgentDraft:
     _require_transaction(db)
@@ -629,18 +662,13 @@ async def save_agent_draft(
         .with_for_update()
     )
     if draft is None:
-        draft = AgentDraft(
-            project_id=project_id,
-            agent_id=agent.id,
-            config=canonical_config,
-            layout=deepcopy(layout) if layout is not None else {},
-        )
-        db.add(draft)
-    else:
-        draft.config = canonical_config
-        if layout is not None:
-            draft.layout = deepcopy(layout)
-        draft.revision += 1
+        raise AgentDraftRevisionConflictError(current_revision=0)
+    if draft.revision != expected_revision:
+        raise AgentDraftRevisionConflictError(current_revision=draft.revision)
+    draft.config = canonical_config
+    if layout is not None:
+        draft.layout = deepcopy(layout)
+    draft.revision += 1
     await db.flush()
     return draft
 

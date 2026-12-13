@@ -1,9 +1,10 @@
+import re
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Header, Response, status
 
 from ai_seller_core.api.dependencies import (
     AgentReader,
@@ -22,7 +23,9 @@ from ai_seller_core.api.v1.schemas import (
     AgentStateRead,
 )
 from ai_seller_core.persistence.agent_releases import (
+    AgentDraftPreconditionError,
     create_agent,
+    get_agent_release,
     get_agent_state,
     publish_agent_release,
     rollback_agent_release,
@@ -52,9 +55,25 @@ def _state_response(agent: Agent, draft: AgentDraft) -> dict[str, Any]:
         project_id=agent.project_id,
         status=agent.status,
         active_release_id=agent.active_release_id,
+        draft_revision=draft.revision,
         draft_config=draft_config,
         draft_layout=draft.layout,
     ).model_dump(mode="json")
+
+
+def _parse_draft_if_match(value: str | None) -> int:
+    if value is None:
+        raise AgentDraftPreconditionError("If-Match header is required")
+    match = re.fullmatch(r'"([1-9][0-9]*)"', value)
+    if match is None:
+        raise AgentDraftPreconditionError(
+            'If-Match must be a quoted positive revision, for example "1"'
+        )
+    return int(match.group(1))
+
+
+def _set_draft_etag(response: Response, revision: int) -> None:
+    response.headers["ETag"] = f'"{revision}"'
 
 
 def _release_response(release: AgentRelease) -> dict[str, Any]:
@@ -92,7 +111,7 @@ async def _execute_agent_write(
 @router.get(
     "/editor-schema",
     response_model=AgentEditorSchemaRead,
-    summary="Get scenario editor schema",
+    summary="Получить схему редактора сценариев",
     description=(
         "Возвращает machine-readable schema для React Flow и visual editor: "
         "допустимые типы узлов, JSON Schema полей, controls, правила edges "
@@ -116,7 +135,7 @@ async def get_agent_editor_schema(
 @router.get(
     "",
     response_model=AgentStateRead,
-    summary="Get project agent and current draft",
+    summary="Получить агента проекта и текущий черновик",
     description=(
         "Возвращает агента проекта и черновик его конфигурации. "
         "Вход: `project_id` (UUID) в пути и Bearer JWT; тело не требуется. "
@@ -129,6 +148,7 @@ async def get_project_agent(
     project_id: UUID,
     principal: AgentReader,
     session: DatabaseSession,
+    response: Response,
 ) -> AgentStateRead:
     async with session.begin():
         agent, draft = await get_agent_state(
@@ -136,14 +156,45 @@ async def get_project_agent(
             principal=principal,
             project_id=str(project_id),
         )
+    _set_draft_etag(response, draft.revision)
     return AgentStateRead.model_validate(_state_response(agent, draft))
+
+
+@router.get(
+    "/releases/{release_id}",
+    response_model=AgentReleaseRead,
+    summary="Получить snapshot опубликованного релиза агента",
+    description="Чтение неизменяемого snapshot релиза, принадлежащего этому проекту.",
+    responses=COMMON_ERROR_RESPONSES,
+)
+async def get_project_agent_release(
+    project_id: UUID,
+    release_id: UUID,
+    principal: AgentReader,
+    session: DatabaseSession,
+) -> AgentReleaseRead:
+    async with session.begin():
+        release = await get_agent_release(
+            session,
+            principal=principal,
+            project_id=str(project_id),
+            release_id=str(release_id),
+        )
+    return AgentReleaseRead(
+        id=release.id,
+        project_id=release.project_id,
+        agent_id=release.agent_id,
+        version=release.version,
+        snapshot=release.snapshot,
+        created_at=release.created_at,
+    )
 
 
 @router.post(
     "",
     response_model=AgentStateRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Create the project agent",
+    summary="Создать агента проекта",
     description=(
         "Создаёт агента для проекта. Вход: `project_id` (UUID) в пути, Bearer JWT "
         "и заголовок `Idempotency-Key`; тело не требуется. "
@@ -183,7 +234,7 @@ async def create_project_agent(
 @router.patch(
     "/draft",
     response_model=AgentStateRead,
-    summary="Save the agent draft",
+    summary="Сохранить черновик агента",
     description=(
         "Сохраняет черновик конфигурации агента без публикации релиза. "
         "Вход: `project_id` (UUID) в пути, полный JSON-объект `config` (заменяет "
@@ -204,13 +255,18 @@ async def update_agent_draft(
     principal: AgentWriter,
     session: DatabaseSession,
     idempotency_key: IdempotencyKey,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
 ) -> AgentStateRead:
+    expected_revision = _parse_draft_if_match(if_match)
+
     async def action() -> dict[str, Any]:
         await save_agent_draft(
             session,
             principal=principal,
             project_id=str(project_id),
             config=body.config,
+            expected_revision=expected_revision,
             layout=body.layout,
         )
         agent, draft = await get_agent_state(
@@ -227,17 +283,19 @@ async def update_agent_draft(
         idempotency_key=idempotency_key,
         request_data={
             "project_id": str(project_id),
+            "if_match": if_match,
             **body.model_dump(mode="json"),
         },
         action=action,
     )
+    _set_draft_etag(response, response_data["draft_revision"])
     return AgentStateRead.model_validate(response_data)
 
 
 @router.post(
     "/draft/validate",
     response_model=AgentDraftValidateResponse,
-    summary="Validate the agent draft configuration",
+    summary="Проверить конфигурацию черновика агента",
     description=(
         "Проверяет переданный полный JSON-объект `config` без его сохранения и публикации. "
         "Требуются Bearer JWT, право `agents:write`, доступ к проекту и entitlement "
@@ -266,7 +324,7 @@ async def validate_agent_draft(
     "/publish",
     response_model=AgentReleaseRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Publish the current agent draft",
+    summary="Опубликовать текущий черновик агента",
     description=(
         "Публикует текущий черновик как новый активный релиз агента. "
         "Вход: `project_id` (UUID) в пути, Bearer JWT и заголовок "
@@ -305,7 +363,7 @@ async def publish_project_agent(
 @router.post(
     "/rollback",
     response_model=AgentStateRead,
-    summary="Roll back to an agent release",
+    summary="Откатить агента к опубликованному релизу",
     description=(
         "Переключает агента на ранее опубликованный релиз. "
         "Вход: `project_id` (UUID) в пути, JSON `release_id` (UUID), Bearer JWT "

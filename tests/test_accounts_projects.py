@@ -1498,6 +1498,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
     )
     from ai_seller_core.persistence.agent_releases import (
         create_agent,
+        get_agent_state,
         publish_agent_release,
         rollback_agent_release,
         save_agent_draft,
@@ -1818,6 +1819,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                             db,
                             principal=principal,
                             project_id="agent-test-project",
+                            expected_revision=1,
                             config={
                                 **config_for(1),
                                 "model_settings": {
@@ -1836,6 +1838,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         principal=principal,
                         project_id="agent-test-project",
                         config=config_for(1),
+                        expected_revision=1,
                         layout=layout,
                     )
                     draft = await db.get(
@@ -1850,6 +1853,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         principal=principal,
                         project_id="agent-test-project",
                         config=config_for(1),
+                        expected_revision=2,
                     )
                     assert draft.layout == layout
                     assert draft.revision == 3
@@ -1858,6 +1862,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         principal=principal,
                         project_id="agent-test-project",
                         config=config_for(1),
+                        expected_revision=3,
                         layout={},
                     )
                     assert draft.layout == {}
@@ -1867,9 +1872,28 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         principal=principal,
                         project_id="agent-test-project",
                         config=config_for(1),
+                        expected_revision=4,
                         layout=layout,
                     )
                     assert draft.revision == 5
+
+                    from ai_seller_core.persistence.agent_releases import (
+                        AgentDraftRevisionConflictError,
+                    )
+
+                    saved_config = draft.config
+                    saved_layout = draft.layout
+                    with pytest.raises(AgentDraftRevisionConflictError):
+                        await save_agent_draft(
+                            db,
+                            principal=principal,
+                            project_id="agent-test-project",
+                            config=config_for(2),
+                            expected_revision=4,
+                        )
+                    assert draft.revision == 5
+                    assert draft.config == saved_config
+                    assert draft.layout == saved_layout
 
                     retention_now = datetime.now(UTC)
                     expired_test_session = AgentTestSession(
@@ -2041,11 +2065,17 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     async with db.begin():
                         await db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
                         await barrier.wait()
+                        _agent, current_draft = await get_agent_state(
+                            db,
+                            principal=principal,
+                            project_id="agent-test-project",
+                        )
                         await save_agent_draft(
                             db,
                             principal=principal,
                             project_id="agent-test-project",
                             config=config_for(2),
+                            expected_revision=current_draft.revision,
                         )
                         release = await publish_agent_release(
                             db,
@@ -2701,7 +2731,11 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     response = await client.patch(
                         f"/api/v1/projects/{project_id}/agent/draft",
                         json={"config": config_for(1)},
-                        headers={**tenant_headers, "Idempotency-Key": "agent-draft-initialize"},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "agent-draft-initialize",
+                            "If-Match": '"1"',
+                        },
                     )
                     assert response.status_code == 200, response.text
 
@@ -2750,6 +2784,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         headers={
                             **tenant_headers,
                             "Idempotency-Key": "agent-draft-initialize-b",
+                            "If-Match": '"1"',
                         },
                     )
                     assert response.status_code == 200, response.text
@@ -3013,6 +3048,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                         installed_agent.json()["draft_config"]["skills"][-1]["id"]
                         == copied_skill_id
                     )
+                    draft_revision_before_v2 = installed_agent.json()["draft_revision"]
 
                     response = await client.get(
                         f"/api/v1/projects/{project_b_id}/agent",
@@ -3026,7 +3062,11 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     response = await client.patch(
                         f"/api/v1/projects/{project_id}/agent/draft",
                         json={"config": config_v2},
-                        headers={**tenant_headers, "Idempotency-Key": "agent-draft-v2"},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "agent-draft-v2",
+                            "If-Match": f'"{draft_revision_before_v2}"',
+                        },
                     )
                     assert response.status_code == 200, response.text
                     assert response.json()["draft_config"] == config_v2
@@ -3054,6 +3094,7 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     )
                     assert response.status_code == 200, response.text
                     draft_after_release = response.json()["draft_config"]
+                    draft_revision_after_release = response.json()["draft_revision"]
                     assert draft_after_release == config_v2
 
                     config_v3 = deepcopy(draft_after_release)
@@ -3061,7 +3102,11 @@ def test_agent_release_lifecycle_postgresql() -> None:
                     response = await client.patch(
                         f"/api/v1/projects/{project_id}/agent/draft",
                         json={"config": config_v3},
-                        headers={**tenant_headers, "Idempotency-Key": "agent-draft-v3"},
+                        headers={
+                            **tenant_headers,
+                            "Idempotency-Key": "agent-draft-v3",
+                            "If-Match": f'"{draft_revision_after_release}"',
+                        },
                     )
                     assert response.status_code == 200, response.text
                     assert response.json()["draft_config"] == config_v3

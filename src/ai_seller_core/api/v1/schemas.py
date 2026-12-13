@@ -380,6 +380,10 @@ class AgentStateRead(BaseModel):
     project_id: UUID
     status: str
     active_release_id: UUID | None
+    draft_revision: int = Field(
+        ge=1,
+        description="Current optimistic-concurrency revision of the draft.",
+    )
     draft_config: dict[str, Any] = Field(
         description="Saved agent config, including scenario_graph; excludes draft_layout.",
         examples=[AGENT_CONFIG_JSON_V1_EXAMPLE],
@@ -397,6 +401,7 @@ class AgentStateRead(BaseModel):
                     "project_id": "123e4567-e89b-12d3-a456-426614174001",
                     "status": "active",
                     "active_release_id": "123e4567-e89b-12d3-a456-426614174002",
+                    "draft_revision": 1,
                     "draft_config": AGENT_CONFIG_JSON_V1_EXAMPLE,
                     "draft_layout": {
                         "schema_version": 1,

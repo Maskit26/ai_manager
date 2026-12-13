@@ -848,7 +848,13 @@ def test_agent_create_route_calls_service_and_returns_draft(
         scopes=frozenset({"agents:write"}),
     )
     agent = Agent(id=str(uuid4()), project_id=project.id, status="draft")
-    draft = AgentDraft(project_id=project.id, agent_id=agent.id, config={}, layout={})
+    draft = AgentDraft(
+        project_id=project.id,
+        agent_id=agent.id,
+        config={},
+        layout={},
+        revision=1,
+    )
     called: dict[str, Any] = {}
 
     async def create(_session, **kwargs):
@@ -891,6 +897,7 @@ def test_agent_create_route_calls_service_and_returns_draft(
         "project_id": project.id,
         "status": "draft",
         "active_release_id": None,
+        "draft_revision": 1,
         "draft_config": {},
         "draft_layout": {},
     }
@@ -969,6 +976,8 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     api_client,
     monkeypatch,
 ) -> None:
+    from ai_seller_core.persistence.agent_releases import AgentDraftRevisionConflictError
+
     app, private_key, principal, project, _foreign_project = api_client
     writer = Principal(
         user_id=principal.user_id,
@@ -989,15 +998,19 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
         agent_id=agent.id,
         config={},
         layout=original_layout,
+        revision=1,
     )
     save_calls: list[dict[str, Any]] = []
     request_data: list[dict[str, Any]] = []
 
     async def save(_session, **kwargs):
+        if kwargs["expected_revision"] != draft.revision:
+            raise AgentDraftRevisionConflictError(draft.revision)
         save_calls.append(kwargs)
         draft.config = kwargs["config"]
         if kwargs["layout"] is not None:
             draft.layout = kwargs["layout"]
+        draft.revision += 1
         return draft
 
     async def get_state(_session, **_kwargs):
@@ -1016,30 +1029,37 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     monkeypatch.setattr(agents_api, "get_agent_state", get_state)
     monkeypatch.setattr(agents_api, "execute_idempotently", execute_once)
 
-    async def request(body: dict[str, Any], key: str):
+    async def request(body: dict[str, Any], key: str, if_match: str | None = '"1"'):
+        headers = {
+            "Authorization": f"Bearer {_token(private_key)}",
+            "Idempotency-Key": key,
+        }
+        if if_match is not None:
+            headers["If-Match"] = if_match
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
         ) as client:
             return await client.patch(
                 f"/api/v1/projects/{project.id}/agent/draft",
-                headers={
-                    "Authorization": f"Bearer {_token(private_key)}",
-                    "Idempotency-Key": key,
-                },
+                headers=headers,
                 json=body,
             )
 
     preserved = _run(request({"config": config}, "layout-preserve"))
     assert preserved.status_code == 200
+    assert preserved.headers["etag"] == '"2"'
+    assert preserved.json()["draft_revision"] == 2
     assert preserved.json()["draft_layout"] == original_layout
     assert preserved.json()["draft_config"] == response_config
     assert save_calls[0]["layout"] is None
     assert save_calls[0]["config"] == config
     assert request_data[0]["layout"] is None
 
-    cleared = _run(request({"config": config, "layout": {}}, "layout-clear"))
+    cleared = _run(request({"config": config, "layout": {}}, "layout-clear", '"2"'))
     assert cleared.status_code == 200
+    assert cleared.headers["etag"] == '"3"'
+    assert cleared.json()["draft_revision"] == 3
     assert cleared.json()["draft_layout"] == {}
     assert cleared.json()["draft_config"] == response_config
     assert save_calls[1]["layout"] == {}
@@ -1059,6 +1079,75 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     loaded = _run(load())
     assert loaded.status_code == 200
     assert loaded.json()["draft_config"] == response_config
+    assert loaded.json()["draft_revision"] == 3
+    assert loaded.headers["etag"] == '"3"'
+
+    missing_precondition = _run(request({"config": config}, "missing-if-match", None))
+    assert missing_precondition.status_code == 428
+    assert missing_precondition.json()["error"]["code"] == "PRECONDITION_REQUIRED"
+
+    stale = _run(request({"config": config}, "stale-revision", '"1"'))
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "DRAFT_REVISION_CONFLICT"
+    assert stale.json()["error"]["details"][0]["current_revision"] == 3
+    assert draft.revision == 3
+    assert draft.config == config
+
+
+def test_agent_release_route_returns_immutable_snapshot(api_client, monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    app, private_key, principal, project, _foreign_project = api_client
+    reader = Principal(
+        user_id=principal.user_id,
+        account_id=principal.account_id,
+        role=AccountRole.ADMIN,
+        scopes=frozenset({"agents:read"}),
+    )
+    release_id = str(uuid4())
+    snapshot = {"prompt": "published snapshot"}
+    release = SimpleNamespace(
+        id=release_id,
+        project_id=project.id,
+        agent_id=str(uuid4()),
+        version=2,
+        snapshot=snapshot,
+        created_at=datetime.now(UTC),
+    )
+    calls: list[dict[str, Any]] = []
+
+    async def get_release(_session, **kwargs):
+        calls.append(kwargs)
+        return release
+
+    monkeypatch.setattr(
+        "ai_seller_core.api.auth.build_principal",
+        lambda *_args, **_kwargs: _principal_result(reader),
+    )
+    monkeypatch.setattr(agents_api, "get_agent_release", get_release)
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get(
+                f"/api/v1/projects/{project.id}/agent/releases/{release_id}",
+                headers={"Authorization": f"Bearer {_token(private_key)}"},
+            )
+
+    response = _run(request())
+    assert response.status_code == 200
+    assert response.json()["snapshot"] == snapshot
+    assert response.json()["version"] == 2
+    assert calls == [
+        {
+            "principal": reader,
+            "project_id": str(project.id),
+            "release_id": release_id,
+        }
+    ]
 
 
 def test_agent_draft_validate_route_checks_config_without_saving(

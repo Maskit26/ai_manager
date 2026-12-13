@@ -532,6 +532,7 @@ Test-chat события получают активные membership аккау
 | Method | Path | Назначение |
 |---|---|
 | `GET` | `/api/v1/projects/{project_id}/agent` | Текущий агент, draft config и отдельный `draft_layout` |
+| `GET` | `/api/v1/projects/{project_id}/agent/releases/{release_id}` | Неизменяемый snapshot опубликованного релиза |
 | `POST` | `/api/v1/projects/{project_id}/agent` | Создание одного агента проекта |
 | `PATCH` | `/api/v1/projects/{project_id}/agent/draft` | Сохранение draft config и отдельного layout визуального редактора |
 | `POST` | `/api/v1/projects/{project_id}/agent/draft/validate` | Валидация draft и scenario graph без публикации |
@@ -698,12 +699,17 @@ Test sessions/messages изолированы от production `chat_sessions`, �
 
 | Запрос | Тело и заголовки | Успех |
 |---|---|---|
-| `GET /agent` | Без тела | `200 AgentStateRead`: `id`, `project_id`, `status`, `active_release_id`, `draft_config`, `draft_layout` |
-| `PATCH /agent/draft` | `{ "config": AgentConfig, "layout"?: object \| null }`; обязателен `Idempotency-Key` | `200 AgentStateRead`, включая сохранённые `draft_config` и `draft_layout` |
+| `GET /agent` | Без тела | `200 AgentStateRead`: `id`, `project_id`, `status`, `active_release_id`, `draft_revision`, `draft_config`, `draft_layout`; `ETag` содержит revision в кавычках |
+| `GET /agent/releases/{release_id}` | Без тела | `200 AgentReleaseRead`: snapshot указанного релиза; требует `agents:read`, релиз вне проекта возвращает `404` |
+| `PATCH /agent/draft` | `{ "config": AgentConfig, "layout"?: object \| null }`; обязательны `Idempotency-Key` и `If-Match: "<draft_revision>"` | `200 AgentStateRead` с новой `draft_revision` и `ETag`; `409 DRAFT_REVISION_CONFLICT` при устаревшей revision, `428 PRECONDITION_REQUIRED` при отсутствии/неверном `If-Match` |
 | `POST /agent/draft/validate` | `{ "config": AgentConfig }`; `Idempotency-Key` не нужен | `200 {"valid": true, "warnings": [...]}`; ничего не сохраняет и не публикует |
 | `POST /agent/publish` | Без тела; обязателен `Idempotency-Key` | `201 AgentReleaseRead`: `id`, `project_id`, `agent_id`, `version`, `snapshot`, `created_at` |
 
 `PATCH /agent/draft` заменяет весь объект `config`, а не сливает отдельные поля. Допустимые ключи верхнего уровня: `prompt`, `tone`, `model_settings`, `skills`, `sales_rules`, `functions`, `response_settings`, `scenario_graph`. Layout передаётся отдельно: пропуск или `null` сохраняет прежний layout; `{}` очищает его; объект заменяет целиком. `GET /agent` возвращает активный `active_release_id`, но не snapshot активного релиза. Успешный `POST /agent/publish` возвращает snapshot нового immutable release и назначает его активным. Все существующие диалоговые сессии проекта переключаются на новый release. `active_scenario_id` и `active_node_id` сохраняются только если соответствующий сценарий и узел существуют и совместимы с проверенной projection нового release; иначе оба поля очищаются, и runtime безопасно начинает сценарий заново. История сообщений, переменные и `automation_paused` сохраняются; состояние сессии (`active`/`closed`) не меняется. **Текущая реализация очищает оба cursor-поля при каждой публикации; сохранение совместимого cursor — целевой контракт Части 6 и требует реализации и тестов.** При возобновлении сессии backend также сверяет её release с текущим активным и применяет то же правило совместимости cursor.
+
+Для защиты от перезаписи draft устаревшим клиентом `GET /agent` возвращает монотонный `draft_revision` и `ETag: "<revision>"`. Клиент передаёт эту revision в `If-Match` при каждом `PATCH /agent/draft`; backend сравнивает её с текущей revision под блокировкой draft и увеличивает revision только при успешном сохранении. При несовпадении возвращается `409 DRAFT_REVISION_CONFLICT` с текущей revision, draft не изменяется. Отсутствующий или некорректный `If-Match` возвращает `428 PRECONDITION_REQUIRED`. Для повторного запроса с тем же `Idempotency-Key` условие `If-Match` входит в данные идемпотентности: исходный успешный ответ воспроизводится, а новый ключ с устаревшей revision конфликтует.
+
+Чтобы восстановить опубликованную конфигурацию после перезагрузки интерфейса, Bitrix читает `active_release_id` через `GET /agent`, затем запрашивает snapshot через `GET /agent/releases/{release_id}`. Endpoint доступен только на чтение и не раскрывает релизы, принадлежащие другому проекту.
 
 **Установка шаблонов.** Канонический endpoint `POST /agent/draft/template-installations` принимает `{ "template_id": "...", "version": 1, "confirm_replace"?: true }` и требует `agents:write`, доступа `MANAGE` к проекту и `Idempotency-Key`. Ответ содержит `installation_id`, тип, точную исходную версию, скопированные ID и актуальный draft revision. Для типа `agent` требуется `confirm_replace: true`: опубликованный `AgentConfig` заменяет весь draft config как стартовый пресет; отдельный `draft_layout` не меняется. Для типа `scenario` копируется сценарий или bundle в `scenario_graph` с новыми ID и обновлёнными внутренними ссылками; для типа `skill` в `skills` добавляется новый объект с новым ID. Установка любого типа создаёт независимую копию в draft и запись происхождения установки; source version не меняется. Тип определяется сохранённой версией шаблона, а не доверяется входному payload.
 

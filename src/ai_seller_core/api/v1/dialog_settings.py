@@ -71,6 +71,11 @@ def _parse_if_match(value: str | None) -> int:
 @router.get(
     "/projects/{project_id}/dialog-settings",
     response_model=DialogSettingsRead,
+    summary="Получить настройки диалога проекта",
+    description=(
+        "Возвращает сохранённые поведенческие настройки диалога и текущую revision. "
+        "Заголовок ETag содержит revision для последующего условного обновления."
+    ),
 )
 async def get_dialog_settings(
     project_id: UUID,
@@ -96,6 +101,11 @@ async def get_dialog_settings(
 @router.patch(
     "/projects/{project_id}/dialog-settings",
     response_model=DialogSettingsRead,
+    summary="Обновить настройки диалога проекта",
+    description=(
+        "Сохраняет поведенческие настройки диалога. Требует If-Match с актуальной "
+        "revision и Idempotency-Key; при устаревшей revision возвращает конфликт."
+    ),
 )
 async def patch_dialog_settings(
     project_id: UUID,

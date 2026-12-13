@@ -16,6 +16,8 @@ from ai_seller_core.persistence.access_policy import AuthorizationError
 from ai_seller_core.persistence.agent_releases import (
     AgentAlreadyExistsError,
     AgentConfigValidationError,
+    AgentDraftPreconditionError,
+    AgentDraftRevisionConflictError,
 )
 from ai_seller_core.persistence.dialog_settings_service import (
     DialogSettingsPreconditionError,
@@ -261,6 +263,32 @@ async def handle_dialog_settings_conflict_error(
     )
 
 
+async def handle_agent_draft_revision_conflict_error(
+    request: Request,
+    exc: AgentDraftRevisionConflictError,
+) -> JSONResponse:
+    return _error_response(
+        request,
+        status_code=409,
+        code="DRAFT_REVISION_CONFLICT",
+        message=str(exc),
+        details=[{"field": "If-Match", "current_revision": exc.current_revision}],
+    )
+
+
+async def handle_agent_draft_precondition_error(
+    request: Request,
+    exc: AgentDraftPreconditionError,
+) -> JSONResponse:
+    return _error_response(
+        request,
+        status_code=428,
+        code="PRECONDITION_REQUIRED",
+        message=str(exc),
+        details=[{"field": "If-Match", "reason": str(exc)}],
+    )
+
+
 async def handle_dialog_settings_precondition_error(
     request: Request,
     exc: DialogSettingsPreconditionError,
@@ -389,6 +417,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(
         DialogSettingsPreconditionError,
         handle_dialog_settings_precondition_error,
+    )
+    app.add_exception_handler(
+        AgentDraftRevisionConflictError,
+        handle_agent_draft_revision_conflict_error,
+    )
+    app.add_exception_handler(
+        AgentDraftPreconditionError,
+        handle_agent_draft_precondition_error,
     )
     app.add_exception_handler(
         IdempotencyConflictError,
