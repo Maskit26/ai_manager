@@ -364,6 +364,12 @@ def test_api_openapi_lists_versioned_routes_and_error_examples(api_client):
             operation = path_item.get(method)
             if operation is None:
                 continue
+            summary = operation.get("summary", "")
+            assert summary.strip(), f"{method.upper()} {path} has no OpenAPI summary"
+            assert any(
+                "а" <= character.lower() <= "я" or character.lower() == "ё"
+                for character in summary
+            ), f"{method.upper()} {path} has no Russian OpenAPI summary"
             description = operation.get("description", "")
             assert description.strip(), f"{method.upper()} {path} has no OpenAPI description"
             assert any(

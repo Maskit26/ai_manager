@@ -82,7 +82,7 @@ def _deletion_response(request: ProjectDeletionRequest) -> dict[str, Any]:
     "",
     response_model=ProjectListResponse,
     response_model_exclude_none=True,
-    summary="List current account projects",
+    summary="Получить список проектов текущего аккаунта",
     description=(
         "Возвращает проекты текущего аккаунта. Вход: необязательный query-параметр `status`; "
         "аккаунт определяется по Bearer JWT, тело запроса не требуется. "
@@ -107,7 +107,7 @@ async def list_projects(
     "/{project_id}",
     response_model=ProjectRead,
     response_model_exclude_none=True,
-    summary="Get project",
+    summary="Получить проект",
     description=(
         "Возвращает проект текущего аккаунта. Вход: `project_id` (UUID) в пути и Bearer JWT; "
         "тело и query-параметры не нужны. Ответ: `id`, `locale`, `timezone` и `status` проекта."
@@ -132,7 +132,7 @@ async def get_project(
     response_model=ProjectRead,
     response_model_exclude_none=True,
     status_code=status.HTTP_201_CREATED,
-    summary="Create a project",
+    summary="Создать проект",
     description=(
         "Создаёт проект в текущем аккаунте. Вход: JSON `locale` и `timezone`, "
         "заголовок `Idempotency-Key` и Bearer JWT; `account_id` берётся из токена. "
@@ -171,7 +171,7 @@ async def create_project(
     "/{project_id}",
     response_model=ProjectRead,
     response_model_exclude_none=True,
-    summary="Update a project",
+    summary="Обновить проект",
     description=(
         "Обновляет настройки проекта. Вход: `project_id` (UUID) в пути, "
         "JSON с одним или обоими полями "
@@ -243,7 +243,7 @@ async def _archive_project_request(
     "/{project_id}/archive",
     response_model=ProjectDeletionRead,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Archive a project",
+    summary="Архивировать проект",
     description=(
         "Архивирует проект и создаёт запрос на отложенное удаление; "
         "данные не удаляются немедленно. "
@@ -271,7 +271,7 @@ async def archive_project(
     "/{project_id}",
     response_model=ProjectDeletionRead,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Request project deletion",
+    summary="Запросить удаление проекта",
     description=(
         "Создаёт запрос на отложенное удаление проекта; "
         "данные не удаляются этим запросом немедленно. "
@@ -298,7 +298,7 @@ async def delete_project(
 @router.post(
     "/{project_id}/restore",
     response_model=ProjectRead,
-    summary="Restore an archived project",
+    summary="Восстановить архивированный проект",
     description=(
         "Восстанавливает архивированный проект, если удаление ещё не завершено. "
         "Вход: `project_id` (UUID) в пути и заголовок `Idempotency-Key`; тело не требуется. "

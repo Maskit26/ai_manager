@@ -156,6 +156,7 @@ def _operator_dialog_ids(project_id: str, principal: DialogReader):
 
 @router.get(
     "/projects/{project_id}/dialogs",
+    summary="Получить список диалогов проекта",
     response_model=DialogListResponse,
     responses=COMMON_ERROR_RESPONSES,
     description=(
@@ -222,6 +223,7 @@ async def list_project_dialogs(
 
 @router.get(
     "/dialogs/{dialog_id}",
+    summary="Получить диалог",
     response_model=DialogRead,
     responses=COMMON_ERROR_RESPONSES,
     description=(
@@ -248,6 +250,7 @@ async def get_dialog(
 
 @router.get(
     "/dialogs/{dialog_id}/messages",
+    summary="Получить историю сообщений диалога",
     response_model=DialogMessagePageResponse,
     responses=COMMON_ERROR_RESPONSES,
     description=(
@@ -369,6 +372,7 @@ async def list_dialog_messages(
 
 @router.post(
     "/projects/{project_id}/dialogs",
+    summary="Принять входящее сообщение для проекта",
     response_model=DialogIngressAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     responses=COMMON_ERROR_RESPONSES,
@@ -896,6 +900,7 @@ async def list_project_escalations(
 
 @router.post(
     "/dialogs/{dialog_id}/messages",
+    summary="Отправить сообщение оператора",
     response_model=DialogWriteAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     responses=COMMON_ERROR_RESPONSES,
@@ -927,6 +932,7 @@ async def submit_operator_message(
 
 @router.post(
     "/dialogs/{dialog_id}/notes",
+    summary="Добавить внутреннюю заметку в диалог",
     response_model=DialogWriteAccepted,
     status_code=status.HTTP_202_ACCEPTED,
     responses=COMMON_ERROR_RESPONSES,

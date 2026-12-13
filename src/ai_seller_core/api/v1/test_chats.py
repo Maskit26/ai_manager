@@ -333,7 +333,7 @@ async def _validate_current_draft(
     "",
     response_model=TestChatSessionRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Create the current isolated test chat",
+    summary="Создать текущий изолированный тестовый чат",
     description=(
         "Создаёт текущую изолированную тестовую сессию агента проекта. Вход: "
         "`project_id` в пути, Bearer JWT с правом `MANAGE` и заголовок "
@@ -404,7 +404,7 @@ async def create_test_chat(
 @router.get(
     "/current",
     response_model=TestChatSessionRead,
-    summary="Get the current isolated test chat",
+    summary="Получить текущий изолированный тестовый чат",
     description=(
         "Возвращает текущую изолированную тестовую сессию агента проекта для "
         "пользователя, которому она принадлежит. Вход: `project_id` в пути "
@@ -443,7 +443,7 @@ async def get_current_test_chat(
 @router.get(
     "/{test_session_id}",
     response_model=TestChatSessionRead,
-    summary="Get an isolated test chat",
+    summary="Получить изолированный тестовый чат",
     description=(
         "Возвращает изолированную тестовую сессию по идентификатору. Вход: "
         "`project_id` и `test_session_id` (UUID) в пути, Bearer JWT; тело "
@@ -477,7 +477,7 @@ async def get_test_chat(
 @router.get(
     "/{test_session_id}/messages",
     response_model=TestChatMessagesRead,
-    summary="Get the current test-chat transcript",
+    summary="Получить историю текущего тестового чата",
     description=(
         "Возвращает сообщения текущего прогона изолированного тест-чата. "
         "Вход: `project_id` и `test_session_id` в пути, Bearer JWT; тело "
@@ -524,7 +524,7 @@ async def get_test_chat_messages(
     "/{test_session_id}/messages",
     response_model=TestChatOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Send a message to the isolated test chat",
+    summary="Отправить сообщение в изолированный тестовый чат",
     description=(
         "Принимает пользовательское сообщение и ставит его обработку в очередь "
         "изолированного тест-чата. Вход: `project_id` и `test_session_id` "
@@ -639,7 +639,7 @@ async def send_test_chat_message(
     "/{test_session_id}/messages/{message_id}",
     response_model=TestChatOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Edit the last user message in the isolated test chat",
+    summary="Изменить последнее сообщение пользователя в изолированном тестовом чате",
     description=(
         "Заменяет последнее пользовательское сообщение в изолированном тест-чате "
         "и ставит его повторную обработку в очередь с сохранением предшествующего "
@@ -845,7 +845,7 @@ async def _control_test_chat(
     "/{test_session_id}/restart",
     response_model=TestChatControlOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Start a new isolated test chat",
+    summary="Начать новый изолированный тестовый чат",
     description=(
         "Запускает новый прогон изолированного тест-чата с новым `run_id`. "
         "Вход: `project_id` и `test_session_id` в пути, Bearer JWT с правом "
@@ -875,7 +875,7 @@ async def restart_test_chat(
     "/{test_session_id}/pause",
     response_model=TestChatControlOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Pause the isolated test chat",
+    summary="Приостановить изолированный тестовый чат",
     description=(
         "Ставит изолированный тест-чат на паузу через фоновую операцию. Вход: "
         "`project_id` и `test_session_id` в пути, Bearer JWT с правом `MANAGE` "
@@ -905,7 +905,7 @@ async def pause_test_chat(
     "/{test_session_id}/resume",
     response_model=TestChatControlOperationAccepted,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Resume the isolated test chat",
+    summary="Возобновить изолированный тестовый чат",
     description=(
         "Снимает паузу с изолированного тест-чата через фоновую операцию. "
         "Вход: `project_id` и `test_session_id` в пути, Bearer JWT с правом "

@@ -55,6 +55,7 @@ def _token_hash(token: str) -> str:
 
 @router.post(
     "/realtime/tickets",
+    summary="Создать одноразовый билет для WebSocket-подключения",
     response_model=RealtimeTicketResponse,
     status_code=201,
     description=(

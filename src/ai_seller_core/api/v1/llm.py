@@ -37,7 +37,7 @@ router = APIRouter(
 @router.get(
     "/admin/models",
     response_model=LlmAdminModelsResponse,
-    summary="Platform model catalog",
+    summary="Получить каталог моделей платформы",
     description=(
         "Только platform admin. Возвращает все версии моделей, включая неактивные "
         "модели без тарифа и полученные от провайдера метаданные."
@@ -64,7 +64,7 @@ async def list_admin_llm_models(
 @router.put(
     "/admin/models/pricing",
     response_model=LlmAdminModelRead,
-    summary="Set a versioned Dancoin model tariff",
+    summary="Установить версионируемый тариф модели в Dancoin",
     description=(
         "Только platform admin. Создаёт новую ценовую версию при изменении ставки. "
         "0 означает бесплатную модель; -1 означает незаданную ставку и оставляет "
@@ -135,7 +135,7 @@ async def update_llm_model_pricing(
 @router.patch(
     "/admin/models/capabilities",
     response_model=LlmAdminModelRead,
-    summary="Update known model capabilities",
+    summary="Обновить известные возможности модели",
     description=(
         "Только platform admin. Переданные значения обновляют capabilities последней "
         "версии; null удаляет значение и означает, что оно не проверено."

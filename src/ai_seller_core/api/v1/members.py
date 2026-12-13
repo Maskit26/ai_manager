@@ -46,7 +46,7 @@ def _member_response(membership: AccountMembership) -> dict[str, Any]:
 @router.get(
     "",
     response_model=AccountMemberListResponse,
-    summary="List account members",
+    summary="Получить список участников аккаунта",
     description=(
         "Возвращает участников текущего аккаунта с их ролями и статусами. "
         "Вход: Bearer JWT с правом `members:read`; параметры и тело не нужны. "
@@ -72,7 +72,7 @@ async def list_members(
     "",
     response_model=AccountMemberRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Add an account member",
+    summary="Добавить участника аккаунта",
     description=(
         "Добавляет пользователя в текущий аккаунт. "
         "Вход: JSON `user_id` (UUID) и `role` (`admin` или `operator`), "
@@ -111,7 +111,7 @@ async def create_member(
 @router.patch(
     "/{user_id}",
     response_model=AccountMemberRead,
-    summary="Change an account member role or status",
+    summary="Изменить роль или статус участника аккаунта",
     description=(
         "Изменяет роль или статус участника аккаунта. Вход: `user_id` (UUID) в пути, "
         "ровно одно поле в JSON — `role` (`admin`/`operator`) либо `status` (`active`/`disabled`), "
@@ -164,7 +164,7 @@ async def update_member(
 @router.delete(
     "/{user_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Remove an account member",
+    summary="Удалить участника аккаунта",
     description=(
         "Удаляет участника текущего аккаунта. "
         "Вход: `user_id` (UUID) в пути и заголовок `Idempotency-Key`; "

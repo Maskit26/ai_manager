@@ -224,7 +224,7 @@ def _normalize_update(update: MaxWebhookUpdate) -> tuple[str, dict[str, Any], bo
 @router.post(
     "/webhooks/max/{project_id}/{channel_id}",
     status_code=status.HTTP_200_OK,
-    summary="Receive MAX webhook",
+    summary="Принять webhook от MAX",
     description=(
         "Принимает обновление от MAX для канала проекта. "
         "Вход: `project_id` и `channel_id` в пути, JSON обновления и заголовок "

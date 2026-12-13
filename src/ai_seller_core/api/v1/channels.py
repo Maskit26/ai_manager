@@ -208,7 +208,7 @@ async def _register_max_webhook(
     "/projects/{project_id}/channels/connect",
     response_model=MaxChannelConnectResponse,
     status_code=status.HTTP_200_OK,
-    summary="Connect a supported channel provider",
+    summary="Подключить поддерживаемого провайдера канала",
     description=(
         "Подключает поддерживаемый канал к проекту; сейчас реализован только MAX. "
         "Вход: `project_id` в пути, JSON с `provider` и одним из полей "
@@ -225,7 +225,7 @@ async def _register_max_webhook(
     "/projects/{project_id}/channels/max/connect",
     response_model=MaxChannelConnectResponse,
     status_code=status.HTTP_200_OK,
-    summary="Connect MAX channel to project",
+    summary="Подключить канал MAX к проекту",
     description=(
         "Подключает бота MAX как канал проекта и регистрирует вебхук. "
         "Вход: `project_id` в пути, JSON `bot_access_token`, Bearer JWT "

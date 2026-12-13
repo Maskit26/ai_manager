@@ -14,7 +14,7 @@ router = APIRouter(
 @router.get(
     "",
     response_model=AccountRead,
-    summary="Get current account",
+    summary="Получить текущий аккаунт",
     description=(
         "Возвращает сведения об аккаунте, определённом по учётным данным пользователя. "
         "Вход: Bearer JWT; `account_id` берётся из токена, тело и параметры не нужны. "

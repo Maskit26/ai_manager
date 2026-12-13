@@ -71,6 +71,7 @@ _CURRENT_SUBSCRIPTION_STATUSES = ("trial", "active", "grace_period", "parking")
 
 @router.get(
     "/billing/plans",
+    summary="Получить список тарифов и пакетов Dancoin",
     response_model=BillingPlansResponse,
     description=(
         "Возвращает активные тарифы и пакеты Dancoin. Вход: Bearer JWT с правом `billing:read`; "
@@ -130,6 +131,7 @@ async def list_billing_plans(
 
 @router.get(
     "/billing/subscription",
+    summary="Получить подписку и права аккаунта",
     response_model=BillingSubscriptionResponse,
     description=(
         "Возвращает подписку аккаунта и рассчитанные для него entitlements. "
@@ -212,6 +214,7 @@ async def read_subscription(
 
 @router.get(
     "/billing/dancoin",
+    summary="Получить баланс и историю операций Dancoin",
     response_model=DancoinResponse,
     description=(
         "Возвращает баланс Dancoin и страницу истории транзакций аккаунта. "
@@ -282,6 +285,7 @@ async def read_dancoin(
 
 @router.post(
     "/billing/subscription/change",
+    summary="Запланировать смену тарифа",
     response_model=SubscriptionChangeResponse,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
@@ -318,6 +322,7 @@ async def change_subscription(
 
 @router.post(
     "/billing/checkout",
+    summary="Создать счёт и начать оплату подписки",
     response_model=CheckoutResponse,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
@@ -370,6 +375,7 @@ async def checkout_subscription(
 
 @router.post(
     "/billing/dancoin/purchase",
+    summary="Создать счёт на покупку Dancoin",
     response_model=CheckoutResponse,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
@@ -437,6 +443,7 @@ async def purchase_dancoin(
 
 @router.post(
     "/billing/refund-requests",
+    summary="Создать заявку на возврат платежа",
     response_model=RefundRequestRead,
     status_code=status.HTTP_202_ACCEPTED,
     description=(
@@ -482,6 +489,7 @@ async def request_refund(
 
 @router.get(
     "/billing/invoices",
+    summary="Получить список счетов аккаунта",
     response_model=InvoicePageResponse,
     description=(
         "Возвращает страницу счетов текущего аккаунта. "
@@ -532,6 +540,7 @@ async def list_invoices(
 
 @router.get(
     "/billing/usage",
+    summary="Получить историю потребления ресурсов аккаунта",
     response_model=UsagePageResponse,
     tags=["LLM"],
     description=(

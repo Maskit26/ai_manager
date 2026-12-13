@@ -60,7 +60,7 @@ class OperationStatusRead(BaseModel):
 @router.get(
     "/{operation_id}",
     response_model=OperationStatusRead,
-    summary="Get the status of an asynchronous operation",
+    summary="Получить статус асинхронной операции",
     description=(
         "Возвращает статус фоновой операции по `operation_id` (UUID). Требуется "
         "Bearer JWT со scope `dialogs:read`: владелец или администратор видит "

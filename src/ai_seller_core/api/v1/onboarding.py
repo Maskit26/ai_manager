@@ -23,7 +23,7 @@ router = APIRouter(
 @router.post(
     "",
     response_model=OnboardingAccountRead,
-    summary="Provision an account and its initial owner",
+    summary="Создать аккаунт и назначить его первого владельца",
     description=(
         "Создаёт аккаунт и связывает внешнего владельца с аккаунтом. "
         "Вход: проверка `AUTH_EXCHANGE_SERVER_CREDENTIAL` в Bearer-заголовке, "
