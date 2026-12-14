@@ -25,6 +25,7 @@ AGENT_CONFIG_JSON_V1_EXAMPLE: dict[str, Any] = {
         "scenarios": [
             {
                 "id": "greeting",
+                "name": "Greeting",
                 "group_id": "greetings",
                 "enabled": True,
                 "priority": 100,
@@ -304,7 +305,9 @@ class AgentDraftUpdateRequest(BaseModel):
     layout: dict[str, Any] | None = Field(
         default=None,
         description=(
-            "Optional editor layout; null or omitted preserves the saved layout, {} clears it."
+            "Optional editor-only layout. Canonical schema v2 stores node positions and viewport "
+            "inside each scenario ID; null or omitted preserves the saved layout, {} clears it. "
+            "Legacy schema v1 may be migrated by the editor using editor-schema metadata."
         ),
     )
 
@@ -315,9 +318,8 @@ class AgentDraftUpdateRequest(BaseModel):
                 {
                     "config": AGENT_CONFIG_JSON_V1_EXAMPLE,
                     "layout": {
-                        "schema_version": 1,
-                        "nodes": {},
-                        "viewport": {"x": 0, "y": 0, "zoom": 1},
+                        "schema_version": 2,
+                        "scenarios": {},
                     },
                 }
             ]
@@ -366,6 +368,7 @@ class AgentDraftValidateResponse(BaseModel):
 
 class AgentEditorSchemaRead(BaseModel):
     schema_version: int
+    scenario: dict[str, Any]
     nodes: list[dict[str, Any]]
     agent_fields: list[dict[str, Any]]
     edge: dict[str, Any]
@@ -390,7 +393,10 @@ class AgentStateRead(BaseModel):
     )
     draft_layout: dict[str, Any] = Field(
         default_factory=dict,
-        description="Editor-only layout, stored separately from config and releases.",
+        description=(
+            "Editor-only layout, stored separately from config and releases. Canonical schema v2 "
+            "keeps positions and viewport scoped to scenario IDs; older drafts may still contain v1."
+        ),
     )
 
     model_config = ConfigDict(
@@ -404,9 +410,8 @@ class AgentStateRead(BaseModel):
                     "draft_revision": 1,
                     "draft_config": AGENT_CONFIG_JSON_V1_EXAMPLE,
                     "draft_layout": {
-                        "schema_version": 1,
-                        "nodes": {},
-                        "viewport": {"x": 0, "y": 0, "zoom": 1},
+                        "schema_version": 2,
+                        "scenarios": {},
                     },
                 }
             ]

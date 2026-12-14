@@ -114,8 +114,8 @@ async def _execute_agent_write(
     summary="Получить схему редактора сценариев",
     description=(
         "Возвращает machine-readable schema для React Flow и visual editor: "
-        "допустимые типы узлов, JSON Schema полей, controls, правила edges "
-        "и schema layout."
+        "поля сценария, допустимые типы узлов, JSON Schema полей, controls, правила edges, "
+        "layout v2 с пространствами по scenario ID и миграцию legacy layout v1."
     ),
 )
 async def get_agent_editor_schema(

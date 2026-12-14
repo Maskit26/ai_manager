@@ -92,6 +92,17 @@ def build_editor_schema(tool_registry: ToolRegistry | None = None) -> dict[str, 
     }
     return {
         "schema_version": CURRENT_SCENARIO_GRAPH_VERSION,
+        "scenario": {
+            "label": "Сценарий",
+            "fields": {
+                "id": {"control": "readonly"},
+                "name": {"control": "text", "required_for_new": True},
+                "group_id": {"control": "select", "options_source": "scenario_groups"},
+                "enabled": {"control": "switch"},
+                "priority": {"control": "number"},
+                "entry_node_id": {"control": "readonly"},
+            },
+        },
         "agent_fields": [
             {
                 "path": "model_settings.model_id",
@@ -126,37 +137,62 @@ def build_editor_schema(tool_registry: ToolRegistry | None = None) -> dict[str, 
             },
         },
         "layout": {
+            "legacy_schema_versions": [1],
+            "legacy_schema": {
+                "schema_version": 1,
+                "node_keying": "node_id",
+                "viewport_scope": "global",
+                "node_fields": ["position", "width", "height", "selected", "style"],
+            },
+            "legacy_migration": {
+                "from_schema_version": 1,
+                "rule": (
+                    "For each scenario, map legacy nodes[node_id] to "
+                    "scenarios[scenario_id].nodes[node_id] and copy the legacy "
+                    "global viewport to that scenario. If node IDs were shared "
+                    "between scenarios, copy the old position to each occurrence."
+                ),
+            },
             "schema": {
                 "type": "object",
                 "properties": {
-                    "schema_version": {"type": "integer", "const": 1},
-                    "nodes": {
+                    "schema_version": {"type": "integer", "const": 2},
+                    "scenarios": {
                         "type": "object",
                         "additionalProperties": {
                             "type": "object",
                             "properties": {
-                                "position": {
+                                "nodes": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                        "type": "object",
+                                        "properties": {
+                                            "position": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "x": {"type": "number"},
+                                                    "y": {"type": "number"},
+                                                },
+                                                "required": ["x", "y"],
+                                            },
+                                            "width": {"type": "number", "minimum": 0},
+                                            "height": {"type": "number", "minimum": 0},
+                                            "selected": {"type": "boolean"},
+                                            "style": {"type": "object"},
+                                        },
+                                        "additionalProperties": True,
+                                    },
+                                },
+                                "viewport": {
                                     "type": "object",
                                     "properties": {
                                         "x": {"type": "number"},
                                         "y": {"type": "number"},
+                                        "zoom": {"type": "number"},
                                     },
-                                    "required": ["x", "y"],
                                 },
-                                "width": {"type": "number", "minimum": 0},
-                                "height": {"type": "number", "minimum": 0},
-                                "selected": {"type": "boolean"},
-                                "style": {"type": "object"},
                             },
                             "additionalProperties": True,
-                        },
-                    },
-                    "viewport": {
-                        "type": "object",
-                        "properties": {
-                            "x": {"type": "number"},
-                            "y": {"type": "number"},
-                            "zoom": {"type": "number"},
                         },
                     },
                 },

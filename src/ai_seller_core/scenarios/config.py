@@ -165,12 +165,20 @@ class ScenarioEdge(_StrictModel):
 
 class Scenario(_StrictModel):
     id: NonEmptyString
+    name: NonEmptyString | None = None
     group_id: NonEmptyString
     enabled: bool
     priority: int
     entry_node_id: NonEmptyString
     nodes: Annotated[list[ScenarioNode], Field(min_length=1)]
     edges: list[ScenarioEdge]
+
+    @field_validator("name")
+    @classmethod
+    def reject_blank_name(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("scenario name must not be blank")
+        return value
 
 
 class ScenarioGraph(_StrictModel):

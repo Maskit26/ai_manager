@@ -1002,9 +1002,17 @@ def test_agent_draft_route_saves_layout_separately_and_preserves_when_omitted(
     )
     agent = Agent(id=str(uuid4()), project_id=project.id, status="draft")
     original_layout = {
-        "schema_version": 1,
-        "nodes": {"trigger-1": {"position": {"x": 20, "y": 40}}},
-        "viewport": {"x": 0, "y": 0, "zoom": 1},
+        "schema_version": 2,
+        "scenarios": {
+            "scenario-a": {
+                "nodes": {"trigger-1": {"position": {"x": 20, "y": 40}}},
+                "viewport": {"x": 0, "y": 0, "zoom": 1},
+            },
+            "scenario-b": {
+                "nodes": {"trigger-1": {"position": {"x": 200, "y": 400}}},
+                "viewport": {"x": 10, "y": 20, "zoom": 0.75},
+            },
+        },
     }
     config = {"prompt": "updated", "scenario_graph": _valid_scenario_graph()}
     response_config = config
