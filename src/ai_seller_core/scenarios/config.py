@@ -29,7 +29,7 @@ class ResponseSettings(_StrictModel):
     unmatched_action: Literal["handoff_to_operator"] | None = None
     operator_accept_timeout_seconds: int = Field(default=30, ge=1)
     operator_search_window_minutes: int = Field(default=5, ge=1)
-    after_missed_action: Literal["pause", "resume_on_unmatched"] = "pause"
+    after_missed_action: Literal["pause", "resume_on_unmatched"] = "resume_on_unmatched"
 
 
 class ScenarioGroup(_StrictModel):

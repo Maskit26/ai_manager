@@ -64,9 +64,20 @@ def _llm_node_output_schema(node: LlmNode) -> dict[str, object]:
 
 
 class LLMNodeExecutionError(ValueError):
-    def __init__(self, message: str, *, usage: LLMUsage | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: LLMUsage | None = None,
+        code: str | None = None,
+        scenario_id: str | None = None,
+        node_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.usage = usage
+        self.code = code
+        self.scenario_id = scenario_id
+        self.node_id = node_id
 
 
 @dataclass(frozen=True)
@@ -452,6 +463,9 @@ class ProviderLLMNodeExecutor:
             raise LLMNodeExecutionError(
                 str(exc),
                 usage=aggregate_llm_usage(call_usages),
+                code=exc.code,
+                scenario_id=scenario_id,
+                node_id=node.id,
             ) from exc
         return LLMNodeExecution(
             response_text=execution.response_text,
@@ -552,7 +566,8 @@ def parse_llm_node_execution(
     if stage_complete:
         if not isinstance(outcome, str) or outcome not in declared_outcomes:
             raise LLMNodeExecutionError(
-                "Completed LLM node selected an unknown outcome"
+                "Completed LLM node selected an unknown outcome",
+                code="unknown_outcome",
             )
         if missing_required:
             raise LLMNodeExecutionError(

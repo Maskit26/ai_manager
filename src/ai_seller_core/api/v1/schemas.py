@@ -17,7 +17,7 @@ AGENT_CONFIG_JSON_V1_EXAMPLE: dict[str, Any] = {
         "unmatched_action": "handoff_to_operator",
         "operator_accept_timeout_seconds": 30,
         "operator_search_window_minutes": 5,
-        "after_missed_action": "pause",
+        "after_missed_action": "resume_on_unmatched",
     },
     "scenario_graph": {
         "schema_version": 1,
@@ -298,7 +298,7 @@ class AgentDraftUpdateRequest(BaseModel):
             "response_settings, and scenario_graph (JSON v1). "
             "response_settings.operator_accept_timeout_seconds defaults to 30, "
             "operator_search_window_minutes defaults to 5, and after_missed_action "
-            "defaults to pause."
+            "defaults to resume_on_unmatched."
         ),
         examples=[AGENT_CONFIG_JSON_V1_EXAMPLE],
     )

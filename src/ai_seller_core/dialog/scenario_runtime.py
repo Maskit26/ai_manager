@@ -190,10 +190,29 @@ class ScenarioRuntime:
                 config={"recursion_limit": 66},
             )
         except LLMNodeExecutionError as exc:
+            if exc.code == "unknown_outcome":
+                logging.getLogger(__name__).warning(
+                    "LLM node selected an unknown outcome; returning clarification prompt",
+                    extra={
+                        "scenario_id": scenario.id,
+                        "correlation_id": message.correlation_id,
+                        "error_code": exc.code,
+                    },
+                )
+                return DialogRuntimeResult(
+                    outbound_texts=(
+                        "Не смог обработать ваш запрос. Попробуйте задать его по-другому.",
+                    ),
+                    stage_complete=False,
+                    active_scenario_id=exc.scenario_id or scenario.id,
+                    active_node_id=exc.node_id,
+                    llm_usage=exc.usage,
+                )
             logging.getLogger(__name__).warning(
                 "LLM node response rejected; handing off to operator",
                 extra={
                     "scenario_id": scenario.id,
+                    "correlation_id": message.correlation_id,
                     "error_reason": str(exc),
                     "handoff_reason": f"invalid_llm_result:{scenario.id}",
                 },
@@ -386,6 +405,9 @@ def _build_node(
                 raise LLMNodeExecutionError(
                     str(exc),
                     usage=aggregate_llm_usage(failed_usages),
+                    code=exc.code,
+                    scenario_id=exc.scenario_id or scenario_id,
+                    node_id=exc.node_id or node.id,
                 ) from exc
             llm_usages = state.get("llm_usages", ())
             if execution.usage is not None:
@@ -396,6 +418,9 @@ def _build_node(
                     raise LLMNodeExecutionError(
                         "LLM node selected an unknown outcome",
                         usage=aggregate_llm_usage(llm_usages),
+                        code="unknown_outcome",
+                        scenario_id=scenario_id,
+                        node_id=node.id,
                     )
             elif execution.outcome is not None:
                 raise LLMNodeExecutionError(

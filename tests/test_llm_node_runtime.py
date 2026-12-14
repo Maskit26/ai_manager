@@ -256,7 +256,7 @@ async def test_incomplete_llm_node_persists_cursor_and_resumes_same_node() -> No
 
 
 @pytest.mark.anyio
-async def test_llm_result_rejects_unknown_outcome() -> None:
+async def test_llm_result_unknown_outcome_returns_clarification_without_handoff() -> None:
     provider = _Provider(
         json.dumps(
             {
@@ -281,8 +281,13 @@ async def test_llm_result_rejects_unknown_outcome() -> None:
         )
     )
 
-    assert result.handoff_reason == "invalid_llm_result:recommend"
-    assert result.outbound_texts == ()
+    assert result.handoff_reason is None
+    assert result.outbound_texts == (
+        "Не смог обработать ваш запрос. Попробуйте задать его по-другому.",
+    )
+    assert result.active_scenario_id == "recommend"
+    assert result.active_node_id == "collect"
+    assert result.stage_complete is False
 
 
 @pytest.mark.anyio

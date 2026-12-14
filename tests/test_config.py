@@ -16,7 +16,7 @@ def test_response_settings_defaults_operator_handoff_policy() -> None:
 
     assert settings.operator_accept_timeout_seconds == 30
     assert settings.operator_search_window_minutes == 5
-    assert settings.after_missed_action == "pause"
+    assert settings.after_missed_action == "resume_on_unmatched"
 
 
 def test_response_settings_accepts_per_agent_operator_timings() -> None:
