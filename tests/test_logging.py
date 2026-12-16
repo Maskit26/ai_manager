@@ -13,7 +13,7 @@ def _settings(**overrides: object) -> Settings:
     return Settings(
         _env_file=None,
         database_url="postgresql+asyncpg://user:db-secret@localhost/database",
-        qdrant_api_key="qdrant-secret",
+        search_index_api_key="search_index-secret",
         **overrides,
     )
 
@@ -94,7 +94,7 @@ def test_json_logging_redacts_secrets_and_includes_safe_diagnostic_extras() -> N
                 ),
             )
             try:
-                raise RuntimeError("provider rejected token=qdrant-secret standalone-secret")
+                raise RuntimeError("provider rejected token=search_index-secret standalone-secret")
             except RuntimeError:
                 logging.getLogger("logging-test").exception(
                     "Background job failed",
@@ -142,7 +142,7 @@ def test_json_logging_redacts_secrets_and_includes_safe_diagnostic_extras() -> N
         assert record["tool_call_count"] == 0
         assert record["error_reason"] == "invalid_json"
         assert record["handoff_reason"] == "invalid_llm_result:scenario-1"
-        assert "qdrant-secret" not in rendered
+        assert "search_index-secret" not in rendered
         assert "standalone-secret" not in rendered
         assert "private-payload" not in rendered
     finally:

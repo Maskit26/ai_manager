@@ -142,11 +142,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 ).run()
             )
             stack.push_async_callback(_stop_background_task, poller_task)
-            app.state.qdrant_client = None
-            if settings.qdrant_url is not None:
-                app.state.qdrant_client = await stack.enter_async_context(
-                    httpx.AsyncClient(timeout=2.0)
-                )
             logger.info("API application started")
             yield
     except Exception:

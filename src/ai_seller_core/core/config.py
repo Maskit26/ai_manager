@@ -23,9 +23,6 @@ class Settings(BaseSettings):
     auth_exchange_server_credential: SecretStr | None = None
     platform_admin_api_key: SecretStr | None = None
     database_url: SecretStr
-    qdrant_url: AnyHttpUrl | None = None
-    qdrant_api_key: SecretStr | None = None
-    qdrant_collection_name: str = Field(default="ai_seller_vectors", min_length=1)
     llm_base_url: AnyHttpUrl | None = None
     llm_api_key: SecretStr | None = None
     llm_auth_url: AnyHttpUrl | None = None
@@ -76,7 +73,6 @@ class Settings(BaseSettings):
         return value
 
     @field_validator(
-        "qdrant_api_key",
         "llm_api_key",
         "secret_encryption_key",
         "jwt_standalone_secret",

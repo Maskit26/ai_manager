@@ -26,7 +26,6 @@ def build_handlers(
     llm_api_client: httpx.AsyncClient,
 ) -> dict[str, JobHandler]:
     from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
-    from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
     from ai_seller_core.dialog.llm_node_executor import (
         LLMNodeExecutionError,
         ProviderLLMNodeExecutor,
@@ -154,28 +153,6 @@ def build_handlers(
         )
 
     from ai_seller_core.jobs.production_handlers import build_production_handlers
-    from ai_seller_core.persistence.project_deletion import QdrantProjectVectorStore
-
-    knowledge_vector_store = None
-    if settings.qdrant_url is not None:
-        knowledge_vector_store = QdrantProjectVectorStore(
-            llm_api_client,
-            qdrant_url=str(settings.qdrant_url),
-            collection_name=settings.qdrant_collection_name,
-            api_key=(
-                settings.qdrant_api_key.get_secret_value()
-                if settings.qdrant_api_key is not None
-                else None
-            ),
-        )
-
-        def knowledge_search_executor_factory():
-            return build_knowledge_search_executor(
-                session_factory=session_factory,
-                embedding_provider_factory=_embedding_provider_factory,
-                vector_store=knowledge_vector_store,
-            )
-
     return build_production_handlers(
         worker_id=worker_id,
         lease_seconds=settings.job_lease_seconds,
@@ -183,7 +160,6 @@ def build_handlers(
         session_factory=session_factory,
         llm_node_executor_factory=_llm_node_executor_factory,
         embedding_provider_factory=_embedding_provider_factory,
-        knowledge_vector_store=knowledge_vector_store,
     )
 
 

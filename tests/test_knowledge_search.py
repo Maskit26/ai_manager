@@ -75,7 +75,7 @@ async def test_knowledge_search_uses_active_generation_billed_embedding_and_scop
     monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)
 
     class _VectorStore:
-        async def search_knowledge_points(self, **kwargs):
+        async def search_knowledge_documents(self, **kwargs):
             assert kwargs == {
                 "project_id": "project-1",
                 "generation_id": "generation-1",
@@ -88,7 +88,7 @@ async def test_knowledge_search_uses_active_generation_billed_embedding_and_scop
     executor = knowledge_search.build_knowledge_search_executor(
         session_factory=session_factory,
         embedding_provider_factory=lambda model_id: SimpleNamespace(model_id=model_id),
-        vector_store=_VectorStore(),
+        search_index=_VectorStore(),
         registry=registry,
     )
     executor._audit_sink = _Audit()
@@ -130,13 +130,13 @@ async def test_knowledge_search_returns_empty_without_active_generation(monkeypa
     monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)
 
     class _VectorStore:
-        async def search_knowledge_points(self, **_kwargs):
-            pytest.fail("No Qdrant call expected without an active generation")
+        async def search_knowledge_documents(self, **_kwargs):
+            pytest.fail("No SearchIndex call expected without an active generation")
 
     executor = knowledge_search.build_knowledge_search_executor(
         session_factory=lambda: _Session(),
         embedding_provider_factory=lambda _model_id: pytest.fail("No provider expected"),
-        vector_store=_VectorStore(),
+        search_index=_VectorStore(),
         registry=ToolRegistry(),
     )
     executor._audit_sink = _Audit()
@@ -172,13 +172,13 @@ async def test_knowledge_search_ignores_non_active_generation(monkeypatch) -> No
     monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)
 
     class _VectorStore:
-        async def search_knowledge_points(self, **_kwargs):
-            pytest.fail("No Qdrant call expected for a non-active generation")
+        async def search_knowledge_documents(self, **_kwargs):
+            pytest.fail("No SearchIndex call expected for a non-active generation")
 
     executor = knowledge_search.build_knowledge_search_executor(
         session_factory=lambda: _Session(),
         embedding_provider_factory=lambda _model_id: pytest.fail("No provider expected"),
-        vector_store=_VectorStore(),
+        search_index=_VectorStore(),
         registry=ToolRegistry(),
     )
     executor._audit_sink = _Audit()

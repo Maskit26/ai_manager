@@ -12,7 +12,7 @@ Backend-сервис «ИИ-продавец». Архитектурный ис�
 - Основа Inbox/дедупликации, фоновых jobs с lease/retry/dead-letter, Outbox и session fencing
 - Начальный Dialog Runtime с контрактами LLM provider, sanitizer и tool executor
 
-Интеграции MAX, LLM provider, Qdrant и Redis, предметные обработчики диалога, каталога и индексации ещё не подключены. Redis остаётся необязательным ускорителем; durable jobs хранятся в PostgreSQL.
+Интеграции MAX, LLM provider, Meilisearch и Redis, предметные обработчики диалога, каталога и индексации ещё не подключены. Redis остаётся необязательным ускорителем; durable jobs хранятся в PostgreSQL.
 
 ## Запуск локально
 
@@ -28,9 +28,9 @@ uv run uvicorn ai_seller_core.main:app --reload
 
 ### Профили конфигурации
 
-`APP_ENV` принимает `development`, `test`, `staging` или `production`. `DATABASE_URL` обязателен для всех профилей и должен использовать драйвер `postgresql+asyncpg`. Для `staging` и `production` также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. Закрытый JWT-ключ и серверный credential храните только в защищённом deployment secret store; credential напрямую защищает серверные Bitrix endpoints. `QDRANT_API_KEY` задаётся только при включённой аутентификации Qdrant.
+`APP_ENV` принимает `development`, `test`, `staging` или `production`. `DATABASE_URL` обязателен для всех профилей и должен использовать драйвер `postgresql+asyncpg`. Для `staging` и `production` также обязательны `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. Закрытый JWT-ключ и серверный credential храните только в защищённом deployment secret store; credential напрямую защищает серверные Bitrix endpoints.
 
-В development-профиле адрес Qdrant можно оставить локальным или не задавать. Credentials внешних AI/API-интеграций для запуска приложения не требуются. В production настройте значения через окружение процесса или защищённое хранилище секретов, а не через файл в репозитории.
+Credentials внешних AI/API-интеграций для запуска приложения не требуются. В production настройте значения через окружение процесса или защищённое хранилище секретов, а не через файл в репозитории.
 
 `LOG_LEVEL` задаёт уровень логов (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`), а `LOG_FORMAT` — общий формат (`json` или `text`). Одинаковые настройки применяются к API и worker; логи содержат тип процесса и безопасные идентификаторы задач, но не payload или credentials.
 
@@ -50,7 +50,7 @@ uv sync --frozen
 Copy-Item .env.example .env
 ```
 
-Отредактируйте `.env`: укажите рабочий `DATABASE_URL` для PostgreSQL. Не коммитьте `.env` и не оставляйте в нём примерные пароли. Для локального профиля Qdrant можно не запускать; тогда `/health` будет отвечать, а `/ready` сообщит `not_configured` и вернёт HTTP 503.
+Отредактируйте `.env`: укажите рабочий `DATABASE_URL` для PostgreSQL. Не коммитьте `.env` и не оставляйте в нём примерные пароли. Поисковый движок пока не подключён к runtime; `/ready` проверяет только PostgreSQL.
 
 Примените миграции и запустите процессы в отдельных терминалах:
 
@@ -63,7 +63,7 @@ uv run uvicorn ai_seller_core.main:app --host 127.0.0.1 --port 8000 --reload
 uv run ai-seller-worker --queue inbound_dialog
 ```
 
-Остановите каждый процесс отдельно сочетанием `Ctrl+C`. Проверьте `/health` (liveness), `/ready` (PostgreSQL и Qdrant) и `/docs`:
+Остановите каждый процесс отдельно сочетанием `Ctrl+C`. Проверьте `/health` (liveness), `/ready` (PostgreSQL) и `/docs`:
 
 ```powershell
 Invoke-WebRequest http://127.0.0.1:8000/health
@@ -73,7 +73,7 @@ Start-Process http://127.0.0.1:8000/docs
 
 ## Установка на Linux-сервер без контейнеров
 
-Ниже приведён пример для Ubuntu 24.04 с `systemd`. Используйте поддерживаемые версии PostgreSQL и Qdrant и не публикуйте их порты в интернет.
+Ниже приведён пример для Ubuntu 24.04 с `systemd`. Используйте поддерживаемую версию PostgreSQL и не публикуйте её порт в интернет. Meilisearch будет развёрнут отдельной закрытой службой при реализации поискового runtime.
 
 1. Установите системный Python 3.12 и `uv`. Приложение использует системную установку Python, чтобы служебный пользователь и systemd не зависели от Python-файлов в домашнем каталоге администратора.
 
@@ -96,7 +96,7 @@ Start-Process http://127.0.0.1:8000/docs
    ```
 
    Разрешите подключение только с узла приложения/локального интерфейса и используйте отдельный сильный пароль для `DATABASE_URL`.
-3. Установите Qdrant как отдельную системную службу по [официальной инструкции Qdrant](https://qdrant.tech/documentation/guides/installation/). Ограничьте сетевой доступ к нему; задайте `QDRANT_URL` и, если включена аутентификация, `QDRANT_API_KEY`.
+3. При реализации поискового runtime установите Meilisearch как отдельную закрытую системную службу по [официальной инструкции Meilisearch](https://www.meilisearch.com/docs/learn/self_hosted/getting_started_with_self_hosted); параметры подключения будут добавлены в конфигурацию приложения.
 4. Создайте системного пользователя и разместите проверенный релиз приложения в `/opt/ai-seller-core`. Код и виртуальное окружение должны быть доступны на чтение/исполнение служебному пользователю:
 
    ```sh
@@ -120,7 +120,7 @@ Start-Process http://127.0.0.1:8000/docs
    sudoedit /etc/ai-seller-core/app.env
    ```
 
-   Не помещайте секреты в unit-файлы, командную строку или Git. Укажите как минимум `APP_ENV=production` и `DATABASE_URL`; для production также обязательны `QDRANT_URL`, `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. `JWT_PUBLIC_KEYS` должен содержать публичный ключ, соответствующий активному `kid`; приватный ключ и серверный credential должны поступать из защищённого хранилища. `QDRANT_API_KEY` задавайте только при включённой аутентификации. Требования к формату ключа шифрования должны быть согласованы с реализацией шифрования; не используйте для него пароль БД или фиктивное значение. После редактирования проверьте владельца/права: файл должен принадлежать `root:ai-seller` с режимом `0640`, каталог — иметь режим `0750`.
+   Не помещайте секреты в unit-файлы, командную строку или Git. Укажите как минимум `APP_ENV=production` и `DATABASE_URL`; для production также обязательны `SECRET_ENCRYPTION_KEY`, `JWT_PUBLIC_KEYS`, `JWT_PRIVATE_KEY`, `JWT_ACTIVE_KID` и `AUTH_EXCHANGE_SERVER_CREDENTIAL`. `JWT_PUBLIC_KEYS` должен содержать публичный ключ, соответствующий активному `kid`; приватный ключ и серверный credential должны поступать из защищённого хранилища. Требования к формату ключа шифрования должны быть согласованы с реализацией шифрования; не используйте для него пароль БД или фиктивное значение. После редактирования проверьте владельца/права: файл должен принадлежать `root:ai-seller` с режимом `0640`, каталог — иметь режим `0750`.
 
    Сгенерируйте случайный `AUTH_EXCHANGE_SERVER_CREDENTIAL` (например, `python -c "import secrets; print(secrets.token_urlsafe(48))"`). Задайте одно и то же значение в защищённой конфигурации backend и в серверной конфигурации Bitrix; backend проверяет его напрямую на защищённых серверных endpoints. Не передавайте credential браузеру.
 
@@ -195,11 +195,11 @@ Start-Process http://127.0.0.1:8000/docs
 
    Для отдельных операций используйте `sudo systemctl restart ai-seller-api`, `sudo systemctl stop ai-seller-api`, `sudo systemctl restart ai-seller-worker` или `sudo systemctl stop ai-seller-worker`. Сбой и перезапуск одного процесса не требуют остановки другого. Просматривайте логи через `sudo journalctl -u ai-seller-api -f` и `sudo journalctl -u ai-seller-worker -f`.
 
-   Ограничьте доступ к порту API локальным интерфейсом и используйте reverse proxy с TLS, если API должен быть доступен извне. После запуска проверьте `curl -i http://127.0.0.1:8000/health` и `curl -i http://127.0.0.1:8000/ready`; `/ready` возвращает 503, если PostgreSQL или настроенный Qdrant недоступны. `/docs` доступен по `http://127.0.0.1:8000/docs`.
+   Ограничьте доступ к порту API локальным интерфейсом и используйте reverse proxy с TLS, если API должен быть доступен извне. После запуска проверьте `curl -i http://127.0.0.1:8000/health` и `curl -i http://127.0.0.1:8000/ready`; `/ready` возвращает 503, если PostgreSQL недоступен. `/docs` доступен по `http://127.0.0.1:8000/docs`.
 
 ### Что требуется для запуска и обработки
 
-- Для старта API и worker обязательна доступная PostgreSQL и корректный `DATABASE_URL`. Qdrant можно не настраивать в локальном профиле, но тогда readiness будет неуспешна; для `staging` и `production` `QDRANT_URL` обязателен.
+- Для старта API и worker обязательна доступная PostgreSQL и корректный `DATABASE_URL`. Meilisearch выбран целевым поисковым движком, но его runtime-интеграция ещё не реализована.
 - Credentials внешнего AI-шлюза не нужны для запуска API, Swagger UI или worker. Worker обрабатывает inbound-события по опубликованному `scenario_graph` и атомарно сохраняет ответы в Outbox. Оба worker-окружения используют общий MAX sender: он отправляет ответ в `POST /messages` и сохраняет статус и ID сообщения. Ошибки подключения до отправки и HTTP 429 повторяются с ограниченным backoff; неоднозначные timeout/HTTP 408/5xx сохраняются как `delivery_unknown` без повторов, а постоянные ошибки и исчерпание попыток — как `failed`.
 - Redis и объектное хранилище для описанного локального и серверного запуска не требуются.
 
@@ -220,10 +220,10 @@ uv run pytest tests\test_accounts_projects.py
 ```
 
 Liveness: `http://127.0.0.1:8000/health`
-Readiness (PostgreSQL and Qdrant): `http://127.0.0.1:8000/ready`
+Readiness (PostgreSQL): `http://127.0.0.1:8000/ready`
 OpenAPI UI: `http://127.0.0.1:8000/docs`
 
-`/health` reports that the API process is responsive. `/ready` checks PostgreSQL and Qdrant and returns HTTP 503 unless both are available; an unset Qdrant URL is reported as `not_configured`. The API creates and closes its database engine and Qdrant HTTP client within its lifespan.
+`/health` reports that the API process is responsive. `/ready` checks PostgreSQL and returns HTTP 503 when it is unavailable. Meilisearch is the selected search engine, but no Meilisearch client is currently created by the API.
 
 API и worker запускаются отдельными процессами и терминалами. Для запуска worker выполните:
 

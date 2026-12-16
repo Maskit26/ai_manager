@@ -29,7 +29,7 @@ def test_purge_checks_retention_before_deleting_vector_points(monkeypatch):
         async def begin_nested(self):
             yield
 
-    vector_store = SimpleNamespace(delete_project_points=AsyncMock())
+    search_index = SimpleNamespace(delete_project_documents=AsyncMock())
     retention_elapsed = AsyncMock(return_value=False)
     monkeypatch.setattr(
         project_deletion,
@@ -41,7 +41,7 @@ def test_purge_checks_retention_before_deleting_vector_points(monkeypatch):
     purged = asyncio.run(
         project_deletion.purge_due_project_deletions(
             Session(),
-            vector_store,
+            search_index,
             now=now,
         )
     )
@@ -49,7 +49,7 @@ def test_purge_checks_retention_before_deleting_vector_points(monkeypatch):
     assert purged == 0
     retention_elapsed.assert_awaited_once()
     assert retention_elapsed.await_args.args[2] == now - timedelta(days=30)
-    vector_store.delete_project_points.assert_not_awaited()
+    search_index.delete_project_documents.assert_not_awaited()
     assert request.status == "pending"
     assert request.completed_at is None
 
@@ -77,7 +77,7 @@ def test_purge_continues_after_single_request_failure(monkeypatch, caplog):
         async def begin_nested(self):
             yield
 
-    vector_store = SimpleNamespace(delete_project_points=AsyncMock())
+    search_index = SimpleNamespace(delete_project_documents=AsyncMock())
     delete_rows = AsyncMock(side_effect=[RuntimeError("database failure"), None])
     monkeypatch.setattr(
         project_deletion,
@@ -90,14 +90,14 @@ def test_purge_continues_after_single_request_failure(monkeypatch, caplog):
     purged = asyncio.run(
         project_deletion.purge_due_project_deletions(
             Session(),
-            vector_store,
+            search_index,
             now=now,
         )
     )
 
     assert purged == 1
     assert [request.status for request in requests] == ["pending", "completed"]
-    assert [call.args[0] for call in vector_store.delete_project_points.await_args_list] == [
+    assert [call.args[0] for call in search_index.delete_project_documents.await_args_list] == [
         "project-failed",
         "project-ok",
     ]

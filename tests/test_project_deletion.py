@@ -1,11 +1,9 @@
 import asyncio
-import json
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
-import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -25,8 +23,6 @@ from ai_seller_core.persistence.models import (
     User,
 )
 from ai_seller_core.persistence.project_deletion import (
-    PROJECT_VECTOR_OBJECT_TYPES,
-    QdrantProjectVectorStore,
     archive_project,
     purge_due_project_deletions,
     restore_project,
@@ -97,55 +93,6 @@ def test_retention_elapsed_checks_all_project_data_tables() -> None:
         statement.split('FROM "', 1)[1].split('"', 1)[0] for statement in session.statements
     }
     assert checked_tables == {*PROJECT_SCOPED_TABLES, "projects"}
-
-
-class MockQdrant:
-    def __init__(self, *, failure_status: int | None = None) -> None:
-        self.failure_status = failure_status
-        self.points = [
-            {"id": "chunk-1", "project_id": "project-delete", "object_type": "kb_chunk"},
-            {"id": "product-1", "project_id": "project-delete", "object_type": "product"},
-            {"id": "other-project", "project_id": "other", "object_type": "kb_chunk"},
-        ]
-        self.filters: list[dict[str, str]] = []
-
-    def client(self) -> httpx.AsyncClient:
-        def handle(request: httpx.Request) -> httpx.Response:
-            body = json.loads(request.content)
-            conditions = body["filter"]["must"]
-            values = {condition["key"]: condition["match"]["value"] for condition in conditions}
-            assert set(values) == {"project_id", "object_type"}
-            self.filters.append(values)
-            if self.failure_status is not None:
-                return httpx.Response(self.failure_status)
-            self.points = [
-                point
-                for point in self.points
-                if point["project_id"] != values["project_id"]
-                or point["object_type"] != values["object_type"]
-            ]
-            return httpx.Response(200, json={"result": {"status": "completed"}})
-
-        return httpx.AsyncClient(transport=httpx.MockTransport(handle))
-
-
-def test_qdrant_deletion_filters_by_project_and_object_type() -> None:
-    async def verify() -> None:
-        qdrant = MockQdrant()
-        async with qdrant.client() as client:
-            store = QdrantProjectVectorStore(
-                client,
-                qdrant_url="https://qdrant.example.test",
-                collection_name="test-vectors",
-                api_key="test-key",
-            )
-            await store.delete_project_points("project-delete")
-
-        assert {item["object_type"] for item in qdrant.filters} == set(PROJECT_VECTOR_OBJECT_TYPES)
-        assert all(item["project_id"] == "project-delete" for item in qdrant.filters)
-        assert {point["id"] for point in qdrant.points} == {"other-project"}
-
-    asyncio.run(verify())
 
 
 def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatch) -> None:
@@ -240,41 +187,16 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
                     )
                     assert project.status == "archived"
 
-                not_due_qdrant = MockQdrant()
-                async with not_due_qdrant.client() as client:
-                    store = QdrantProjectVectorStore(
-                        client,
-                        qdrant_url="https://qdrant.example.test",
-                        collection_name="test-vectors",
-                    )
-                    async with session.begin():
-                        await purge_expired_activity(session)
-                        assert (
-                            await purge_due_project_deletions(
-                                session,
-                                store,
-                                now=now + timedelta(days=29),
-                            )
-                            == 0
+                async with session.begin():
+                    await purge_expired_activity(session)
+                    assert (
+                        await purge_due_project_deletions(
+                            session,
+                            None,
+                            now=now + timedelta(days=29),
                         )
-                assert not_due_qdrant.filters == []
-
-                failed_qdrant = MockQdrant(failure_status=503)
-                async with failed_qdrant.client() as client:
-                    store = QdrantProjectVectorStore(
-                        client,
-                        qdrant_url="https://qdrant.example.test",
-                        collection_name="test-vectors",
+                        == 0
                     )
-                    async with session.begin():
-                        assert (
-                            await purge_due_project_deletions(
-                                session,
-                                store,
-                                now=now + timedelta(days=31),
-                            )
-                            == 0
-                        )
 
                 assert (
                     await session.scalar(select(Project.id).where(Project.id == project_id))
@@ -305,87 +227,78 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
                 )
                 await session.rollback()
 
-                qdrant = MockQdrant()
-                async with qdrant.client() as client:
-                    store = QdrantProjectVectorStore(
-                        client,
-                        qdrant_url="https://qdrant.example.test",
-                        collection_name="test-vectors",
+                delete_rows = project_deletion._delete_project_rows
+
+                async def delete_rows_then_fail(
+                    db: AsyncSession,
+                    target_project_id: str,
+                ) -> None:
+                    await delete_rows(db, target_project_id)
+                    raise RuntimeError("simulated failure after SQL deletion")
+
+                with monkeypatch.context() as scoped_monkeypatch:
+                    scoped_monkeypatch.setattr(
+                        project_deletion,
+                        "_delete_project_rows",
+                        delete_rows_then_fail,
                     )
-                    delete_rows = project_deletion._delete_project_rows
-
-                    async def delete_rows_then_fail(
-                        db: AsyncSession,
-                        target_project_id: str,
-                    ) -> None:
-                        await delete_rows(db, target_project_id)
-                        raise RuntimeError("simulated failure after SQL deletion")
-
-                    with monkeypatch.context() as scoped_monkeypatch:
-                        scoped_monkeypatch.setattr(
-                            project_deletion,
-                            "_delete_project_rows",
-                            delete_rows_then_fail,
-                        )
-                        async with session.begin():
-                            assert (
-                                await purge_due_project_deletions(
-                                    session,
-                                    store,
-                                    now=now + timedelta(days=31),
-                                )
-                                == 0
-                            )
-
-                    assert (
-                        await session.scalar(select(Project.id).where(Project.id == project_id))
-                        == project_id
-                    )
-                    assert (
-                        await session.scalar(
-                            select(ProjectDeletionRequest.status).where(
-                                ProjectDeletionRequest.project_id == project_id
-                            )
-                        )
-                        == "pending"
-                    )
-                    await session.rollback()
-
-                    activity_filters_before = len(qdrant.filters)
                     async with session.begin():
-                        channel = await session.get(Channel, (project_id, "web"))
-                        assert channel is not None
-                        previous_updated_at = channel.updated_at
-                        channel.channel_id = "web-updated"
-                        await session.flush()
-                        updated_at = await session.scalar(
-                            select(Channel.updated_at).where(
-                                Channel.project_id == project_id,
-                                Channel.channel_id == "web-updated",
-                            )
-                        )
-                        assert updated_at > previous_updated_at
-                        channel.updated_at = now + timedelta(days=30)
-                        await session.flush()
                         assert (
                             await purge_due_project_deletions(
                                 session,
-                                store,
+                                None,
                                 now=now + timedelta(days=31),
                             )
                             == 0
                         )
-                    assert len(qdrant.filters) == activity_filters_before
 
-                    async with session.begin():
-                        assert (
-                            await purge_due_project_deletions(
-                                session,
-                                store,
-                                now=now + timedelta(days=61),
-                            )
-                            == 1
+                assert (
+                    await session.scalar(select(Project.id).where(Project.id == project_id))
+                    == project_id
+                )
+                assert (
+                    await session.scalar(
+                        select(ProjectDeletionRequest.status).where(
+                            ProjectDeletionRequest.project_id == project_id
                         )
+                    )
+                    == "pending"
+                )
+                await session.rollback()
+
+                async with session.begin():
+                    channel = await session.get(Channel, (project_id, "web"))
+                    assert channel is not None
+                    previous_updated_at = channel.updated_at
+                    channel.channel_id = "web-updated"
+                    await session.flush()
+                    updated_at = await session.scalar(
+                        select(Channel.updated_at).where(
+                            Channel.project_id == project_id,
+                            Channel.channel_id == "web-updated",
+                        )
+                    )
+                    assert updated_at > previous_updated_at
+                    channel.updated_at = now + timedelta(days=30)
+                    await session.flush()
+                    assert (
+                        await purge_due_project_deletions(
+                            session,
+                            None,
+                            now=now + timedelta(days=31),
+                        )
+                        == 0
+                    )
+
+                async with session.begin():
+                    assert (
+                        await purge_due_project_deletions(
+                            session,
+                            None,
+                            now=now + timedelta(days=61),
+                        )
+                        == 1
+                    )
 
                 assert (
                     await session.scalar(select(Project.id).where(Project.id == project_id)) is None
@@ -410,7 +323,6 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
                         {"id": project_id},
                     )
                     assert count == 0, f"orphaned rows remain in {table}"
-                assert {point["id"] for point in qdrant.points} == {"other-project"}
         finally:
             async with engine.begin() as connection:
                 await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

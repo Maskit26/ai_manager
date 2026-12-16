@@ -1,193 +1,23 @@
 import logging
-from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
-from urllib.parse import quote
 
-import httpx
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence.models import AuditLog, Project, ProjectDeletionRequest
+from ai_seller_core.persistence.search_index import (
+    ProjectSearchIndex,
+    SearchIndexCleanupError,
+)
 
 logger = logging.getLogger(__name__)
-PROJECT_VECTOR_OBJECT_TYPES: Sequence[str] = ("kb_chunk", "product")
 PROJECT_PURGE_RETAINED_TABLES = frozenset({"usage_records"})
 
 
 class ProjectNotFoundError(LookupError):
     pass
-
-
-class ProjectVectorCleanupError(RuntimeError):
-    pass
-
-
-class ProjectVectorIndexError(RuntimeError):
-    pass
-
-
-class ProjectVectorStore(Protocol):
-    async def delete_project_points(self, project_id: str) -> None: ...
-
-
-class QdrantProjectVectorStore:
-    def __init__(
-        self,
-        client: httpx.AsyncClient,
-        *,
-        qdrant_url: str,
-        collection_name: str,
-        api_key: str | None = None,
-    ) -> None:
-        self.client = client
-        self.base_url = qdrant_url.rstrip("/")
-        self.collection_name = quote(collection_name, safe="")
-        self.headers = {"api-key": api_key} if api_key else {}
-
-    async def delete_project_points(self, project_id: str) -> None:
-        url = f"{self.base_url}/collections/{self.collection_name}/points/delete?wait=true"
-        for object_type in PROJECT_VECTOR_OBJECT_TYPES:
-            response = await self.client.post(
-                url,
-                headers=self.headers,
-                json={
-                    "filter": {
-                        "must": [
-                            {
-                                "key": "project_id",
-                                "match": {"value": project_id},
-                            },
-                            {
-                                "key": "object_type",
-                                "match": {"value": object_type},
-                            },
-                        ]
-                    }
-                },
-            )
-            try:
-                response.raise_for_status()
-            except httpx.HTTPError as error:
-                raise ProjectVectorCleanupError("Qdrant rejected project point deletion") from error
-            try:
-                status = response.json()["result"]["status"]
-            except (KeyError, TypeError, ValueError) as error:
-                raise ProjectVectorCleanupError(
-                    "Qdrant returned an invalid point deletion response"
-                ) from error
-            if status != "completed":
-                raise ProjectVectorCleanupError("Qdrant did not confirm project point deletion")
-
-    async def upsert_knowledge_points(
-        self,
-        *,
-        project_id: str,
-        generation_id: str,
-        points: list[dict[str, object]],
-    ) -> None:
-        for point in points:
-            payload = point.get("payload")
-            if not isinstance(payload, dict) or (
-                payload.get("project_id") != project_id
-                or payload.get("generation_id") != generation_id
-                or payload.get("object_type") != "kb_chunk"
-            ):
-                raise ValueError("Knowledge vector payload is outside the target generation")
-
-        response = await self.client.put(
-            f"{self.base_url}/collections/{self.collection_name}/points?wait=true",
-            headers=self.headers,
-            json={"points": points},
-        )
-        try:
-            response.raise_for_status()
-        except httpx.HTTPError as error:
-            raise ProjectVectorIndexError("Qdrant rejected knowledge point upsert") from error
-        try:
-            status = response.json()["result"]["status"]
-        except (KeyError, TypeError, ValueError) as error:
-            raise ProjectVectorIndexError(
-                "Qdrant returned an invalid point upsert response"
-            ) from error
-        if status != "completed":
-            raise ProjectVectorIndexError("Qdrant did not confirm knowledge point upsert")
-
-    async def delete_generation_points(
-        self,
-        *,
-        project_id: str,
-        generation_id: str,
-    ) -> None:
-        response = await self.client.post(
-            f"{self.base_url}/collections/{self.collection_name}/points/delete?wait=true",
-            headers=self.headers,
-            json={
-                "filter": {
-                    "must": [
-                        {"key": "project_id", "match": {"value": project_id}},
-                        {"key": "generation_id", "match": {"value": generation_id}},
-                        {"key": "object_type", "match": {"value": "kb_chunk"}},
-                    ]
-                }
-            },
-        )
-        try:
-            response.raise_for_status()
-        except httpx.HTTPError as error:
-            raise ProjectVectorCleanupError(
-                "Qdrant rejected generation point deletion"
-            ) from error
-        try:
-            status = response.json()["result"]["status"]
-        except (KeyError, TypeError, ValueError) as error:
-            raise ProjectVectorCleanupError(
-                "Qdrant returned an invalid generation deletion response"
-            ) from error
-        if status != "completed":
-            raise ProjectVectorCleanupError(
-                "Qdrant did not confirm generation point deletion"
-            )
-
-    async def search_knowledge_points(
-        self,
-        *,
-        project_id: str,
-        generation_id: str,
-        vector: list[float],
-        limit: int,
-    ) -> list[tuple[str, float]]:
-        if not 1 <= limit <= 5 or not vector:
-            raise ValueError("Knowledge search limit or vector is invalid")
-        response = await self.client.post(
-            f"{self.base_url}/collections/{self.collection_name}/points/search",
-            headers=self.headers,
-            json={
-                "vector": vector,
-                "limit": limit,
-                "with_payload": False,
-                "with_vector": False,
-                "filter": {
-                    "must": [
-                        {"key": "project_id", "match": {"value": project_id}},
-                        {"key": "generation_id", "match": {"value": generation_id}},
-                        {"key": "object_type", "match": {"value": "kb_chunk"}},
-                    ]
-                },
-            },
-        )
-        try:
-            response.raise_for_status()
-            points = response.json()["result"]
-            return [
-                (str(point["id"]), float(point["score"]))
-                for point in points
-                if isinstance(point, dict) and "id" in point and "score" in point
-            ]
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
-            raise ProjectVectorIndexError("Qdrant knowledge search failed") from error
 
 
 async def archive_project(
@@ -287,7 +117,7 @@ async def restore_project(
 
 async def purge_due_project_deletions(
     session: AsyncSession,
-    vector_store: ProjectVectorStore | None,
+    search_index: ProjectSearchIndex | None,
     *,
     now: datetime | None = None,
 ) -> int:
@@ -322,14 +152,13 @@ async def purge_due_project_deletions(
                     raise RuntimeError("A pending project deletion requires an archived project")
                 if not await _retention_elapsed(session, request.project_id, cutoff):
                     continue
-                if vector_store is None:
-                    raise ProjectVectorCleanupError("Qdrant is not configured")
-                await vector_store.delete_project_points(request.project_id)
+                if search_index is not None:
+                    await search_index.delete_project_documents(request.project_id)
                 await _delete_project_rows(session, request.project_id)
                 request.status = "completed"
                 request.completed_at = now
                 completed = True
-        except (ProjectVectorCleanupError, SQLAlchemyError, RuntimeError):
+        except (SearchIndexCleanupError, SQLAlchemyError, RuntimeError):
             logger.exception(
                 "Project deletion purge failed; request remains pending: %s",
                 request.project_id,

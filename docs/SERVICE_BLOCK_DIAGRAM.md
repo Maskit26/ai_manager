@@ -2,7 +2,7 @@
 
 ## 1. Общая схема сервиса
 
-Сервис реализуется как модульный backend: API и разные профили worker запускаются отдельными процессами одного приложения. В MVP-1 подключается только MAX; CRM и другие каналы остаются за границами первой версии. PostgreSQL хранит исходные бизнес-данные и состояния обработки, Qdrant — производные векторные индексы.
+Сервис реализуется как модульный backend: API и разные профили worker запускаются отдельными процессами одного приложения. В MVP-1 подключается только MAX; CRM и другие каналы остаются за границами первой версии. PostgreSQL хранит исходные бизнес-данные и состояния обработки, Meilisearch — производные векторные индексы.
 
 ```mermaid
 flowchart TB
@@ -37,7 +37,7 @@ flowchart TB
         Import["Catalog Importer<br/>CSV / XLSX"]
         Catalog["Catalog Service<br/>поиск • проверка коммерческих данных"]
         KB["Knowledge Service / Indexer"]
-        Indexer["Indexing worker<br/>embeddings • Qdrant"]
+        Indexer["Indexing worker<br/>embeddings • Meilisearch"]
         LLMRouter["LLM Router"]
         Scheduler["Scheduler<br/>SLA • retries • lease recovery • health MAX"]
         Telemetry["Audit • logs • metrics"]
@@ -47,7 +47,7 @@ flowchart TB
     subgraph Storage["Хранение и фоновые процессы"]
         PG[("PostgreSQL<br/>business data • inbox • jobs • outbox")]
         Jobs["Durable background_jobs<br/>lease • retries • priority"]
-        Qdrant[("Qdrant<br/>каталог • база знаний")]
+        Meilisearch[("Meilisearch<br/>каталог • база знаний")]
         FileStore[("Закрытое файловое хранилище<br/>на сервере в MVP-1")]
         Redis[("Redis — необязательно<br/>worker wake-up")]
         Workers["Worker pools<br/>dialog • delivery • catalog • indexing"]
@@ -91,12 +91,12 @@ flowchart TB
     Import --> Jobs
     Import --> Indexer
     Catalog --> PG
-    Catalog --> Qdrant
+    Catalog --> Meilisearch
     KB --> PG
     KB --> FileStore
     KB --> Indexer
     Indexer --> EmbedProvider
-    Indexer --> Qdrant
+    Indexer --> Meilisearch
     LLMRouter <--> LLMProvider
     LLMRouter --> PG
     Runtime --> Composer
@@ -169,7 +169,7 @@ flowchart TD
     ModelResult -->|"Ответ"| Compose["Response Composer"]
     ModelResult -->|"search_products"| ProductTool["Tool Executor: search_products"]
     ModelResult -->|"search_knowledge"| KBTool["Tool Executor: search_knowledge"]
-    ProductTool --> Catalog["Семантический поиск Qdrant;<br/>точные поля и цена из PostgreSQL"]
+    ProductTool --> Catalog["Семантический поиск Meilisearch;<br/>точные поля и цена из PostgreSQL"]
     Catalog --> ToolResult["Вернуть проверенные данные модели"]
     KBTool --> Knowledge["Найти фрагменты базы знаний<br/>с фильтром project_id"]
     Knowledge --> KBResult["Вернуть релевантные фрагменты модели"]
@@ -238,17 +238,17 @@ flowchart LR
     Complete -->|"да"| Deactivate["Деактивировать отсутствующие товары"]
     IndexJob --> Indexer["worker-indexing"]
     Indexer --> Embed["Embedding provider"]
-    Embed --> Qdrant[("Qdrant: производный индекс")]
+    Embed --> Meilisearch[("Meilisearch: производный индекс")]
     Error --> Report["Статус и отчёт импорта"]
     Done --> Report
     Keep --> Report
     Deactivate --> Report
-    Qdrant --> Report
+    Meilisearch --> Report
     Report --> API
     API --> Operator
 ```
 
-PostgreSQL хранит текущие товарные данные; Qdrant используется только для поиска/ранжирования и восстанавливается из первичных данных. Коммерческие поля для ответа покупателю не берутся из векторного индекса.
+PostgreSQL хранит текущие товарные данные; Meilisearch используется только для поиска/ранжирования и восстанавливается из первичных данных. Коммерческие поля для ответа покупателю не берутся из векторного индекса.
 
 ## 4. Поток создания внутренней заявки (MVP-1)
 
@@ -334,10 +334,10 @@ flowchart TD
 | `worker-dialog` | `inbound_dialog`: входящие MAX events, **жизненный цикл сессии** (open_or_resume_session / close_session / commit_turn), Dialog Runtime, LLM и tools |
 | `worker-delivery` | `outbound_delivery`: ответы MAX через Outbox |
 | `worker-catalog` | `catalog_import`: импорт CSV/XLSX и отчёты |
-| `worker-indexing` | `indexing`: embeddings и индексация/удаление Qdrant vectors |
+| `worker-indexing` | `indexing`: embeddings и индексация/удаление Meilisearch vectors |
 | `scheduler` | Повторы, SLA, lease recovery и health MAX |
 | PostgreSQL | Бизнес-данные, история, Inbox, durable jobs, Outbox и аудит |
-| Qdrant | Векторные индексы; источник данных — PostgreSQL/документы |
+| Meilisearch | Векторные индексы; источник данных — PostgreSQL/документы |
 | Закрытый каталог файлов на сервере | Исходные файлы импорта и документы в MVP-1 |
 | Redis (необязательно) | Только сигнал для пробуждения worker; при недоступности jobs продолжают обрабатываться polling из PostgreSQL |
 

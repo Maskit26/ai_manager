@@ -93,7 +93,7 @@ ai_manager/
 - **Orders**: Internal applications only (no CRM in MVP-1), created after explicit buyer confirmation
 - **PII**: Mandatory form before AI chat → DB/CRM; free-text PII masked/deleted before storage & LLM
 - **Storage**: PostgreSQL = source of truth (business state, Inbox, durable jobs, Outbox)
-- **Vector search**: Qdrant = derived index (semantic), commercial fields verified from PG
+- **Vector search**: Meilisearch = derived index (semantic), commercial fields verified from PG
 - **Redis**: Optional (polling from PG works); not required for MVP-1
 - **Deployment**: Modular monolith, systemd on Linux, no containers
 
@@ -108,7 +108,7 @@ ai_manager/
 | `Job` | Durable background jobs (payload, lease, fence, retry, dead-letter) |
 | `DialogSession` | Buyer session: lease, fence, state (`active`/`closed`), `release_id`, `last_activity_at`, `closed_at`, `close_reason` (`max_chat_closed`/`idle_ttl`/`manual`), `closed_by`, `reopen_count`, escalation, operator assignment |
 | `CatalogProduct` | Product master data (authoritative source) |
-| `KnowledgeChunk` | RAG chunks with `embedding` (pgvector) + `qdrant_point_id` (derived) |
+| `KnowledgeChunk` | RAG chunks with `embedding` (pgvector) + `meilisearch_document_id` (derived) |
 | `PiiRecord` | PII from mandatory form (never sent to LLM) |
 | `Escalation` | Human handoff requests |
 | `Operator` / `OperatorAssignment` | Role-based access (owner/admin/operator matrix) |
@@ -170,7 +170,7 @@ Current: 6 tests passing, Ruff clean, offline migration generated (2 migrations:
 2. **Part 3**: Inbox Event Router + Dialog Runtime + Session Lease — implement `open_or_resume_session`, `close_session`, `commit_turn` in worker
 3. **Part 4**: API Contract (OpenAPI) — *agree before coding*
 4. **Part 5**: Outbox Dispatcher + MAX Delivery Adapter
-5. **Part 6**: Catalog Import (CSV/XLSX) + Qdrant Sync
+5. **Part 6**: Catalog Import (CSV/XLSX) + Meilisearch Sync
 6. **Part 7**: PII Form + Masking Pipeline
 7. **Part 8**: Escalation + Operator Assignment (RBAC)
 8. **Part 9**: Observability (structured logs, metrics, health)

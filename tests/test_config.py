@@ -49,7 +49,6 @@ def test_response_settings_rejects_invalid_handoff_policy(values: dict[str, obje
 def test_development_profile_allows_local_settings_without_external_secrets() -> None:
     settings = make_settings(app_env="development")
 
-    assert settings.qdrant_url is None
     assert settings.secret_encryption_key is None
 
 
@@ -116,7 +115,7 @@ def test_deployment_profiles_require_jwt_public_keys(app_env: str) -> None:
     with pytest.raises(ValidationError, match="JWT_PUBLIC_KEYS"):
         make_settings(
             app_env=app_env,
-            qdrant_url="https://qdrant.example.com",
+            search_index_url="https://search_index.example.com",
             secret_encryption_key="secret-key",
         )
 
@@ -156,7 +155,7 @@ def test_standalone_secret_cannot_be_configured_when_mode_is_disabled() -> None:
             "JWT_PUBLIC_KEYS",
         ),
         (
-            {"app_env": "staging", "qdrant_url": "https://qdrant.example.com"},
+            {"app_env": "staging", "search_index_url": "https://search_index.example.com"},
             "SECRET_ENCRYPTION_KEY",
         ),
     ],
@@ -183,7 +182,6 @@ def test_production_profile_accepts_required_configuration() -> None:
 
     assert isinstance(settings.database_url, SecretStr)
     assert isinstance(settings.secret_encryption_key, SecretStr)
-    assert settings.qdrant_url is None
     assert str(settings.database_url) == "**********"
 
 

@@ -24,8 +24,8 @@ from ai_seller_core.persistence.knowledge_settings_service import (
     get_active_knowledge_generation,
     get_active_knowledge_settings,
 )
-from ai_seller_core.persistence.project_deletion import QdrantProjectVectorStore
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.persistence.search_index import ProjectSearchIndex
 
 
 class KnowledgeSearchArguments(StrictToolArguments):
@@ -37,7 +37,7 @@ def build_knowledge_search_executor(
     *,
     session_factory: async_sessionmaker[AsyncSession],
     embedding_provider_factory: Callable[[str], EmbeddingProvider],
-    vector_store: QdrantProjectVectorStore,
+    search_index: ProjectSearchIndex,
     registry: ToolRegistry | None = None,
 ) -> RegisteredToolExecutor:
     selected_registry = registry or ToolRegistry()
@@ -80,7 +80,7 @@ def build_knowledge_search_executor(
             texts=[query],
         )
         query_vector = billed.response.vectors[0]
-        ranked_points = await vector_store.search_knowledge_points(
+        ranked_points = await search_index.search_knowledge_documents(
             project_id=context.project_id,
             generation_id=generation_id,
             vector=list(query_vector),

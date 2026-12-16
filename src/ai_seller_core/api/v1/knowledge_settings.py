@@ -362,7 +362,9 @@ async def start_knowledge_reindex(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail={
                     "code": "embedding_model_unavailable",
-                    "message": "The configured embedding model version is not active or unavailable.",
+                    "message": (
+                        "The configured embedding model version is not active or unavailable."
+                    ),
                 },
             )
 

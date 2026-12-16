@@ -21,10 +21,10 @@ from ai_seller_core.persistence.catalog_models import (
 )
 from ai_seller_core.persistence.knowledge_chunking import split_knowledge_text
 from ai_seller_core.persistence.models import AuditLog, Project
-from ai_seller_core.persistence.project_deletion import (
-    ProjectVectorCleanupError,
-    ProjectVectorIndexError,
-    QdrantProjectVectorStore,
+from ai_seller_core.persistence.search_index import (
+    ProjectSearchIndex,
+    SearchIndexCleanupError,
+    SearchIndexOperationError,
 )
 
 _EMBEDDING_BATCH_SIZE = 32
@@ -40,20 +40,20 @@ def build_knowledge_reindex_handler(
     *,
     session_factory: async_sessionmaker[AsyncSession],
     embedding_provider_factory: Callable[[str], EmbeddingProvider] | None,
-    vector_store: QdrantProjectVectorStore | None,
+    search_index: ProjectSearchIndex | None,
 ) -> Callable[[dict[str, Any]], Any]:
     async def handle(payload: dict[str, Any]) -> None:
         project_id = str(payload["project_id"])
         generation_id = str(payload["generation_id"])
         requested_by = str(payload["requested_by"])
 
-        if vector_store is None:
+        if search_index is None:
             await _fail_generation(
                 session_factory,
                 project_id=project_id,
                 generation_id=generation_id,
-                error_code="vector_store_unavailable",
-                vector_store=None,
+                error_code="search_index_unavailable",
+                search_index=None,
             )
             return
         if embedding_provider_factory is None:
@@ -62,7 +62,7 @@ def build_knowledge_reindex_handler(
                 project_id=project_id,
                 generation_id=generation_id,
                 error_code="embedding_provider_unavailable",
-                vector_store=vector_store,
+                search_index=search_index,
             )
             return
 
@@ -148,7 +148,7 @@ def build_knowledge_reindex_handler(
                 session_factory,
                 project_id=project_id,
                 generation_id=generation_id,
-                vector_store=vector_store,
+                search_index=search_index,
             )
             return
 
@@ -168,7 +168,7 @@ def build_knowledge_reindex_handler(
                     session_factory,
                     project_id=project_id,
                     generation_id=generation_id,
-                    vector_store=vector_store,
+                    search_index=search_index,
                 )
                 return
             if work_state != "building":
@@ -230,10 +230,10 @@ def build_knowledge_reindex_handler(
                         )
                     )
 
-                await vector_store.upsert_knowledge_points(
+                await search_index.upsert_knowledge_documents(
                     project_id=project_id,
                     generation_id=generation_id,
-                    points=points,
+                    documents=points,
                 )
                 async with session_factory() as session:
                     async with session.begin():
@@ -250,7 +250,11 @@ def build_knowledge_reindex_handler(
                         generation.dimension = dimension
                         generation.indexed_chunks += len(new_chunks)
                         session.add_all(new_chunks)
-            except (LLMProviderCallError, KnowledgeReindexError, ProjectVectorIndexError) as error:
+            except (
+                LLMProviderCallError,
+                KnowledgeReindexError,
+                SearchIndexOperationError,
+            ) as error:
                 await _fail_generation(
                     session_factory,
                     project_id=project_id,
@@ -260,7 +264,7 @@ def build_knowledge_reindex_handler(
                         "embedding_call_failed" if isinstance(error, LLMProviderCallError) else
                         "vector_upsert_failed"
                     ),
-                    vector_store=vector_store,
+                    search_index=search_index,
                 )
                 return
 
@@ -269,7 +273,7 @@ def build_knowledge_reindex_handler(
             project_id=project_id,
             generation_id=generation_id,
             requested_by=requested_by,
-            vector_store=vector_store,
+            search_index=search_index,
         )
 
     return handle
@@ -316,7 +320,7 @@ async def _fail_generation(
     project_id: str,
     generation_id: str,
     error_code: str,
-    vector_store: QdrantProjectVectorStore | None,
+    search_index: ProjectSearchIndex | None,
 ) -> None:
     async with session_factory() as session:
         async with session.begin():
@@ -340,13 +344,13 @@ async def _fail_generation(
             generation.error_code = error_code
             generation.completed_at = datetime.now(UTC)
 
-    if vector_store is not None:
+    if search_index is not None:
         try:
-            await vector_store.delete_generation_points(
+            await search_index.delete_knowledge_generation(
                 project_id=project_id,
                 generation_id=generation_id,
             )
-        except ProjectVectorCleanupError:
+        except SearchIndexCleanupError:
             async with session_factory() as session:
                 async with session.begin():
                     generation = await session.scalar(
@@ -366,7 +370,7 @@ async def _cancel_generation(
     *,
     project_id: str,
     generation_id: str,
-    vector_store: QdrantProjectVectorStore,
+    search_index: ProjectSearchIndex | None,
 ) -> None:
     async with session_factory() as session:
         async with session.begin():
@@ -389,12 +393,15 @@ async def _cancel_generation(
             generation.status = "cancelled"
             generation.completed_at = datetime.now(UTC)
 
+    if search_index is None:
+        return
+
     try:
-        await vector_store.delete_generation_points(
+        await search_index.delete_knowledge_generation(
             project_id=project_id,
             generation_id=generation_id,
         )
-    except ProjectVectorCleanupError:
+    except SearchIndexCleanupError:
         async with session_factory() as session:
             async with session.begin():
                 generation = await session.scalar(
@@ -415,7 +422,7 @@ async def _activate_generation(
     project_id: str,
     generation_id: str,
     requested_by: str,
-    vector_store: QdrantProjectVectorStore,
+    search_index: ProjectSearchIndex,
 ) -> None:
     cleanup = False
     async with session_factory() as session:
@@ -516,11 +523,11 @@ async def _activate_generation(
                     )
     if cleanup:
         try:
-            await vector_store.delete_generation_points(
+            await search_index.delete_knowledge_generation(
                 project_id=project_id,
                 generation_id=generation_id,
             )
-        except ProjectVectorCleanupError:
+        except SearchIndexCleanupError:
             async with session_factory() as session:
                 async with session.begin():
                     generation = await session.scalar(

@@ -1,12 +1,10 @@
 import asyncio
 from typing import Literal
 
-import httpx
 from fastapi import APIRouter, Request, Response
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from ai_seller_core.core.config import Settings
 from ai_seller_core.persistence.base import get_session_factory
 
 router = APIRouter(tags=["health"])
@@ -36,43 +34,17 @@ async def _check_postgresql() -> CheckStatus:
     return "ok"
 
 
-async def _check_qdrant(request: Request, settings: Settings) -> CheckStatus:
-    if settings.qdrant_url is None:
-        return "not_configured"
-
-    client: httpx.AsyncClient = request.app.state.qdrant_client
-    headers = {}
-    if settings.qdrant_api_key is not None:
-        headers["api-key"] = settings.qdrant_api_key.get_secret_value()
-
-    url = f"{str(settings.qdrant_url).rstrip('/')}/collections"
-    try:
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-    except httpx.HTTPError:
-        return "unavailable"
-    return "ok"
-
-
 @router.get(
     "/ready",
     summary="Проверка readiness",
     description=(
-        "Проверяет PostgreSQL запросом `SELECT 1` и Qdrant через `/collections`. "
-        "Вход: параметры и тело запроса не требуются. Ответ содержит `status` и объект `checks` "
-        "с результатами PostgreSQL и Qdrant; при сбое проверки возвращается HTTP 503."
+        "Проверяет PostgreSQL запросом `SELECT 1`. "
+        "Вход: параметры и тело запроса не требуются. При сбое проверки возвращается HTTP 503."
     ),
 )
 async def readiness(request: Request, response: Response) -> dict[str, object]:
-    settings: Settings = request.app.state.settings
-    checks = {
-        "postgresql": await _check_postgresql(),
-        "qdrant": await _check_qdrant(request, settings),
-    }
-    is_ready = (
-        checks["postgresql"] == "ok"
-        and checks["qdrant"] in {"ok", "not_configured"}
-    )
+    checks = {"postgresql": await _check_postgresql()}
+    is_ready = checks["postgresql"] == "ok"
     if not is_ready:
         response.status_code = 503
     return {

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,8 +12,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI, HTTPException
 from fastapi.security import SecurityScopes
-from httpx import ASGITransport, AsyncClient, MockTransport
-from httpx import Response as HttpxResponse
+from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy import func, insert, select, text
 from sqlalchemy.engine import make_url
@@ -45,7 +43,6 @@ from ai_seller_core.persistence.models import (
     ProjectKnowledgeSettings,
     User,
 )
-from ai_seller_core.persistence.project_deletion import QdrantProjectVectorStore
 
 ROOT = Path(__file__).resolve().parents[1]
 DATABASE_TUNNEL_PORT = 5433
@@ -412,39 +409,12 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                     assert cancelled.status_code == 202
                     assert cancelled.json()["cancel_requested"] is True
 
-                    def qdrant_delete_handler(request) -> HttpxResponse:
-                        payload = json.loads(request.content)
-                        must = payload["filter"]["must"]
-                        assert {
-                            "key": "project_id",
-                            "match": {"value": project_id},
-                        } in must
-                        assert {
-                            "key": "generation_id",
-                            "match": {"value": staged_generation_id},
-                        } in must
-                        assert {
-                            "key": "object_type",
-                            "match": {"value": "kb_chunk"},
-                        } in must
-                        return HttpxResponse(
-                            200,
-                            json={"result": {"status": "completed"}},
-                        )
-
-                    async with AsyncClient(
-                        transport=MockTransport(qdrant_delete_handler)
-                    ) as qdrant_client:
-                        await _cancel_generation(
-                            session_factory,
-                            project_id=project_id,
-                            generation_id=staged_generation_id,
-                            vector_store=QdrantProjectVectorStore(
-                                qdrant_client,
-                                qdrant_url="https://qdrant.example",
-                                collection_name="test",
-                            ),
-                        )
+                    await _cancel_generation(
+                        session_factory,
+                        project_id=project_id,
+                        generation_id=staged_generation_id,
+                        search_index=None,
+                    )
 
                     async with session_factory() as session:
                         cancelled_generation = await session.get(
@@ -479,12 +449,12 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                         )
 
                     class _VectorStore:
-                        async def upsert_knowledge_points(self, **kwargs):
+                        async def upsert_knowledge_documents(self, **kwargs):
                             assert kwargs["project_id"] == project_id
                             assert kwargs["generation_id"] == candidate_generation_id
-                            assert len(kwargs["points"]) == 1
+                            assert len(kwargs["documents"]) == 1
 
-                        async def delete_generation_points(self, **kwargs):
+                        async def delete_knowledge_generation(self, **kwargs):
                             assert kwargs["project_id"] == project_id
 
                     monkeypatch.setattr(
@@ -499,7 +469,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                     handler = knowledge_reindex.build_knowledge_reindex_handler(
                         session_factory=session_factory,
                         embedding_provider_factory=lambda _model_id: object(),
-                        vector_store=_VectorStore(),
+                        search_index=_VectorStore(),
                     )
                     await handler(
                         {

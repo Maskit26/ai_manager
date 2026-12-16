@@ -395,7 +395,8 @@ class AgentStateRead(BaseModel):
         default_factory=dict,
         description=(
             "Editor-only layout, stored separately from config and releases. Canonical schema v2 "
-            "keeps positions and viewport scoped to scenario IDs; older drafts may still contain v1."
+            "keeps positions and viewport scoped to scenario IDs; "
+            "older drafts may still contain v1."
         ),
     )
 
