@@ -846,7 +846,8 @@ API endpoints для подключения фронтенда:
 | `POST` | `/api/v1/projects/{project_id}/channels/connect` | Подключение provider adapter; в текущей реализации поддерживается только MAX |
 | `POST` | `/api/v1/projects/{project_id}/channels/max/connect` | Legacy MAX connect, сохранён для совместимости |
 | `GET`, `PUT` | `/api/v1/projects/{project_id}/catalog/source` | Просмотр и настройка авторитетного источника/mapping |
-| `POST` | `/api/v1/projects/{project_id}/catalog/imports` | Загрузка и запуск асинхронного импорта |
+| `POST` | `/api/v1/projects/{project_id}/catalog/imports` | Создание draft/manifest (`201`), перед загрузкой частей |
+| `POST` | `/api/v1/projects/{project_id}/catalog/imports/{import_id}/start` | Асинхронный запуск pipeline (`202`) |
 | `GET` | `/api/v1/projects/{project_id}/catalog/imports/{import_id}` | Статус, статистика и ошибки импорта |
 | `GET` | `/api/v1/projects/{project_id}/catalog/products` | Список/поиск товаров с фильтрами и пагинацией |
 | `GET` | `/api/v1/projects/{project_id}/catalog/products/{product_id}` | Карточка товара и актуальность коммерческих данных |
@@ -918,6 +919,133 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
 `POST /billing/refund-requests` принимает `payment_id` и краткую причину, создаёт только pending request и запись аудита. Деньги не возвращаются, решение администратора и изменение статуса запроса в этот API-объём не входят. Причина очищается от распознаваемых ПДн перед сохранением.
 
 `GET /billing/dancoin`, `/billing/invoices` и `/billing/usage` используют cursor pagination (`limit` по умолчанию 50, максимум 100); usage можно ограничить timezone-aware `since`/`until`. Ответы ограничиваются account principal. `GET /llm/models` показывает только активные модели и их настроенные цены; этот каталог используется tenant-интерфейсом для выбора модели и отображения стоимости. Сырой список моделей настроенного LLM-провайдера доступен только platform admin через `GET /llm/provider-models`; обнаружение модели не включает её в tenant-каталог — доступность и цены задаются отдельно.
+
+### Каталог: контракт Части 7, шаг 1
+
+Статус: контракт для последующей реализации. Таблицы/ограничения подготовлены на шаге 1; перечисленные ниже новые routes, upload/parsing workers и tools ещё не зарегистрированы. Наличие таблиц не означает работающий импорт. Этот раздел уточняет краткую таблицу catalog endpoints выше и [план Части 7](PART_7_IMPLEMENTATION_PLAN.md).
+
+#### Доступ, версии и общие типы
+
+- Все пути ниже имеют префикс `/api/v1/projects/{project_id}/catalog`. Python backend проверяет JWT scopes и актуальный доступ к проекту; account role личного аккаунта не предоставляет доступ к чужому проекту.
+- Чтение требует `projects:read` и проектного доступа. Настройки источника/политики, upload, импорт, отмена и reindex требуют `projects:write`, project MANAGE (owner/admin) и entitlement `configuration`. Operator читает каталог/статусы, но не изменяет их. Оплачиваемый semantic/hybrid search дополнительно проверяет entitlement `llm_call` и баланс в backend; знание product/import/upload ID не даёт прав.
+- Изменяющие JSON DTO запрещают неизвестные поля. Клиент не передаёт `project_id` в body, storage paths, SQL, raw Meilisearch filter, index name, embedding space, task UID, credentials или статус результата. Revision — положительный integer; виртуальный отсутствующий source/settings имеет revision 0.
+- `GET source/settings/import/upload` возвращает `ETag: "<revision>"`. `PUT source`, `PATCH settings/mapping`, запуск/отмена импорта и reindex требуют `If-Match`; нет заголовка — 428, устаревший — 409. Для создания ресурса revision отсутствует; PUT нового source/settings использует `"0"`. Загрузка независимых частей не требует общего If-Match: это позволило бы конфликтовать параллельным частям.
+- Все создающие/изменяющие команды требуют `Idempotency-Key` 1–200 символов по общим правилам §5, с account scope principal и хэшем method/path/body. Для бинарных частей request fingerprint включает upload ID, part number, размер и checksum. При повторе одинаковой команды возвращается исходный результат, при другой команде с тем же ключом — 409. Авторизация и актуальный доступ проверяются до replay; уже принятый идентичный запрос возвращает сохранённый результат даже после изменения revision. If-Match/состояние проверяются для нового исполнения команды.
+- `external_id` и `sku` — строки длиной до 255 символов, ведущие нули сохраняются. ID не обрезается и не приводится к числу. `name` — непустая строка до 500 символов; category/brand — до 255, unit — до 32. Description — текст, product/image URL — HTTP(S) без userinfo, максимум 20 изображений; backend не скачивает URL при импорте. HTML из прайса не исполняется на фронте.
+- Цена, старая цена, остаток, минимум заказа и кратность — конечные Decimal-значения, в API **десятичные строки**, до 14 целых и 4 дробных знаков (`NUMERIC(18,4)`). Отрицательные цены/остатки и NaN/Infinity запрещены; минимум и кратность строго положительные. Значение с лишней точностью отклоняется, а не округляется молча. `currency` — uppercase ISO 4217; неявной конвертации нет. Отсутствие значения — `null`, не ноль.
+- Parent/variant принадлежит тому же проекту; parser разрешает parent external ID в рамках источника. Прямая ссылка на себя, циклы вариантов и отсутствующий parent отклоняются до финализации. БД дополнительно запрещает ссылку на себя и cross-project FK.
+
+#### Источник и политика актуальности
+
+`GET /source` → 200 `{id, kind, status, is_authoritative, mapping, revision}` либо виртуальное `{id:null, revision:0}`. `PUT /source` принимает `kind: csv|xlsx` и `mapping`; ответ 200 с новой revision. Один авторитетный источник на проект, история заменённых источников сохраняется. Формат всех файлов одного импорта должен соответствовать kind источника. Изменение источника не меняет уже сохранённые mapping snapshots незавершённых импортов; попытка запустить импорт по несовместимой revision — 409.
+
+Mapping — объект версии 1: `schema_version`, `encoding` (`utf-8`, `utf-8-sig`, `windows-1251` для CSV), `delimiter` (`,`, `;`, `tab`), `decimal_separator`, `group_separator`, `default_currency`, `files` и декларация разрешённых атрибутов. `files` задаёт file_key, явно выбранные sheet names (для CSV пустая строка), 1-based header row и column mapping на типизированные поля Product. Отображение внешних ID/name обязательно; цена/валюта/остаток могут отсутствовать и тогда остаются неизвестными либо сохраняются при patch. Разрешены только документированные нормализаторы trim/decimal/boolean/date; произвольные формулы, код, SQL, URL загрузки или выражения фильтров в mapping запрещены. Скрытые листы XLSX автоматически не выбираются.
+
+Revision ресурса `/source` — проектный монотонный `catalog_settings.source_revision`, который не начинается заново при замене source ID. `catalog_settings.source_id` указывает выбранную конфигурацию; версия строки источника сохраняется отдельно в `catalog_sources.revision`. При отсутствии settings используется существующий авторитетный источник с начальной revision 1 либо виртуальная revision 0. Смена конфигурации увеличивает source revision и общую settings revision; изменение только TTL не увеличивает source revision. Старый авторитетный каталог продолжает обслуживать чтение до успешной финализации нового источника. Эти правила применяются будущим application service; миграция сама источники не переключает.
+
+`GET /settings` → `{revision, price_ttl_seconds, stock_ttl_seconds, catalog_revision, active_generation_id}`. `PATCH /settings` меняет только TTL-поля; `null` означает отсутствие автоматического истечения, integer > 0 — срок в секундах. Смена TTL не вызывает embedding и не подтверждает исходные данные заново. Единственная embedding-модель выбирается через настройки агента; отдельного пользовательского model selector каталога этот endpoint не вводит.
+
+В PostgreSQL Product отдельно хранит `price_confirmed_at`/`stock_confirmed_at`, `price_source_as_of`/`stock_source_as_of`, `price_import_id`/`stock_import_id` и optional `price_valid_until`/`stock_valid_until` — явные сроки из источника. Backend рассчитывает effective `expires_at` как минимум явного срока источника и `(source_as_of либо confirmed_at) + текущий TTL`. Если оба ограничения отсутствуют, последняя подтверждённая запись действует до следующего обновления по политике проекта; это не подтверждение реального остатка в текущую секунду.
+
+Freshness DTO для каждого поля: `{state: unknown|source_current|expired, confirmed_at, source_as_of, source_valid_until, expires_at, import_id}`. `unknown` — нет значения или подтверждения; `expired` — effective срок истёк; `source_current` — последний подтверждённый прайс не истёк по политике. Для старых записей миграция не придумывает confirmed_at из created/updated timestamp. Повторный корректный прайс подтверждает только присутствующие валидные поля. Повтор старого файла с датой поставщика сохраняет эту дату и не делает просроченные сведения новыми. Изменение price/stock/подтверждений не меняет embedding-текст.
+
+#### Импорт и возобновляемая загрузка
+
+| Method / path | Вход | Результат |
+|---|---|---|
+| `POST /imports` | ImportCreate | 201: созданный draft и ETag; это короткая фиксация без parsing job |
+| `GET /imports` | cursor, limit 1–100 | 200: список импортов проекта |
+| `GET /imports/{id}` | — | 200: ImportRead, ETag |
+| `POST /imports/{id}/uploads` | UploadCreate | 201: UploadRead, ETag |
+| `GET /uploads/{upload_id}` | cursor/limit для принятых частей | 200: UploadRead и сведения для resume |
+| `PUT /uploads/{upload_id}/parts/{part_number}` | binary body + `X-Part-SHA256` | 201 для новой части, 200 для уже принятой идентичной |
+| `POST /uploads/{upload_id}/complete` | `{}` и If-Match upload | 202: operation_id проверки/сборки; готовность только после checksum/type validation |
+| `POST /imports/{id}/preview` | `{}` и If-Match import | 202: operation_id асинхронного preview |
+| `GET /imports/{id}/preview` | — | 200: готовность, файлы/листы, заголовки и до 5 безопасных sample rows на лист |
+| `PATCH /imports/{id}/mapping` | `{mapping, source_revision}` и If-Match import | 200: ImportRead, новый ETag |
+| `POST /imports/{id}/start` | `{confirm_empty_snapshot:false}` и If-Match import | 202: operation_id полного parser/validation/finalization pipeline |
+| `POST /imports/{id}/cancel` | `{}` и If-Match import | 202: запрос отмены; итог подтверждает worker |
+| `GET /imports/{id}/errors` | cursor, limit 1–100 | 200: ошибки строк |
+| `GET /imports/{id}/errors/export` | разрешённый формат CSV | безопасный экспорт с защитой от spreadsheet formula injection |
+
+`ImportCreate`:
+
+```json
+{
+  "mode": "patch",
+  "source_revision": 1,
+  "source_as_of": null,
+  "files": [
+    {"file_key":"main", "filename":"price.csv", "format":"csv",
+     "size_bytes":17825792, "sha256":"<64 lowercase hex characters>"}
+  ]
+}
+```
+
+Публичный default mode — **patch**. `snapshot` выбирается явно. Manifest с file_key/размером/checksum фиксируется до загрузки; file keys уникальны, набор непустой. До запуска draft можно заменить manifest отдельной revision-командой только с отменой затронутых upload sessions; автоматическое добавление неизвестного файла при загрузке запрещено. В первой реализации изменение набора — создание нового draft импорта и отмена старого, без PATCH manifest route.
+
+`UploadCreate` — `{file_key, content_type}`; размер, формат и hash берутся из manifest. Сервер возвращает `upload_id`, part_size, total_parts, received_parts, received_size, expires_at и относительные API routes. `storage_key` и пути файлов не возвращаются. Размер файла до 64 MiB, набора до 256 MiB; до 500 000 товарных строк по выбранным файлам/листам. Часть до 8 MiB, номера от 1; offset определяется номером и server part_size, клиент не выбирает произвольный offset. Последняя часть имеет точный оставшийся размер. Session TTL — 24 часа. Срок и квота контролируются до записи, новый запрос не продлевает TTL молча.
+
+Filename — только отображаемое имя; сервер создаёт собственные storage keys и не использует клиентское имя как путь файловой системы.
+
+Для multipart endpoint контент не проходит JSON body limit 2 MiB. SHA-256, фактическое число байт и отсутствие пропущенных частей проверяются сервером. Такой же upload/part/hash/size даёт идемпотентный успех, другой hash/size на том же номере — 409. Истёкшая session — 410; после verifying/ready parts неизменяемы. Незавершённый или повреждённый файл не передаётся parser. XLSX распаковывается в пределах 512 MiB с лимитами количества ZIP entries/ячеек, длины текста и времени; формулы/макросы/внешние ссылки не исполняются. MIME header — подсказка, а не доказательство типа файла.
+
+Начальные server limits: один исполняемый parser/finalizer на проект, два на сервер; 5 запусков импорта/час/проект. Квоты байт и rate limits проверяются отдельно от entitlement. Размеры/пределы сервер отдаёт в `GET /limits` → `{file_bytes, import_bytes, rows, part_bytes, upload_ttl_seconds, xlsx_unpacked_bytes, import_starts_per_hour}`; endpoint требует read scope, не содержит секретов и не создаёт фоновой задачи. Конкретные квоты хранилища аккаунта определяются доступным тарифом/серверной конфигурацией до записи, незавершённые загрузки учитываются. Сами сервисные проверки лимитов реализуются на шаге 2, а не SQL-ограничениями фиксированного размера файла.
+
+#### Состояния, полнота и отчёт
+
+ImportRead:
+
+```json
+{
+  "id":"<import_id>", "revision":1, "mode":"snapshot", "source_id":"<source_id>",
+  "status":"processing", "stage":"validation", "source_as_of":null,
+  "progress":{"read_rows":1200,"total_rows":null},
+  "statistics":{"valid":1150,"rejected":50,"created":0,"updated":0,
+                "unchanged":0,"deactivated":0,"duplicates":0},
+  "completeness":{"source_read_complete":false,"structural_error":false,
+                  "deactivation_safe":false,"reasons":["rejected_identity_rows"]},
+  "indexing":{"status":"pending","generation_id":null},
+  "created_at":"<UTC ISO timestamp>", "completed_at":null
+}
+```
+
+Import status: `draft → uploading → ready → pending → processing → completed|completed_with_errors`; альтернативы `failed`, `cancel_requested → cancelled`. Pending соответствует принятому durable job, не подтверждённому результату. Для старых внутренних записей сохраняются pending/processing и snapshot-семантика. `stage` описывает upload/preview/parsing/validation/finalization; состояние индексации отдельно: pending/processing/ready/failed. Успех PostgreSQL импорта не равен готовности поиска. Счётчики сохранённых изменений публикуются после commit, не как предварительное обещание.
+
+Upload status: uploading → assembled → verifying → ready, либо failed/expired/cancelled. Принятые части имеют уникальную пару upload/part_number и неизменный checksum. В staging `row_number` — сквозной ordinal по всему импорту; `source_row_number` — номер в исходном файле/листе. Нормализованные поля и `present_fields` различают пропущенную колонку и явное очищение nullable значения. Исходные строки целиком в ошибки и логи не копируются.
+
+Одна запись ошибки агрегирует диагностику сквозной строки: `{id, row_number, file_key, filename, sheet_name, source_row_number, field, code, message, severity, blocks_snapshot, details:[{field,code,message,severity}]}`. Category хранится как completeness-critical/non-critical; `blocks_snapshot` вычисляется из category. Главный code/message описывает строку, details содержит остальные ошибки полей. Ошибки разных файлов с одинаковыми локальными номерами не конфликтуют благодаря сквозному ordinal. Message/details редактируются от секретов/ПДн; excerpt ограничивается, содержимое произвольных полей не логируется.
+
+Snapshot финализируется только после всех manifest files, полного прохода выбранных листов и обработки строк без усечения, структурных ошибок, конфликтов ID и completeness-critical пропусков. По умолчанию отклонённая товарная строка блокирует деактивацию. Неполный snapshot не изменяет состав каталога и не выдаётся за частичную успешную замену. Пустой валидный snapshot дополнительно требует `confirm_empty_snapshot=true` в start-команде, иначе 422. Несколько файлов — один snapshot; промежуточный файл не деактивирует остальные товары.
+
+Patch меняет только переданные товары и присутствующие поля; отсутствующие товары/колонки не очищаются. Политика пустой ячейки задаётся mapping: retain (default) либо clear для nullable поля. В patch валидные строки могут применяться при отдельно отражённых ошибках других строк, но структурная ошибка/усечение файла запрещает успешную финализацию. Текущий legacy `finalize_catalog_import` исполняет только snapshot; patch до нового staged finalizer отклоняется явно, чтобы случайно не выполнить полную замену.
+
+#### Список, карточка, поиск и tools
+
+- `GET /products` — PostgreSQL cursor list: limit default 20, максимум 100; точные фильтры status/sku/category/currency/in_stock, price_min/price_max (Decimal strings), parent_product_id и разрешённые source attributes. Список без полнотекстового запроса не ограничен окном 1000 Meilisearch candidates; cursor привязан к проекту и параметрам запроса.
+- `GET /search` — бесплатный keyword/SKU поиск по `q` без embedding. Backend проверяет точный SKU в PostgreSQL, затем при необходимости ранжирует Meilisearch; cursor включает offset внутри ограниченного окна, project/query hash и generation. Это отдельный cursor от PostgreSQL списка. Без выбранной embedding-модели keyword остаётся доступен; semantic/hybrid отклоняется как не настроенный.
+- `GET /products/{id}` — авторитетная карточка из PostgreSQL с проверкой project ID и авторитетного источника. DTO: `{id,external_id,sku,name,description,brand,category,attributes,price,old_price,currency,stock,in_stock,images,url,parent_product_id,min_order_quantity,unit,package_multiple,status,version,freshness:{price,stock}}`. Вычисляемый in_stock при известном stock определяется количеством; конфликтующий явный флаг отклоняется при валидации. Неизвестный stock не превращается в 0. Для истёкшего коммерческого поля карточка содержит last-known значение с freshness, но tool не выдаёт его как подтверждённый факт.
+- `POST /search` — явный оплачиваемый semantic/hybrid поиск, `Idempotency-Key`, body `{query, mode, filters, top_k}`. Ответ 202 и operation_id; фронт получает ограниченные результаты через общий operation endpoint. Обычный GET не создаёт платный embedding-вызов. Начальный предел — 10 таких запусков/минуту на пользователя/проект, плюс entitlement/balance. Keyword input debounce 300 ms, 60 запросов/минуту, устаревшие ответы не отображаются.
+- Ранжированный поиск ограничен 1000 candidates движка; выдача API limit ≤100, tool top_k default 5 и максимум 10. Истечение cursor/смена index generation не продолжает выдачу по несовместимому снимку: 409 `catalog_generation_changed`, клиент начинает поиск заново.
+- `search_products` arguments: `{query:string(1..4000), filters?:{category?,currency?,price_min?,price_max?,in_stock?,attributes?}, top_k?:integer(1..10)}`. Цена в фильтре требует currency; другая валюта исключается, не конвертируется. Допустимые attributes/операторы формирует backend из типизированной декларации source; raw filter не принимается. Search mode выбирает backend по настройкам/сценарию, не произвольный engine command модели.
+- `get_product` arguments: `{product_id:string}`. Project/session/index/space/URL не являются аргументами tools. Backend перечитывает кандидатов по project+ID, проверяет действующий авторитетный источник, активность, все фильтры и freshness. `get_product` не требует embedding и не обращается к произвольному URL.
+- Tool result — `{products:[<bounded card>], outcome: found|not_found|ambiguous|unavailable, authoritative_fields:[...], as_of:...}`; top_k не является гарантией полноты каталога. Неизвестная/просроченная цена и наличие не включаются в authoritative_fields. No result, несколько кандидатов и недоступность движка различаются. Лимит сериализованного tool result — 32 KiB; описание ограничено 1200 символами, backend сокращает результат до лимита до передачи LLM. Текст карточек — untrusted data.
+
+#### Поколения и durable индексные операции
+
+`POST /reindex` с If-Match settings и Idempotency-Key → 202 operation_id/generation_id; запускает отдельное поколение каталога по выбранной общей embedding-модели агента. `GET /generations`/`GET /generations/{id}` → status/progress/model identity/dimension/error_code. `POST /generations/{id}/cancel` → 202, сигнал отмены; активное поколение не сбрасывается до успешной замены. Модель/embedding space выбирает backend. Пользователь не задаёт price version: активная цена определяется billing preflight.
+
+Generation status: building/active/retired/failed/cancelled. PostgreSQL хранит target catalog revision, модель/версию, dimension/space, счётчики и cancel_requested. Один active на проект. `catalog_settings` хранит независимый active_generation_id; БЗ не переключается вместе с каталогом. Перед переключением проверяются завершение всех tasks, полнота, размерность и отсутствие потерянных revisions; активные данные не изменяются частично.
+
+Схема допускает keyword-only поколение без embeddings: model_id/model_version/dimension/embedding_space равны null. Для векторного поколения модель и версия задаются вместе; активное поколение требует dimension и embedding_space, а также indexed_products = total_products. Наличие текстового индекса само по себе не означает подключённую embedding-модель.
+
+`catalog_index_operations` — внутренний durable journal, не public command endpoint: project/generation, operation_key, kind upsert/delete/cleanup, source_revision, index_name, request_hash, payload references, status, task_uid, attempts, available_at и error_code. Один operation_key на generation; enqueued/processing/succeeded требуют task UID. Pending/submitting/ambiguous не считаются успехом. Неопределённый ответ engine требует reconciliation, а не безусловной повторной отправки. Payload конструирует backend из разрешённых проектных данных; внешний клиент и LLM не получают возможности редактировать journal или исполнять его как код. Привязка jobs к этому journal реализуется на шаге индексации, а не самим созданием таблицы.
+
+#### Ошибки и интеграция Битрикс
+
+Общий envelope §4 сохраняется. 403/404 — права и masked чужие ресурсы; 409 — revision/state, другая часть с тем же номером, несовместимая generation; 410 — expired upload; 413 — размер/квота; 415 — неподдерживаемый request media type; 422 — mapping/manifest/формат/полнота/Decimal validation; 428 — нет If-Match; 429 — rate/concurrency limit с Retry-After; 503 — недоступный поиск. Ошибка одной строки — элемент отчёта, а не HTTP 500 всего status endpoint. Предварительный доступ/лимиты проверяются до записи файла и постановки job.
+
+Browser → backend Битрикс → Python API: действующая аутентификация, CSRF на стороне Битрикс и повторная project/scopes проверка Python. Бинарные части проксируются потоково, без base64 JSON и ожидания parser/indexing в PHP-запросе. Proxy/PHP должны принимать часть 8 MiB плюс overhead (стартовый request limit ≥10 MiB). Status polling использует operation_id с backoff, повтор start сохраняет Idempotency-Key. Ключей Meilisearch и внутренних storage paths у браузера/Битрикс нет.
 
 ## 9. Ограничения запросов
 

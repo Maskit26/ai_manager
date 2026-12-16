@@ -115,6 +115,24 @@ from ai_seller_core.persistence.catalog_models import (
 from ai_seller_core.persistence.catalog_models import (
     ProjectKnowledgeSettings as ProjectKnowledgeSettings,
 )
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogGeneration as CatalogGeneration,
+)
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogImportStaging as CatalogImportStaging,
+)
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogIndexOperation as CatalogIndexOperation,
+)
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogSettings as CatalogSettings,
+)
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogUploadPart as CatalogUploadPart,
+)
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogUploadSession as CatalogUploadSession,
+)
 from ai_seller_core.persistence.safe_json import (
     PrivacyRedactedJSONB,
     RedactedJSONB,

@@ -288,10 +288,11 @@ def _reindex_read(
     "/projects/{project_id}/knowledge/reindex",
     response_model=KnowledgeReindexRead,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Start project knowledge reindex",
+    summary="Запустить переиндексацию базы знаний проекта",
     description=(
-        "Creates a project-scoped generation and queues an embedding reindex. "
-        "The active generation is unchanged until every chunk is embedded and verified."
+        "Создаёт поколение индекса в рамках проекта и ставит задачу переиндексации "
+        "в очередь. Активное поколение сохраняется до завершения расчёта "
+        "и проверки векторов всех фрагментов."
     ),
 )
 async def start_knowledge_reindex(
@@ -416,7 +417,11 @@ async def start_knowledge_reindex(
 @router.get(
     "/projects/{project_id}/knowledge/generations/{generation_id}",
     response_model=KnowledgeReindexRead,
-    summary="Read project knowledge generation status",
+    summary="Получить статус поколения индекса базы знаний проекта",
+    description=(
+        "Возвращает состояние, прогресс и параметры поколения индекса базы знаний. "
+        "Доступ разрешён только участникам соответствующего проекта с правом чтения."
+    ),
 )
 async def get_knowledge_generation(
     project_id: UUID,
@@ -459,7 +464,11 @@ async def get_knowledge_generation(
     "/projects/{project_id}/knowledge/generations/{generation_id}/cancel",
     response_model=KnowledgeReindexRead,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Cancel project knowledge reindex",
+    summary="Отменить переиндексацию базы знаний проекта",
+    description=(
+        "Запрашивает отмену строящегося поколения индекса базы знаний. "
+        "Рабочий процесс завершает отмену между пакетами; активное поколение сохраняется."
+    ),
 )
 async def cancel_knowledge_generation(
     project_id: UUID,

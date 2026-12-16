@@ -1,9 +1,11 @@
 from datetime import datetime
+from decimal import Decimal
 from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Computed,
     DateTime,
     ForeignKeyConstraint,
     Index,
@@ -19,7 +21,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ai_seller_core.persistence.base import Base
-from ai_seller_core.persistence.safe_json import PrivacyRedactedText
+from ai_seller_core.persistence.safe_json import PrivacyRedactedJSONB, PrivacyRedactedText
 
 
 def _new_id() -> str:
@@ -30,6 +32,7 @@ class CatalogSource(Base):
     __tablename__ = "catalog_sources"
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_catalog_sources_project_id"),
+        CheckConstraint("revision > 0", name="ck_catalog_sources_revision"),
         CheckConstraint("kind IN ('csv', 'xlsx')", name="ck_catalog_sources_kind"),
         CheckConstraint(
             "status IN ('active', 'inactive')",
@@ -55,6 +58,7 @@ class CatalogSource(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="inactive")
     is_authoritative: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     mapping: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -71,13 +75,17 @@ class CatalogImport(Base):
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_catalog_imports_project_id"),
         CheckConstraint(
-            "status IN ('pending', 'processing', 'completed', 'completed_with_errors', 'failed')",
+            "status IN ('draft', 'uploading', 'ready', 'pending', 'processing', "
+            "'completed', 'completed_with_errors', 'failed', 'cancel_requested', 'cancelled')",
             name="ck_catalog_imports_status",
         ),
         CheckConstraint(
             "total_rows >= 0 AND processed_rows >= 0 AND error_count >= 0",
             name="ck_catalog_imports_counts",
         ),
+        CheckConstraint("mode IN ('patch', 'snapshot')", name="ck_catalog_imports_mode"),
+        CheckConstraint("revision > 0", name="ck_catalog_imports_revision"),
+        CheckConstraint("jsonb_typeof(manifest) = 'array'", name="ck_catalog_imports_manifest"),
         ForeignKeyConstraint(
             ["project_id"],
             ["projects.id"],
@@ -99,6 +107,30 @@ class CatalogImport(Base):
     project_id: Mapped[str] = mapped_column(String(100), nullable=False)
     source_id: Mapped[str] = mapped_column(String(36), nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
+    # Existing direct callers are full snapshots; future public DTO defaults to patch.
+    mode: Mapped[str] = mapped_column(String(16), default="snapshot", server_default="snapshot")
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    manifest: Mapped[list[dict[str, object]]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    mapping_snapshot: Mapped[dict[str, object]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    statistics: Mapped[dict[str, object]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    source_as_of: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    confirm_empty_snapshot: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+    )
     total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     processed_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -143,6 +175,16 @@ class CatalogImportError(Base):
             name="fk_catalog_import_errors_import_project",
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["project_id", "import_id", "upload_id"],
+            [
+                "catalog_upload_sessions.project_id",
+                "catalog_upload_sessions.import_id",
+                "catalog_upload_sessions.id",
+            ],
+            name="fk_catalog_errors_upload",
+            ondelete="RESTRICT",
+        ),
         Index("ix_catalog_import_errors_import", "project_id", "import_id"),
         Index("ix_catalog_import_errors_created_at", "created_at"),
     )
@@ -155,6 +197,19 @@ class CatalogImportError(Base):
     error_message: Mapped[str] = mapped_column(PrivacyRedactedText(), nullable=False)
     category: Mapped[str] = mapped_column(String(30), nullable=False)
     safe_fragment: Mapped[str | None] = mapped_column(PrivacyRedactedText())
+    upload_id: Mapped[str | None] = mapped_column(String(36))
+    sheet_name: Mapped[str | None] = mapped_column(String(255))
+    source_row_number: Mapped[int | None] = mapped_column(Integer)
+    field_name: Mapped[str | None] = mapped_column(String(100))
+    details: Mapped[list[dict[str, object]]] = mapped_column(
+        PrivacyRedactedJSONB(),
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    blocks_snapshot: Mapped[bool] = mapped_column(
+        Boolean,
+        Computed("category = 'completeness-critical'", persisted=True),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -180,7 +235,42 @@ class Product(Base):
             "status IN ('active', 'inactive')",
             name="ck_products_status",
         ),
-        CheckConstraint("stock >= 0", name="ck_products_stock"),
+        CheckConstraint("stock >= 0 AND stock < 'Infinity'::numeric", name="ck_products_stock"),
+        CheckConstraint("price >= 0 AND price < 'Infinity'::numeric", name="ck_products_price"),
+        CheckConstraint(
+            "old_price >= 0 AND old_price < 'Infinity'::numeric",
+            name="ck_products_old_price",
+        ),
+        CheckConstraint("jsonb_typeof(images) = 'array'", name="ck_products_images"),
+        CheckConstraint(
+            "min_order_quantity > 0 AND min_order_quantity < 'Infinity'::numeric",
+            name="ck_products_min_order",
+        ),
+        CheckConstraint(
+            "package_multiple > 0 AND package_multiple < 'Infinity'::numeric",
+            name="ck_products_package_multiple",
+        ),
+        CheckConstraint("parent_product_id <> id", name="ck_products_parent_not_self"),
+        ForeignKeyConstraint(
+            ["project_id", "parent_product_id"],
+            ["products.project_id", "products.id"],
+            name="fk_products_parent_project",
+            ondelete="NO ACTION",
+            deferrable=True,
+            initially="IMMEDIATE",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "price_import_id"],
+            ["catalog_imports.project_id", "catalog_imports.id"],
+            name="fk_products_price_import",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "stock_import_id"],
+            ["catalog_imports.project_id", "catalog_imports.id"],
+            name="fk_products_stock_import",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint("version > 0", name="ck_products_version"),
         ForeignKeyConstraint(
             ["project_id"],
@@ -203,6 +293,8 @@ class Product(Base):
         Index("ix_products_sku", "project_id", "sku"),
         Index("ix_products_category", "project_id", "category"),
         Index("ix_products_activity", "project_id", "status"),
+        Index("ix_products_parent", "project_id", "parent_product_id"),
+        Index("ix_products_currency_price", "project_id", "currency", "price"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
@@ -211,10 +303,33 @@ class Product(Base):
     external_id: Mapped[str] = mapped_column(String(255), nullable=False)
     sku: Mapped[str | None] = mapped_column(String(255))
     name: Mapped[str] = mapped_column(String(500), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    brand: Mapped[str | None] = mapped_column(String(255))
+    url: Mapped[str | None] = mapped_column(Text)
+    images: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    parent_product_id: Mapped[str | None] = mapped_column(String(36))
+    min_order_quantity: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    package_multiple: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    unit: Mapped[str | None] = mapped_column(String(32))
     category: Mapped[str | None] = mapped_column(String(255))
     attributes: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
-    price: Mapped[float | None] = mapped_column(Numeric(12, 2))
-    stock: Mapped[int | None] = mapped_column(Integer)
+    price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    old_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    stock: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    in_stock: Mapped[bool | None] = mapped_column(Boolean)
+    price_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stock_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    price_source_as_of: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stock_source_as_of: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    price_valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stock_valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    price_import_id: Mapped[str | None] = mapped_column(String(36))
+    stock_import_id: Mapped[str | None] = mapped_column(String(36))
+    search_text_hash: Mapped[str | None] = mapped_column(String(64))
     currency: Mapped[str | None] = mapped_column(String(3))
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
     last_seen_import_id: Mapped[str | None] = mapped_column(String(36))

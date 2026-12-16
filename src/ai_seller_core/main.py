@@ -171,25 +171,28 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         debug=False,
         openapi_tags=[
-            {"name": "health", "description": "Service health and readiness."},
+            {"name": "health", "description": "Состояние и готовность сервиса."},
             {
                 "name": "account",
-                "description": "Current account context and membership management.",
+                "description": "Контекст текущего аккаунта и управление участниками.",
             },
             {
                 "name": "onboarding",
-                "description": "Trusted server-to-server account provisioning.",
+                "description": "Создание аккаунтов через доверенное межсерверное взаимодействие.",
             },
             {
                 "name": "projects",
-                "description": "Tenant-scoped project management and lifecycle.",
+                "description": "Управление проектами и их жизненным циклом с изоляцией данных.",
             },
-            {"name": "agents", "description": "Agent draft and release management."},
-            {"name": "billing", "description": "Account billing, subscriptions, and usage."},
+            {"name": "agents", "description": "Управление черновиками и релизами агентов."},
+            {
+                "name": "billing",
+                "description": "Биллинг аккаунта, подписки и использование ресурсов.",
+            },
             {
                 "name": "LLM",
                 "description": (
-                    "LLM model catalog and configured provider model discovery."
+                    "Каталог языковых моделей и получение списка моделей настроенного провайдера."
                 ),
             },
         ],

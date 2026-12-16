@@ -67,6 +67,10 @@ async def finalize_catalog_import(
             raise LookupError(f"Catalog import {import_id} was not found in project {project_id}")
         if import_record.status != "processing":
             raise CatalogImportFinalizationError(f"Catalog import {import_id} is not processing")
+        if import_record.mode != "snapshot":
+            raise CatalogImportFinalizationError(
+                "Patch finalization requires the staged importer implementation"
+            )
 
         source = await session.scalar(
             select(CatalogSource)

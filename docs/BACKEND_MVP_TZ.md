@@ -1103,10 +1103,12 @@ API управления (изменение конфигурации, наст�
    | Method | Path | Назначение |
    |---|---|---|
    | `GET`, `PUT` | `/api/v1/projects/{project_id}/catalog/source` | Просмотр и настройка единственного авторитетного источника/mapping |
-   | `POST` | `/api/v1/projects/{project_id}/catalog/imports` | Загрузка и запуск асинхронного импорта; ответ `202` с `operation_id` |
+   | `POST` | `/api/v1/projects/{project_id}/catalog/imports` | Создание draft/manifest, ответ `201`; файл передаётся возобновляемыми upload endpoints |
+   | `POST` | `/api/v1/projects/{project_id}/catalog/imports/{import_id}/start` | Запуск асинхронного pipeline после загрузки/mapping; `202` с `operation_id` |
    | `GET` | `/api/v1/projects/{project_id}/catalog/imports/{import_id}` | Статус, статистика и ошибки импорта |
    | `GET` | `/api/v1/projects/{project_id}/catalog/products` | Список/поиск товаров с фильтрами и пагинацией |
    | `GET` | `/api/v1/projects/{project_id}/catalog/products/{product_id}` | Карточка товара и актуальность коммерческих данных |
+   | `GET`, `POST` | `/api/v1/projects/{project_id}/catalog/search` | Бесплатный keyword GET; явный оплачиваемый semantic/hybrid POST создаёт операцию |
 
    Ограничения upload, схемы запросов/ответов, scopes и ошибки фиксируются в `API_CONTRACT.md`. Импорт выполняется worker-ом после durable фиксации задания; API-слой не выполняет длительную обработку файла в HTTP-запросе.
 
