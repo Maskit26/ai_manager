@@ -12,7 +12,7 @@ Backend-сервис «ИИ-продавец». Архитектурный ис�
 - Основа Inbox/дедупликации, фоновых jobs с lease/retry/dead-letter, Outbox и session fencing
 - Начальный Dialog Runtime с контрактами LLM provider, sanitizer и tool executor
 
-Интеграции MAX, LLM provider, Meilisearch и Redis, предметные обработчики диалога, каталога и индексации ещё не подключены. Redis остаётся необязательным ускорителем; durable jobs хранятся в PostgreSQL.
+Meilisearch подключён к существующим reindex, knowledge.search и очистке проекта. Импорт прайсов, поиск товаров и полный RAG разрабатываются по плану Частей 7–8. Redis остаётся необязательным ускорителем; durable jobs хранятся в PostgreSQL.
 
 ## Запуск локально
 
@@ -50,7 +50,7 @@ uv sync --frozen
 Copy-Item .env.example .env
 ```
 
-Отредактируйте `.env`: укажите рабочий `DATABASE_URL` для PostgreSQL. Не коммитьте `.env` и не оставляйте в нём примерные пароли. Поисковый движок пока не подключён к runtime; `/ready` проверяет только PostgreSQL.
+Отредактируйте `.env`: укажите рабочий `DATABASE_URL` для PostgreSQL. Не коммитьте `.env` и не оставляйте в нём примерные пароли. Meilisearch подключается через отдельные серверные ключи; `/ready` проверяет PostgreSQL и настроенный поисковый индекс. При сбое поиска API управления остаётся доступен, статус — `degraded`.
 
 Примените миграции и запустите процессы в отдельных терминалах:
 
@@ -96,7 +96,7 @@ Start-Process http://127.0.0.1:8000/docs
    ```
 
    Разрешите подключение только с узла приложения/локального интерфейса и используйте отдельный сильный пароль для `DATABASE_URL`.
-3. При реализации поискового runtime установите Meilisearch как отдельную закрытую системную службу по [официальной инструкции Meilisearch](https://www.meilisearch.com/docs/learn/self_hosted/getting_started_with_self_hosted); параметры подключения будут добавлены в конфигурацию приложения.
+3. При реализации поискового runtime установите Meilisearch как отдельную закрытую системную службу по [официальной инструкции Meilisearch](https://www.meilisearch.com/docs/learn/self_hosted/getting_started_with_self_hosted); параметры подключения и bootstrap индексов описаны в docs/MEILISEARCH_DEPLOYMENT.md.
 4. Создайте системного пользователя и разместите проверенный релиз приложения в `/opt/ai-seller-core`. Код и виртуальное окружение должны быть доступны на чтение/исполнение служебному пользователю:
 
    ```sh
@@ -199,7 +199,7 @@ Start-Process http://127.0.0.1:8000/docs
 
 ### Что требуется для запуска и обработки
 
-- Для старта API и worker обязательна доступная PostgreSQL и корректный `DATABASE_URL`. Meilisearch выбран целевым поисковым движком, но его runtime-интеграция ещё не реализована.
+- Для старта API и worker обязательна доступная PostgreSQL и корректный `DATABASE_URL`. Meilisearch adapter подключён к reindex, knowledge.search и cleanup; настройка индексов и ключей описана в docs/MEILISEARCH_DEPLOYMENT.md. Поиск требует активного поколения.
 - Credentials внешнего AI-шлюза не нужны для запуска API, Swagger UI или worker. Worker обрабатывает inbound-события по опубликованному `scenario_graph` и атомарно сохраняет ответы в Outbox. Оба worker-окружения используют общий MAX sender: он отправляет ответ в `POST /messages` и сохраняет статус и ID сообщения. Ошибки подключения до отправки и HTTP 429 повторяются с ограниченным backoff; неоднозначные timeout/HTTP 408/5xx сохраняются как `delivery_unknown` без повторов, а постоянные ошибки и исчерпание попыток — как `failed`.
 - Redis и объектное хранилище для описанного локального и серверного запуска не требуются.
 
@@ -223,7 +223,7 @@ Liveness: `http://127.0.0.1:8000/health`
 Readiness (PostgreSQL): `http://127.0.0.1:8000/ready`
 OpenAPI UI: `http://127.0.0.1:8000/docs`
 
-`/health` reports that the API process is responsive. `/ready` checks PostgreSQL and returns HTTP 503 when it is unavailable. Meilisearch is the selected search engine, but no Meilisearch client is currently created by the API.
+`/health` reports that the API process is responsive. `/ready` checks PostgreSQL and returns HTTP 503 when it is unavailable. Configured Meilisearch is checked independently; a search outage reports degraded with HTTP 200. Its HTTP pool is closed during API shutdown.
 
 API и worker запускаются отдельными процессами и терминалами. Для запуска worker выполните:
 

@@ -57,7 +57,8 @@ async def test_knowledge_search_uses_active_generation_billed_embedding_and_scop
     def session_factory():
         return _Session(chunks)
     generation = SimpleNamespace(
-        id="generation-1", model_id="embed-current", status="active"
+        id="generation-1", model_id="embed-current", model_version=1,
+        dimension=2, status="active",
     )
     monkeypatch.setattr(
         knowledge_search,
@@ -80,6 +81,8 @@ async def test_knowledge_search_uses_active_generation_billed_embedding_and_scop
                 "project_id": "project-1",
                 "generation_id": "generation-1",
                 "vector": [0.1, 0.2],
+                "model_id": "embed-current",
+                "model_version": 1,
                 "limit": 2,
             }
             return [("chunk-1", 0.91)]

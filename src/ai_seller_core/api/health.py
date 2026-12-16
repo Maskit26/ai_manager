@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from ai_seller_core.persistence.base import get_session_factory
+from ai_seller_core.persistence.search_index import SearchIndexOperationError
 
 router = APIRouter(tags=["health"])
 CheckStatus = Literal["ok", "unavailable", "not_configured"]
@@ -38,16 +39,28 @@ async def _check_postgresql() -> CheckStatus:
     "/ready",
     summary="Проверка readiness",
     description=(
-        "Проверяет PostgreSQL запросом `SELECT 1`. "
-        "Вход: параметры и тело запроса не требуются. При сбое проверки возвращается HTTP 503."
+        "Проверяет PostgreSQL и настроенные индексы Meilisearch. "
+        "Сбой PostgreSQL возвращает HTTP 503; сбой поиска — HTTP 200 со статусом degraded. "
+        "Параметры и тело запроса не требуются."
     ),
 )
 async def readiness(request: Request, response: Response) -> dict[str, object]:
     checks = {"postgresql": await _check_postgresql()}
+    search_index = getattr(request.app.state, "search_index", None)
+    if search_index is not None:
+        try:
+            async with asyncio.timeout(READINESS_TIMEOUT_SECONDS):
+                await search_index.check()
+            checks["meilisearch"] = "ok"
+        except (SearchIndexOperationError, TimeoutError):
+            checks["meilisearch"] = "unavailable"
     is_ready = checks["postgresql"] == "ok"
     if not is_ready:
         response.status_code = 503
     return {
-        "status": "ready" if is_ready else "not_ready",
+        "status": (
+            "not_ready" if not is_ready else
+            "degraded" if checks.get("meilisearch") == "unavailable" else "ready"
+        ),
         "checks": checks,
     }

@@ -137,6 +137,7 @@ def build_knowledge_reindex_handler(
                 generation.total_chunks = len(chunks)
                 indexed_chunks = generation.indexed_chunks
                 model_id = generation.model_id
+                model_version = generation.model_version
                 dimension = generation.dimension
                 if generation.cancel_requested:
                     should_cancel = True
@@ -234,6 +235,8 @@ def build_knowledge_reindex_handler(
                     project_id=project_id,
                     generation_id=generation_id,
                     documents=points,
+                    model_id=model_id,
+                    model_version=model_version,
                 )
                 async with session_factory() as session:
                     async with session.begin():
@@ -285,6 +288,7 @@ def _validate_vectors(vectors: tuple[tuple[float, ...], ...], expected: int) -> 
     dimension = len(vectors[0])
     if dimension <= 0 or any(
         len(vector) != dimension
+        or not any(vector)
         or any(not math.isfinite(value) for value in vector)
         for vector in vectors
     ):
@@ -303,6 +307,9 @@ async def _reindex_work_state(
             select(KnowledgeGeneration).where(
                 KnowledgeGeneration.project_id == project_id,
                 KnowledgeGeneration.id == generation_id,
+                KnowledgeGeneration.project_id.in_(
+                    select(Project.id).where(Project.status == "active")
+                ),
             )
         )
         if generation is None:

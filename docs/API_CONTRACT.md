@@ -969,7 +969,7 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
 4. Определить процедуру ротации и отзыва bootstrap-секрета `AUTH_EXCHANGE_SERVER_CREDENTIAL`. В §3 зафиксировано, что отдельный S2S JWT и дополнительный endpoint обмена не нужны; нужно утвердить операционную ротацию секрета.
 5. MAX webhook сейчас проверяет `X-Max-Bot-Api-Secret`. Открыты решения о дополнительной проверке provider signature, поддержке Telegram fallback и максимальной длине provider event ID. Не смешивать её с лимитом Idempotency-Key.
 6. Определить семантику повторной доставки WebSocket-событий и лимит соединений. Для test-chat клиент восстанавливает состояние через REST после reconnect; ticket TTL — 60 секунд, подключение одноразовое, heartbeat — 30 секунд, DB poller — 1 секунда. Пропущенные события по клиентскому cursor не восстанавливаются.
-7. Внешний поисковый движок не входит в текущий `/ready`: Meilisearch runtime-клиент ещё не подключён. После его реализации отдельно определить readiness-политику для настроенного и fake экземпляра.
+7. `/ready` проверяет PostgreSQL и при настроенном Meilisearch — авторизованный доступ к settings обоих индексов и наличие обязательных tenant filters. Ответ: `checks.postgresql`/`checks.meilisearch`. При сбое только поиска — HTTP 200, `status=degraded`; API управления доступен. При сбое PostgreSQL — HTTP 503, `status=not_ready`. Без поисковой конфигурации сохраняется PostgreSQL-only режим; cleanup scheduler в таком режиме не выполняется.
 8. Account capacity и правило подсчёта `pending_inbound_count` пока не реализованы. Вернуться к routes/DTO и подсчёту при проектировании capacity и общей очереди; endpoints принятия/отклонения эскалации уже описаны в §6.
 
 ## 12. Источники и связанные ограничения

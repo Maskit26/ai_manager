@@ -138,6 +138,10 @@ def configure_logging(
         log_format = settings.log_format
         secrets = (
             settings.database_url.get_secret_value(),
+            settings.meilisearch_api_key.get_secret_value()
+            if settings.meilisearch_api_key is not None else "",
+            settings.meilisearch_search_api_key.get_secret_value()
+            if settings.meilisearch_search_api_key is not None else "",
             settings.secret_encryption_key.get_secret_value()
             if settings.secret_encryption_key is not None
             else "",
@@ -160,6 +164,10 @@ def configure_logging(
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
     root_logger.setLevel(level_name)
+
+    # Transport INFO/DEBUG logs expose internal origins and query parameters.
+    for transport_logger in ("httpx", "httpcore"):
+        logging.getLogger(transport_logger).setLevel(logging.WARNING)
 
     for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         server_logger = logging.getLogger(logger_name)

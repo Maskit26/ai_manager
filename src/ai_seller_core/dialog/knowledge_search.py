@@ -19,11 +19,12 @@ from ai_seller_core.dialog.tool_executor import (
     ToolExecutionError,
     ToolRegistry,
 )
-from ai_seller_core.persistence.catalog_models import KbChunk
+from ai_seller_core.persistence.catalog_models import KbChunk, KbDocument, KnowledgeGeneration
 from ai_seller_core.persistence.knowledge_settings_service import (
     get_active_knowledge_generation,
     get_active_knowledge_settings,
 )
+from ai_seller_core.persistence.models import Project
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.persistence.search_index import ProjectSearchIndex
 
@@ -64,6 +65,8 @@ def build_knowledge_search_executor(
                 return {"chunks": []}
             generation_id = generation.id
             model_id = generation.model_id
+            model_version = generation.model_version
+            dimension = generation.dimension
 
         call_key = hashlib.sha256(
             f"{context.session_id}:{context.call_id}".encode()
@@ -79,11 +82,17 @@ def build_knowledge_search_executor(
             price_version=None,
             texts=[query],
         )
+        if len(billed.response.vectors) != 1:
+            raise ToolExecutionError("Search requires one query embedding")
         query_vector = billed.response.vectors[0]
+        if len(query_vector) != dimension:
+            raise ToolExecutionError("Query embedding dimension differs from active generation")
         ranked_points = await search_index.search_knowledge_documents(
             project_id=context.project_id,
             generation_id=generation_id,
             vector=list(query_vector),
+            model_id=model_id,
+            model_version=model_version,
             limit=top_k,
         )
         if not ranked_points:
@@ -93,10 +102,23 @@ def build_knowledge_search_executor(
         async with session_factory() as session, session.begin():
             chunks = (
                 await session.scalars(
-                    select(KbChunk).where(
+                    select(KbChunk)
+                    .join(KbDocument, (
+                        (KbDocument.project_id == KbChunk.project_id)
+                        & (KbDocument.id == KbChunk.document_id)
+                    ))
+                    .join(Project, Project.id == KbChunk.project_id)
+                    .join(KnowledgeGeneration, (
+                        (KnowledgeGeneration.project_id == KbChunk.project_id)
+                        & (KnowledgeGeneration.id == KbChunk.generation_id)
+                    ))
+                    .where(
                         KbChunk.project_id == context.project_id,
                         KbChunk.generation_id == generation_id,
                         KbChunk.id.in_(point_ids),
+                        KbDocument.status == "active",
+                        Project.status == "active",
+                        KnowledgeGeneration.status == "active",
                     )
                 )
             ).all()

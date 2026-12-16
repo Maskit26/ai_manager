@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence.models import AuditLog, Project, ProjectDeletionRequest
 from ai_seller_core.persistence.search_index import (
-    ProjectSearchIndex,
+    ProjectSearchCleanup,
     SearchIndexCleanupError,
 )
 
@@ -117,7 +117,7 @@ async def restore_project(
 
 async def purge_due_project_deletions(
     session: AsyncSession,
-    search_index: ProjectSearchIndex | None,
+    search_index: ProjectSearchCleanup | None,
     *,
     now: datetime | None = None,
 ) -> int:
@@ -152,6 +152,8 @@ async def purge_due_project_deletions(
                     raise RuntimeError("A pending project deletion requires an archived project")
                 if not await _retention_elapsed(session, request.project_id, cutoff):
                     continue
+                if search_index is None and getattr(get_settings(), "meilisearch_url", None):
+                    raise SearchIndexCleanupError("Configured search index cleanup is required")
                 if search_index is not None:
                     await search_index.delete_project_documents(request.project_id)
                 await _delete_project_rows(session, request.project_id)
@@ -167,6 +169,33 @@ async def purge_due_project_deletions(
         if completed:
             purged += 1
     return purged
+
+
+async def projects_due_for_search_cleanup(
+    session: AsyncSession, *, now: datetime | None = None,
+) -> list[str]:
+    """Read candidates in a short transaction, before waiting for external deletion."""
+    now = now or datetime.now(UTC)
+    retention_days = get_settings().project_deletion_retention_days
+    if retention_days is None:
+        raise RuntimeError("Project deletion retention is required")
+    cutoff = now - timedelta(days=retention_days)
+    candidates = (await session.scalars(
+        select(ProjectDeletionRequest.project_id)
+        .join(Project, Project.id == ProjectDeletionRequest.project_id)
+        .where(
+            ProjectDeletionRequest.status == "pending",
+            ProjectDeletionRequest.requested_at <= cutoff,
+            Project.status == "archived",
+        )
+        .order_by(ProjectDeletionRequest.requested_at)
+        .limit(100)
+    )).all()
+    result = []
+    for project_id in candidates:
+        if await _retention_elapsed(session, project_id, cutoff):
+            result.append(project_id)
+    return result
 
 
 async def _retention_elapsed(

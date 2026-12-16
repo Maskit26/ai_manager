@@ -14,6 +14,8 @@ from ai_seller_core.core.logging import configure_logging
 from ai_seller_core.core.max_api import MAX_API_BASE_URL, MAX_API_TIMEOUT_SECONDS
 from ai_seller_core.jobs.worker import JobHandler, Worker
 from ai_seller_core.persistence.base import database_lifespan, get_session_factory
+from ai_seller_core.persistence.meilisearch import search_index_lifespan
+from ai_seller_core.persistence.search_index import ProjectSearchIndex
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,7 @@ def build_handlers(
     worker_id: str,
     max_api_client: httpx.AsyncClient,
     llm_api_client: httpx.AsyncClient,
+    knowledge_search_index: ProjectSearchIndex | None = None,
 ) -> dict[str, JobHandler]:
     from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
     from ai_seller_core.dialog.llm_node_executor import (
@@ -138,6 +141,16 @@ def build_handlers(
             timeout_seconds=settings.llm_timeout_seconds,
         )
 
+    if knowledge_search_index is not None:
+        from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
+
+        def knowledge_search_executor_factory():
+            return build_knowledge_search_executor(
+                session_factory=session_factory,
+                embedding_provider_factory=_embedding_provider_factory,
+                search_index=knowledge_search_index,
+            )
+
     if settings.app_env in {"local", "development", "test"}:
         from ai_seller_core.jobs.development_handlers import (
             build_development_handlers,
@@ -160,6 +173,7 @@ def build_handlers(
         session_factory=session_factory,
         llm_node_executor_factory=_llm_node_executor_factory,
         embedding_provider_factory=_embedding_provider_factory,
+        knowledge_search_index=knowledge_search_index,
     )
 
 
@@ -200,7 +214,7 @@ async def _run_worker(
                 timeout=MAX_API_TIMEOUT_SECONDS,
             ) as max_api_client, httpx.AsyncClient(
                 timeout=settings.llm_timeout_seconds,
-            ) as llm_api_client:
+            ) as llm_api_client, search_index_lifespan(settings) as knowledge_search_index:
                 effective_worker_id = worker_id or f"{queue}-{uuid4().hex}"
                 worker = Worker(
                     queue=queue,
@@ -209,6 +223,7 @@ async def _run_worker(
                         worker_id=effective_worker_id,
                         max_api_client=max_api_client,
                         llm_api_client=llm_api_client,
+                        knowledge_search_index=knowledge_search_index,
                     ),
                     worker_id=effective_worker_id,
                     settings=settings,

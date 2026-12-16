@@ -23,6 +23,14 @@ class Settings(BaseSettings):
     auth_exchange_server_credential: SecretStr | None = None
     platform_admin_api_key: SecretStr | None = None
     database_url: SecretStr
+    meilisearch_url: AnyHttpUrl | None = None
+    meilisearch_api_key: SecretStr | None = None
+    meilisearch_search_api_key: SecretStr | None = None
+    meilisearch_index_products: str = Field(default="products", pattern=r"^[a-zA-Z0-9_-]+$")
+    meilisearch_index_kb_chunks: str = Field(default="kb_chunks", pattern=r"^[a-zA-Z0-9_-]+$")
+    meilisearch_connect_timeout_seconds: float = Field(default=3, gt=0, le=30)
+    meilisearch_timeout_seconds: float = Field(default=5, gt=0, le=30)
+    meilisearch_task_timeout_seconds: float = Field(default=60, gt=0, le=300)
     llm_base_url: AnyHttpUrl | None = None
     llm_api_key: SecretStr | None = None
     llm_auth_url: AnyHttpUrl | None = None
@@ -74,6 +82,8 @@ class Settings(BaseSettings):
 
     @field_validator(
         "llm_api_key",
+        "meilisearch_api_key",
+        "meilisearch_search_api_key",
         "secret_encryption_key",
         "jwt_standalone_secret",
         "platform_admin_api_key",
@@ -88,6 +98,22 @@ class Settings(BaseSettings):
         if _is_placeholder(raw_value):
             raise ValueError("Configured secrets must not contain placeholders")
         return value
+
+    @model_validator(mode="after")
+    def validate_meilisearch(self) -> "Settings":
+        if (self.meilisearch_url is None) != (self.meilisearch_api_key is None):
+            raise ValueError("MEILISEARCH_URL and MEILISEARCH_API_KEY must be configured together")
+        if self.meilisearch_search_api_key is not None and self.meilisearch_url is None:
+            raise ValueError("MEILISEARCH_SEARCH_API_KEY requires MEILISEARCH_URL")
+        if self.meilisearch_index_products == self.meilisearch_index_kb_chunks:
+            raise ValueError("Product and knowledge indexes must be distinct")
+        if self.meilisearch_url is not None:
+            url = self.meilisearch_url
+            if url.username or url.password or url.query or url.fragment or url.path != "/":
+                raise ValueError("Meilisearch URL must be an origin without credentials")
+            if url.scheme != "https" and url.host not in {"127.0.0.1", "localhost", "[::1]"}:
+                raise ValueError("Remote Meilisearch connections must use HTTPS")
+        return self
 
     @field_validator("platform_admin_api_key")
     @classmethod

@@ -189,6 +189,9 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
 
                 async with session.begin():
                     await purge_expired_activity(session)
+                    assert await project_deletion.projects_due_for_search_cleanup(
+                        session, now=now + timedelta(days=29),
+                    ) == []
                     assert (
                         await purge_due_project_deletions(
                             session,
@@ -228,6 +231,11 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
                 await session.rollback()
 
                 delete_rows = project_deletion._delete_project_rows
+
+                async with session.begin():
+                    assert await project_deletion.projects_due_for_search_cleanup(
+                        session, now=now + timedelta(days=31),
+                    ) == [project_id]
 
                 async def delete_rows_then_fail(
                     db: AsyncSession,

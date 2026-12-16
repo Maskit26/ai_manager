@@ -7,10 +7,18 @@ from ai_seller_core.persistence.billing_service import reconcile_expired_reserva
 from ai_seller_core.persistence.idempotency_service import (
     purge_expired_idempotency_records,
 )
-from ai_seller_core.persistence.project_deletion import purge_due_project_deletions
+from ai_seller_core.persistence.meilisearch import search_index_lifespan
+from ai_seller_core.persistence.project_deletion import (
+    projects_due_for_search_cleanup,
+    purge_due_project_deletions,
+)
 from ai_seller_core.persistence.retention import (
     purge_expired_activity,
     purge_expired_test_sessions,
+)
+from ai_seller_core.persistence.search_index import (
+    ConfirmedProjectCleanup,
+    SearchIndexCleanupError,
 )
 
 logger = logging.getLogger(__name__)
@@ -24,10 +32,25 @@ async def run_once() -> tuple[int, tuple[int, int, int]]:
         )
     if settings.activity_retention_days is None:
         raise RuntimeError("ACTIVITY_RETENTION_DAYS must be configured before running cleanup")
-    async with database_lifespan(settings):
+    if settings.meilisearch_url is None:
+        raise RuntimeError("Meilisearch must be configured before project cleanup")
+    async with database_lifespan(settings), search_index_lifespan(settings) as search_index:
         async with SessionFactory() as session:
             async with session.begin():
-                purged_projects = await purge_due_project_deletions(session, None)
+                candidates = await projects_due_for_search_cleanup(session)
+            confirmed = set()
+            for project_id in candidates:
+                try:
+                    # No open SQL transaction while the external engine processes tasks.
+                    await search_index.delete_project_documents(project_id)
+                    confirmed.add(project_id)
+                except SearchIndexCleanupError:
+                    logger.warning("Search cleanup unconfirmed; project purge deferred")
+            async with session.begin():
+                # Retention and archived status are checked again under SQL locks.
+                purged_projects = await purge_due_project_deletions(
+                    session, ConfirmedProjectCleanup(confirmed),
+                )
             async with session.begin():
                 expired_reservations = await reconcile_expired_reservations(session)
                 expired_activity = await purge_expired_activity(session)

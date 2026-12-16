@@ -22,6 +22,7 @@ from ai_seller_core.core.config import get_settings
 from ai_seller_core.core.logging import configure_logging
 from ai_seller_core.core.max_api import MAX_API_BASE_URL, MAX_API_TIMEOUT_SECONDS
 from ai_seller_core.persistence.base import database_lifespan, get_session_factory
+from ai_seller_core.persistence.meilisearch import search_index_lifespan
 
 logger = logging.getLogger(__name__)
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
@@ -126,6 +127,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(database_lifespan(settings))
             app.state.settings = settings
+            app.state.search_index = await stack.enter_async_context(
+                search_index_lifespan(settings)
+            )
             app.state.max_api_client = await stack.enter_async_context(
                 httpx.AsyncClient(
                     base_url=MAX_API_BASE_URL,
