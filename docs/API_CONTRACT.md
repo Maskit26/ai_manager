@@ -964,7 +964,8 @@ Freshness DTO для каждого поля: `{state: unknown|source_current|ex
 | `POST /imports/{id}/preview` | `{}` и If-Match import | 202: operation_id асинхронного preview |
 | `GET /imports/{id}/preview` | — | 200: готовность, файлы/листы, заголовки и до 5 безопасных sample rows на лист |
 | `PATCH /imports/{id}/mapping` | `{mapping, source_revision}` и If-Match import | 200: ImportRead, новый ETag |
-| `POST /imports/{id}/start` | `{confirm_empty_snapshot:false}` и If-Match import | 202: operation_id parser/validation; на шаге 3 готовит staging до validated, финализация подключается шагом 4 |
+| `POST /imports/{id}/start` | `{confirm_empty_snapshot:false}` и If-Match import | 202: operation_id parser/validation; готовит staging до validated, затем вызывается finalize |
+| `POST /imports/{id}/finalize` | `{}` и If-Match import | 202: operation_id атомарного применения staging и создания задания синхронизации поиска |
 | `POST /imports/{id}/cancel` | `{}` и If-Match import | 202: запрос отмены; итог подтверждает worker |
 | `GET /imports/{id}/errors` | cursor, limit 1–100 | 200: ошибки строк |
 | `GET /imports/{id}/errors/export` | разрешённый формат CSV | безопасный экспорт с защитой от spreadsheet formula injection |
@@ -1018,7 +1019,7 @@ ImportRead:
 }
 ```
 
-Import status: `draft → uploading → ready → pending → processing → validated`; затем будущая финализация переводит в completed/completed_with_errors. Альтернативы: failed, cancel_requested → cancelled. Pending соответствует принятому durable job, не подтверждённому результату. Для старых внутренних записей сохраняются pending/processing и snapshot-семантика. `stage` описывает upload/preview/parsing/validated/validation_failed/finalization; состояние индексации отдельно: pending/processing/ready/failed. Счётчики created/updated/unchanged/deactivated отсутствуют до commit финализатора, а не содержат предварительные оценки. Успех PostgreSQL импорта не равен готовности поиска.
+Import status: `draft → uploading → ready → pending → processing → validated`; затем финализация переводит через pending/stage=finalization в completed/completed_with_errors. Альтернативы: failed, cancel_requested → cancelled. Pending соответствует принятому durable job, не подтверждённому результату. Для старых внутренних записей сохраняются pending/processing и snapshot-семантика. `stage` описывает upload/preview/parsing/validated/validation_failed/finalization/completed; состояние индексации отдельно: pending/processing/ready/failed. Счётчики created/updated/unchanged/deactivated отсутствуют до commit финализатора, а не содержат предварительные оценки. Успех PostgreSQL импорта не равен готовности поиска.
 
 #### Реализованный разбор и отчёт — шаг 3
 
@@ -1042,7 +1043,17 @@ Upload status: uploading → assembled → verifying → ready, либо failed/
 
 Snapshot финализируется только после всех manifest files, полного прохода выбранных листов и обработки строк без усечения, структурных ошибок, конфликтов ID и completeness-critical пропусков. По умолчанию отклонённая товарная строка блокирует деактивацию. Неполный snapshot не изменяет состав каталога и не выдаётся за частичную успешную замену. Пустой валидный snapshot требует confirm_empty_snapshot=true; асинхронное обнаружение пустоты отражается через requires_confirmation, как описано выше. Несколько файлов — один snapshot; промежуточный файл не деактивирует остальные товары.
 
-Patch меняет только переданные товары и присутствующие поля; отсутствующие товары/колонки не очищаются. Политика пустой ячейки задаётся mapping: retain (default) либо clear для nullable поля. В patch валидные строки могут применяться при отдельно отражённых ошибках других строк, но структурная ошибка/усечение файла запрещает успешную финализацию. Текущий legacy `finalize_catalog_import` исполняет только snapshot; patch до нового staged finalizer отклоняется явно, чтобы случайно не выполнить полную замену.
+Patch меняет только переданные товары и присутствующие поля; отсутствующие товары/колонки не очищаются. Политика пустой ячейки задаётся mapping: retain (default) либо clear для nullable поля. В patch валидные строки могут применяться при отдельно отражённых ошибках других строк, но структурная ошибка/усечение файла запрещает успешную финализацию. Финализатор читает только проверенный staging; передача произвольных products через прежнюю внутреннюю сигнатуру отклоняется.
+
+#### Реализованная финализация — шаг 4
+
+После status=validated фронтенд вызывает `POST /imports/{id}/finalize` с `{}`, актуальным If-Match и Idempotency-Key. Ответ 202 означает принятую задачу, итог читается через GET import. Команда не выполняет повторный разбор/embedding и может использовать staging после очистки временных бинарных файлов. До commit состояние pending/stage=finalization; затем completed либо completed_with_errors (patch с ошибками отдельных строк). Новые summary/description — на русском.
+
+Preflight и worker повторно проверяют source_revision, base_catalog_revision, фактическое завершение чтения и staging. Конфликт ревизии даёт 409 catalog_revision_conflict/source_revision_conflict; неполный snapshot — 409 snapshot_incomplete, неподтверждённый пустой snapshot не применяется. Для исправления устаревшего staging нужно повторно запустить проверку на актуальной базе каталога. Устаревший If-Match даёт 409 revision_conflict, отсутствие — 428; неизвестные поля body — 422. Права управления/tenant scope проверяются до воспроизведения идемпотентного ответа. Квота товаров учитывает все хранимые строки проекта; её превышение — 409 product_quota_exceeded.
+
+При бизнес-конфликте во время worker-обработки товары остаются прежними, импорт возвращается в validated с finalization_error. Временный SQL-сбой откатывает всю транзакцию и повторяется Worker; после исчерпания попыток повторная finalize-команда с новым ключом разрешена для pending импорта, если прежнее задание failed. Ожидающая финализация отменяется существующим cancel. Если worker уже удерживает блокировку проекта для атомарного применения, cancel ждёт её освобождения: после успешного commit завершённый импорт отменить нельзя, возвращается 409 import_not_cancellable.
+
+Product, catalog_revision, статистика и задание catalog_sync_revision записываются одним commit. ImportRead.indexing содержит `{status:"pending", generation_id:null|uuid, operation_id:uuid, catalog_revision:int}`. Успех импорта не означает готовность Meilisearch. Исполнитель синхронизации подключается отдельным шагом; здесь сохраняется надёжное задание полной сверки проекта/источника с fencing по catalog_revision. Изменение только цены/остатка создаёт задание обновления поисковой копии без изменения hash embedding-текста. Счётчики created/updated/unchanged/deactivated появляются только после успешного commit; unchanged не исключает обновления метаданных подтверждения.
 
 #### Список, карточка, поиск и tools
 

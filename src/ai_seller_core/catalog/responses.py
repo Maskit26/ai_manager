@@ -31,6 +31,8 @@ class CompletenessRead(ReadDTO):
 class IndexingRead(ReadDTO):
     status: str
     generation_id: UUID | None
+    operation_id: UUID | None = None
+    catalog_revision: int | None = None
 
 
 class ImportRead(ReadDTO):
@@ -45,6 +47,7 @@ class ImportRead(ReadDTO):
     progress: dict[str, int]
     statistics: dict[str, int]
     error_code: str | None
+    finalization_error: str | None = None
     error_count: int = 0
     completeness: CompletenessRead
     indexing: IndexingRead

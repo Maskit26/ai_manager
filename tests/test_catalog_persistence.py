@@ -888,13 +888,13 @@ def test_catalog_constraints_and_atomic_finalization_postgresql(monkeypatch) -> 
                         )
                     )
                     assert failed_import is not None
-                    assert failed_import.status == "failed"
+                    assert failed_import.status == "processing"
                     assert unchanged_old is not None
                     assert unchanged_old.status == "active"
                     assert absent_unsafe_product is None
                     await session.commit()
 
-                with pytest.raises(IntegrityError):
+                with pytest.raises(CatalogImportFinalizationError):
                     await finalize_catalog_import(
                         session,
                         principal=Principal(
@@ -929,53 +929,28 @@ def test_catalog_constraints_and_atomic_finalization_postgresql(monkeypatch) -> 
                 assert unchanged_import is not None and unchanged_import.status == "processing"
                 await session.commit()
 
-                await finalize_catalog_import(
-                    session,
-                    principal=Principal(
-                        user_id="catalog-owner",
-                        account_id=account_a_id,
-                        role=AccountRole.OWNER,
-                        scopes=frozenset(),
-                    ),
-                    project_id=project_a_id,
-                    import_id=import_id,
-                    products=[
-                        {
-                            "external_id": "old",
-                            "name": "Updated product",
-                            "stock": 2,
-                        },
-                        {"external_id": "new", "name": "New product", "stock": 1},
-                    ],
-                )
-                finalized_old = await session.scalar(
-                    select(Product).where(
-                        Product.project_id == project_a_id,
-                        Product.external_id == "old",
+                # Legacy caller-supplied rows cannot bypass validated staging anymore.
+                with pytest.raises(CatalogImportFinalizationError):
+                    await finalize_catalog_import(
+                        session,
+                        principal=Principal(
+                            user_id="catalog-owner",
+                            account_id=account_a_id,
+                            role=AccountRole.OWNER,
+                            scopes=frozenset(),
+                        ),
+                        project_id=project_a_id,
+                        import_id=import_id,
+                        products=[{"external_id": "new", "name": "Unchecked product", "stock": 1}],
                     )
-                )
-                finalized_stale = await session.scalar(
-                    select(Product).where(
-                        Product.project_id == project_a_id,
-                        Product.external_id == "stale",
+                assert (
+                    await session.scalar(
+                        select(Product.id).where(
+                            Product.project_id == project_a_id, Product.external_id == "new"
+                        )
                     )
+                    is None
                 )
-                finalized_new = await session.scalar(
-                    select(Product).where(
-                        Product.project_id == project_a_id,
-                        Product.external_id == "new",
-                    )
-                )
-                finalized_import = await session.get(CatalogImport, import_id)
-                assert finalized_old is not None
-                await session.refresh(finalized_old)
-                assert finalized_old.status == "active"
-                assert finalized_old.name == "Updated product"
-                assert finalized_stale is not None
-                assert finalized_stale.status == "inactive"
-                assert finalized_new is not None
-                assert finalized_new.last_seen_import_id == import_id
-                assert finalized_import is not None and finalized_import.status == "completed"
         finally:
             async with engine.begin() as connection:
                 await connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')

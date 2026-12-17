@@ -193,12 +193,16 @@ def build_catalog_upload_handlers(*, session_factory, settings):
                 record.revision += 1
 
     from ai_seller_core.jobs.catalog_import_parse import build_catalog_import_handler
+    from ai_seller_core.persistence.catalog import build_catalog_finalization_handler
 
     return {
         "catalog_upload_verify": verify,
         "catalog_upload_preview": preview,
         "catalog_upload_cancel": cancel,
         "catalog_import_parse": build_catalog_import_handler(
+            session_factory=session_factory, settings=settings
+        ),
+        "catalog_import_finalize": build_catalog_finalization_handler(
             session_factory=session_factory, settings=settings
         ),
     }

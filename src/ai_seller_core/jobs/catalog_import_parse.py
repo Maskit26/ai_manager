@@ -19,7 +19,7 @@ from ai_seller_core.catalog.upload_storage import (
     disk_io,
     safe_cell,
 )
-from ai_seller_core.jobs.context import job_execution
+from ai_seller_core.jobs.context import job_execution, require_job_lease
 from ai_seller_core.persistence import catalog_upload_service as uploads
 from ai_seller_core.persistence.catalog_models import CatalogImportError
 from ai_seller_core.persistence.catalog_pipeline_models import (
@@ -32,7 +32,7 @@ from ai_seller_core.persistence.catalog_validation import (
     validate_relations,
 )
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError, check_access
-from ai_seller_core.persistence.models import BackgroundJob, Project
+from ai_seller_core.persistence.models import Project
 
 
 def prepare_dates(row, columns, timezone):
@@ -65,20 +65,7 @@ def build_catalog_import_handler(*, session_factory, settings):
         store = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
 
         async def assert_lease(session):
-            job = await session.scalar(
-                select(BackgroundJob)
-                .where(BackgroundJob.project_id == project_id, BackgroundJob.id == context.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if (
-                job is None
-                or job.status != "processing"
-                or job.lease_owner != context.owner
-                or job.attempts != context.attempt
-                or job.lease_until <= datetime.now(UTC)
-            ):
-                raise RuntimeError("Catalog validation lease lost")
+            await require_job_lease(session, project_id=project_id, context=context)
 
         async def owned(session, *, initializing=False):
             # Match API's parent-before-child lock order. Staging INSERTs also take a

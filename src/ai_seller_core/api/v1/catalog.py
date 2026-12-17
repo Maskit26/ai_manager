@@ -43,6 +43,7 @@ from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence import catalog_upload_service as service
 from ai_seller_core.persistence import catalog_validation as validation
 from ai_seller_core.persistence.access_policy import Principal
+from ai_seller_core.persistence.catalog import request_catalog_finalization
 from ai_seller_core.persistence.catalog_models import CatalogImport, CatalogImportError
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogUploadPart,
@@ -659,6 +660,41 @@ async def start_import(
             body.model_dump() | {"if_match": if_match},
             lambda: validation.start_validation(
                 session, str(project_id), str(import_id), expected, body, config(request)
+            ),
+        )
+        return data
+
+
+@router.post(
+    "/imports/{import_id}/finalize",
+    response_model=OperationRead,
+    status_code=202,
+    summary="Применить проверенный прайс к каталогу",
+    description=(
+        "Атомарно применяет staging и сохраняет задание синхронизации поиска. "
+        "Требует завершённой проверки и актуальной ревизии каталога."
+    ),
+)
+async def finalize_import(
+    project_id: UUID,
+    import_id: UUID,
+    body: EmptyCommand,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            f"{import_id}:finalize",
+            body.model_dump() | {"if_match": if_match},
+            lambda: request_catalog_finalization(
+                session, str(project_id), str(import_id), expected
             ),
         )
         return data

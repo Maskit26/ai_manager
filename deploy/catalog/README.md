@@ -2,7 +2,9 @@
 
 ## Разбор прайса — шаг 3
 
-После загрузки всех файлов, preview и сохранения mapping фронтенд вызывает `POST /catalog/imports/{import_id}/start` с If-Match, Idempotency-Key и `{ "confirm_empty_snapshot": false }`. Разбор выполняется в отдельной очереди `catalog_import`. Результат читается через GET import; status validated означает подготовленный staging, а не обновлённые товары. Финализация подключается шагом 4. Ошибки доступны через `/errors` и `/errors/export`.
+После загрузки всех файлов, preview и сохранения mapping фронтенд вызывает `POST /catalog/imports/{import_id}/start` с If-Match, Idempotency-Key и `{ "confirm_empty_snapshot": false }`. Разбор выполняется в отдельной очереди `catalog_import`. Результат читается через GET import; status validated означает подготовленный staging. Затем `POST /catalog/imports/{import_id}/finalize` с `{}`, новым If-Match и Idempotency-Key запускает атомарное применение товаров в той же очереди. Ошибки доступны через `/errors` и `/errors/export`.
+
+Шаг 4 использует этот же parser worker: новая служба не нужна. После получения кода через Git перезапустить `ai-seller-catalog-import.service` и API. Постоянная схема БД не меняется. При commit товаров создаётся durable задание в очереди `catalog_sync`; исполнитель Meilisearch подключается последующим шагом. До его реализации очередь сохраняет намерения синхронизации, indexing остаётся pending; отдельный consumer catalog_sync сейчас запускать не требуется.
 
 После обновления кода и применения миграции `20270104_catalog_validation` включить parser worker:
 
