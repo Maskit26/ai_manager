@@ -236,13 +236,19 @@ class CatalogImportStaging(ProjectRow, Base):
         ),
         CheckConstraint("row_number > 0 AND source_row_number > 0", name="ck_catalog_staging_row"),
         CheckConstraint(
-            "status IN ('pending','valid','rejected')", name="ck_catalog_staging_status"
+            "status IN ('pending','valid','rejected','duplicate')", name="ck_catalog_staging_status"
         ),
         CheckConstraint(
             "jsonb_typeof(normalized) = 'object'", name="ck_catalog_staging_normalized"
         ),
         Index("ix_catalog_staging_status", "project_id", "import_id", "status"),
         Index("ix_catalog_staging_external", "project_id", "import_id", "external_id"),
+        Index(
+            "ix_catalog_staging_parent",
+            "project_id",
+            "import_id",
+            text("(normalized ->> 'parent_external_id')"),
+        ),
     )
     import_id: Mapped[str] = mapped_column(String(36), nullable=False)
     upload_id: Mapped[str] = mapped_column(String(36), nullable=False)

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.config import Settings, get_settings
 from ai_seller_core.dialog.settings import DialogSettingsV1
+from ai_seller_core.jobs.context import JobExecution, job_execution
 from ai_seller_core.jobs.repository import claim_job
 from ai_seller_core.jobs.retry import retry_delay_seconds
 from ai_seller_core.persistence.application_models import Escalation
@@ -132,7 +133,11 @@ class Worker:
                 raise ValueError("Job payload project_id does not match the job project_id")
             if handler is None:
                 raise LookupError(f"No handler registered for job kind {job.kind!r}")
-            task = asyncio.create_task(handler(job.payload))
+            token = job_execution.set(JobExecution(job.id, self.worker_id, job.attempts))
+            try:
+                task = asyncio.create_task(handler(job.payload))
+            finally:
+                job_execution.reset(token)
             heartbeat_interval = max(1.0, self.settings.job_lease_seconds / 3)
             while not task.done():
                 try:

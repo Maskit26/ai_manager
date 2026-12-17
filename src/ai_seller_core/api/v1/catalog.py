@@ -3,12 +3,14 @@
 import asyncio
 import hashlib
 import re
+import time
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request, Response, Security
-from sqlalchemy import select
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select, text
 
 from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.dependencies import (
@@ -16,7 +18,9 @@ from ai_seller_core.api.dependencies import (
     IdempotencyKey,
     ProjectManager,
 )
+from ai_seller_core.catalog.report import FIELDS, csv_line, error_csv_row
 from ai_seller_core.catalog.responses import (
+    ImportErrorsRead,
     ImportListRead,
     ImportRead,
     LimitsRead,
@@ -29,6 +33,7 @@ from ai_seller_core.catalog.responses import (
 from ai_seller_core.catalog.schemas import (
     EmptyCommand,
     ImportCreate,
+    ImportStart,
     MappingUpdate,
     SourceUpdate,
     UploadCreate,
@@ -36,8 +41,9 @@ from ai_seller_core.catalog.schemas import (
 from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence import catalog_upload_service as service
+from ai_seller_core.persistence import catalog_validation as validation
 from ai_seller_core.persistence.access_policy import Principal
-from ai_seller_core.persistence.catalog_models import CatalogImport
+from ai_seller_core.persistence.catalog_models import CatalogImport, CatalogImportError
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogUploadPart,
     CatalogUploadSession,
@@ -105,6 +111,7 @@ async def limits(
         "rows": cfg.catalog_upload_rows,
         "upload_ttl_seconds": cfg.catalog_upload_ttl_seconds,
         "xlsx_unpacked_bytes": cfg.catalog_upload_xlsx_unpacked_bytes,
+        "import_starts_per_hour": cfg.catalog_import_starts_per_hour,
     }
 
 
@@ -219,6 +226,7 @@ async def read_import(
     principal: CatalogReader,
     session: DatabaseSession,
 ) -> dict:
+    response.headers["Cache-Control"] = "no-store"
     async with session.begin():
         await service.authorize(session, principal, str(project_id))
         record = await service.get_import(session, str(project_id), str(import_id))
@@ -463,7 +471,21 @@ async def patch_mapping(
     async def action():
         record = await service.get_import(session, str(project_id), str(import_id), lock=True)
         service.match_revision(record, expected)
-        service.require_editable(record)
+        if record.status not in service.EDITABLE | {"validated", "failed"}:
+            raise service.CatalogUploadError(409, "import_not_editable")
+        if record.status in {"validated", "failed"}:
+            files = (
+                await session.scalars(
+                    select(CatalogUploadSession).where(
+                        CatalogUploadSession.project_id == str(project_id),
+                        CatalogUploadSession.import_id == record.id,
+                    )
+                )
+            ).all()
+            if not files or any(f.status != "ready" for f in files):
+                raise service.CatalogUploadError(409, "files_not_ready")
+            for file in files:
+                service.require_live(file)
         _, _, revision = await service.selected_source(session, str(project_id))
         if body.source_revision != revision:
             raise service.CatalogUploadError(409, "source_revision_conflict")
@@ -474,6 +496,7 @@ async def patch_mapping(
         record.mapping_snapshot = body.mapping.model_dump(mode="json") | {
             "source_revision": revision
         }
+        await validation.reset_mapping_validation(session, record)
         record.statistics = {
             k: v for k, v in record.statistics.items() if not k.startswith("preview")
         }
@@ -586,7 +609,7 @@ async def cancel(
     async def action():
         record = await service.get_import(session, str(project_id), str(import_id), lock=True)
         service.match_revision(record, expected)
-        if record.status not in service.EDITABLE | {"failed"}:
+        if record.status not in service.EDITABLE | {"failed", "validated", "pending", "processing"}:
             raise service.CatalogUploadError(409, "import_not_cancellable")
         record.status = "cancel_requested"
         record.revision += 1
@@ -603,3 +626,152 @@ async def cancel(
             action,
         )
         return data
+
+
+@router.post(
+    "/imports/{import_id}/start",
+    response_model=OperationRead,
+    status_code=202,
+    summary="Запустить разбор и проверку прайса",
+    description=(
+        "Проверяет все файлы manifest и готовит staging с отчётом. "
+        "Запись товаров выполняется отдельной финализацией."
+    ),
+)
+async def start_import(
+    project_id: UUID,
+    import_id: UUID,
+    body: ImportStart,
+    request: Request,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            f"{import_id}:start",
+            body.model_dump() | {"if_match": if_match},
+            lambda: validation.start_validation(
+                session, str(project_id), str(import_id), expected, body, config(request)
+            ),
+        )
+        return data
+
+
+@router.get(
+    "/imports/{import_id}/errors",
+    response_model=ImportErrorsRead,
+    summary="Получить ошибки строк прайса",
+    description=(
+        "Возвращает безопасную диагностику с файлом, листом и номером строки. "
+        "Курсор привязан к попытке проверки."
+    ),
+)
+async def import_errors(
+    project_id: UUID,
+    import_id: UUID,
+    principal: CatalogReader,
+    session: DatabaseSession,
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=60),
+) -> dict:
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        record = await service.get_import(session, str(project_id), str(import_id))
+        run = record.statistics.get("validation_run")
+        after = 0
+        if cursor:
+            match = re.fullmatch(r"([0-9a-f]{32}):([0-9]{1,10})", cursor)
+            if not match:
+                raise service.CatalogUploadError(422, "invalid_cursor")
+            if match[1] != run:
+                raise service.CatalogUploadError(409, "report_revision_conflict")
+            after = int(match[2])
+        rows = (
+            await session.execute(
+                validation.errors_query(str(project_id), str(import_id))
+                .where(CatalogImportError.row_number > after)
+                .order_by(CatalogImportError.row_number)
+                .limit(limit + 1)
+            )
+        ).all()
+        return {
+            "items": [validation.error_read(e, u) for e, u in rows[:limit]],
+            "next_cursor": f"{run}:{rows[limit - 1][0].row_number}" if len(rows) > limit else None,
+            "validation_run": run,
+            "complete": record.status not in {"pending", "processing"},
+        }
+
+
+@router.get(
+    "/imports/{import_id}/errors/export",
+    response_class=StreamingResponse,
+    summary="Скачать отчёт об ошибках прайса",
+    description=(
+        "Потоковый CSV из согласованного снимка БД с защитой от формул. "
+        "Доступен после окончания проверки."
+    ),
+    responses={200: {"content": {"text/csv": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+async def export_errors(
+    project_id: UUID,
+    import_id: UUID,
+    request: Request,
+    principal: CatalogReader,
+    session: DatabaseSession,
+):
+    await session.begin()
+    try:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        timeout = str(config(request).catalog_report_timeout_seconds * 1000)
+        for setting in ("statement_timeout", "idle_in_transaction_session_timeout"):
+            await session.execute(
+                text("SELECT set_config(:setting, :timeout, true)"),
+                {"setting": setting, "timeout": timeout},
+            )
+        if (
+            await session.scalar(text("SELECT current_setting('transaction_timeout', true)"))
+            is not None
+        ):
+            await session.execute(
+                text("SELECT set_config('transaction_timeout', :timeout, true)"),
+                {"timeout": timeout},
+            )
+        await service.authorize(session, principal, str(project_id))
+        record = await service.get_import(session, str(project_id), str(import_id))
+        if record.status in {"draft", "uploading", "ready", "pending", "processing"}:
+            raise service.CatalogUploadError(409, "report_not_ready")
+    except BaseException:
+        await session.rollback()
+        raise
+
+    async def stream():
+        try:
+            yield b"\xef\xbb\xbf" + csv_line(FIELDS)
+            deadline = time.monotonic() + config(request).catalog_report_timeout_seconds
+            result = await session.stream(
+                validation.errors_query(str(project_id), str(import_id))
+                .order_by(CatalogImportError.row_number)
+                .execution_options(yield_per=500)
+            )
+            async for error, upload in result:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Catalog report download timed out")
+                yield error_csv_row(validation.error_read(error, upload))
+        finally:
+            await session.rollback()
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="catalog-errors-{import_id}.csv"',
+            "Cache-Control": "no-store",
+        },
+    )

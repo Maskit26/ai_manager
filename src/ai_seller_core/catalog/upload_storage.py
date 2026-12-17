@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from openpyxl import load_workbook
 
+from ai_seller_core.catalog.xml_limits import guard_worksheet
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 BLOCK = 256 * 1024
@@ -279,6 +280,9 @@ class LocalCatalogStorage:
                 ):
                     raise UploadStorageError("xlsx_metadata_limit")
                 if member.filename.endswith((".xml", ".rels")):
+                    if member.filename.startswith("xl/worksheets/"):
+                        with archive.open(member) as source:
+                            guard_worksheet(source, deadline)
                     tail = b""
                     with archive.open(member) as source:
                         while chunk := source.read(BLOCK):

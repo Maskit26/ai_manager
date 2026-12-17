@@ -25,6 +25,7 @@ class CompletenessRead(ReadDTO):
     source_read_complete: bool
     structural_error: bool
     deactivation_safe: bool
+    reasons: list[str] = []
 
 
 class IndexingRead(ReadDTO):
@@ -44,10 +45,17 @@ class ImportRead(ReadDTO):
     progress: dict[str, int]
     statistics: dict[str, int]
     error_code: str | None
+    error_count: int = 0
     completeness: CompletenessRead
     indexing: IndexingRead
     created_at: datetime
     completed_at: datetime | None
+    validation_status: str | None = None
+    finalization_ready: bool = False
+    validation_run: str | None = None
+    validation_started_at: datetime | None = None
+    validated_at: datetime | None = None
+    files: list[dict] = []
 
 
 class ImportListRead(ReadDTO):
@@ -116,3 +124,26 @@ class LimitsRead(ReadDTO):
     rows: int
     upload_ttl_seconds: int
     xlsx_unpacked_bytes: int
+    import_starts_per_hour: int = 5
+
+
+class ImportErrorRead(ReadDTO):
+    id: UUID
+    row_number: int
+    file_key: str | None
+    filename: str | None
+    sheet_name: str | None
+    source_row_number: int | None
+    field: str | None
+    code: str
+    message: str
+    severity: str
+    blocks_snapshot: bool
+    details: list[dict]
+
+
+class ImportErrorsRead(ReadDTO):
+    items: list[ImportErrorRead]
+    next_cursor: str | None
+    validation_run: str | None
+    complete: bool

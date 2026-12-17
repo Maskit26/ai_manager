@@ -139,21 +139,42 @@ def import_read(record):
         "stage": info.get("stage", "upload"),
         "manifest": record.manifest,
         "mapping": record.mapping_snapshot,
-        "progress": {"read": record.total_rows, "processed": record.processed_rows},
+        "progress": {"read": record.total_rows, "processed": record.processed_rows,
+                     "batch": info.get("progress_revision", 0)},
         "statistics": {
             k: v
             for k, v in info.items()
-            if k in {"read", "valid", "rejected", "created", "updated", "unchanged", "deactivated"}
+            if k
+            in {
+                "read",
+                "valid",
+                "rejected",
+                "created",
+                "updated",
+                "unchanged",
+                "deactivated",
+                "duplicates",
+                "blank_rows",
+                "conflicting_duplicates",
+            }
         },
         "error_code": info.get("error_code"),
+        "error_count": record.error_count,
         "completeness": {
             "source_read_complete": record.source_read_complete,
             "structural_error": record.structural_error,
             "deactivation_safe": record.deactivation_safe,
+            "reasons": info.get("completeness_reasons", []),
         },
         "indexing": {"status": "pending", "generation_id": None},
         "created_at": record.created_at.isoformat(),
         "completed_at": record.completed_at.isoformat() if record.completed_at else None,
+        "validation_status": info.get("validation_status"),
+        "finalization_ready": info.get("finalization_ready", False),
+        "validation_run": info.get("validation_run"),
+        "validation_started_at": info.get("validation_started_at"),
+        "validated_at": info.get("validated_at"),
+        "files": info.get("files", []),
     }
 
 

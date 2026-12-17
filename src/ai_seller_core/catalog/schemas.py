@@ -1,5 +1,6 @@
 """Strict transport contracts for catalog upload and source configuration."""
 
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -29,6 +30,7 @@ class FileMapping(StrictDTO):
     file_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     sheets: list[str] = Field(default_factory=list, max_length=100)
     header_row: int = Field(default=1, ge=1, le=1000)
+    empty_values: Literal["retain", "clear"] = "retain"
     columns: dict[str, int] = Field(default_factory=dict, max_length=100)
 
     @field_validator("columns")
@@ -40,6 +42,7 @@ class FileMapping(StrictDTO):
             "name",
             "description",
             "brand",
+            "category",
             "url",
             "images",
             "parent_external_id",
@@ -54,7 +57,11 @@ class FileMapping(StrictDTO):
             "price_valid_until",
             "stock_valid_until",
         }
-        if any(k not in allowed or not 1 <= v <= 100 for k, v in value.items()):
+        if any(
+            (k not in allowed and not re.fullmatch(r"attributes\.[A-Za-z][A-Za-z0-9_]{0,63}", k))
+            or not 1 <= v <= 100
+            for k, v in value.items()
+        ):
             raise ValueError("Unknown target field or invalid column number")
         if value and not {"external_id", "name"} <= value.keys():
             raise ValueError("Identity and name mappings are required")
@@ -76,6 +83,7 @@ class CatalogMapping(StrictDTO):
     group_separator: Literal["", " ", ".", ","] = ""
     default_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     files: list[FileMapping] = Field(default_factory=list, max_length=32)
+    attributes: list[str] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode="after")
     def unique_files(self):
@@ -83,6 +91,16 @@ class CatalogMapping(StrictDTO):
             raise ValueError("Duplicate mapping file key")
         if self.group_separator == self.decimal_separator:
             raise ValueError("Numeric separators must differ")
+        if len(set(self.attributes)) != len(self.attributes) or any(
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", key) for key in self.attributes
+        ):
+            raise ValueError("Invalid declared attribute")
+        if any(
+            key.startswith("attributes.") and key[11:] not in self.attributes
+            for file in self.files
+            for key in file.columns
+        ):
+            raise ValueError("Attribute must be explicitly declared")
         return self
 
 
@@ -127,3 +145,7 @@ class MappingUpdate(StrictDTO):
 
 class EmptyCommand(StrictDTO):
     pass
+
+
+class ImportStart(StrictDTO):
+    confirm_empty_snapshot: bool = False

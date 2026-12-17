@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from ai_seller_core.dialog.settings import DEFAULT_DIALOG_SETTINGS
 from ai_seller_core.jobs.worker import Worker
 
 
@@ -40,7 +41,16 @@ async def _assert_dead_lettered_inbound_event_is_failed_and_escalated() -> None:
     project = SimpleNamespace(account_id="account-1")
     release = SimpleNamespace(snapshot={})
     session = MagicMock()
-    session.scalar = AsyncMock(side_effect=[job, event, dialog, None, release])
+    session.scalar = AsyncMock(
+        side_effect=[
+            job,
+            event,
+            dialog,
+            None,
+            release,
+            SimpleNamespace(settings=DEFAULT_DIALOG_SETTINGS),
+        ]
+    )
     session.get = AsyncMock(return_value=project)
     transaction = MagicMock()
     transaction.__aenter__ = AsyncMock(return_value=None)

@@ -11,6 +11,7 @@ from ai_seller_core.catalog.schemas import CatalogMapping
 from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
 from ai_seller_core.persistence import catalog_upload_service as service
 from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogImportStaging,
     CatalogUploadPart,
     CatalogUploadSession,
 )
@@ -173,13 +174,31 @@ def build_catalog_upload_handlers(*, session_factory, settings):
                     upload.status = "cancelled"
                     upload.storage_key = None
                     upload.revision += 1
+                await session.execute(
+                    delete(CatalogImportStaging).where(
+                        CatalogImportStaging.project_id == record.project_id,
+                        CatalogImportStaging.import_id == record.id,
+                    )
+                )
+                record.source_read_complete = record.deactivation_safe = False
                 record.status = "cancelled"
                 record.completed_at = datetime.now(UTC)
-                record.statistics = {"storage_released": True, "stage": "cancelled"}
+                record.statistics = {
+                    **record.statistics,
+                    "storage_released": True,
+                    "stage": "cancelled",
+                    "validation_status": "cancelled",
+                    "finalization_ready": False,
+                }
                 record.revision += 1
+
+    from ai_seller_core.jobs.catalog_import_parse import build_catalog_import_handler
 
     return {
         "catalog_upload_verify": verify,
         "catalog_upload_preview": preview,
         "catalog_upload_cancel": cancel,
+        "catalog_import_parse": build_catalog_import_handler(
+            session_factory=session_factory, settings=settings
+        ),
     }

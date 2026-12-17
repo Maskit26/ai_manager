@@ -1,0 +1,22 @@
+[Unit]
+Description=AI Seller catalog parsing and validation worker
+After=network.target
+
+[Service]
+Type=simple
+User=ai-seller
+Group=ai-seller
+WorkingDirectory=/opt/ai_manager
+EnvironmentFile=/opt/ai_manager/.env
+ExecStart=/opt/ai_manager/.venv/bin/ai-seller-worker --queue catalog_import
+StateDirectory=ai_manager/catalog_uploads
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

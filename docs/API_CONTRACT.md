@@ -922,7 +922,7 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
 
 ### Каталог: контракт Части 7, шаг 1
 
-Статус после шага 2: зарегистрированы `/source` GET/PUT, `/limits`, создание/чтение импортов, создание/чтение upload sessions, PUT частей, complete, preview GET/POST, PATCH mapping и cancel. Подключены фоновые проверка/сборка, preview и отмена, а также отдельная очистка временного хранилища. `/start`, parser/validation товарных строк, финализация, API ошибок строк, настройки TTL коммерческих полей, товары/поиск/reindex и tools ниже остаются контрактом последующих шагов. Наличие готового upload не означает сохранённый каталог. Этот раздел уточняет краткую таблицу catalog endpoints выше и [план Части 7](PART_7_IMPLEMENTATION_PLAN.md).
+Статус после шага 3: к upload API добавлены `POST /imports/{id}/start`, `GET /imports/{id}/errors` и `GET /imports/{id}/errors/export`. Start запускает полный разбор и проверку в staging, завершаясь статусом validated, а не публикацией товаров. Финализация, настройки TTL коммерческих полей, товары/поиск/reindex и tools ниже остаются следующими шагами. Наличие готового upload или validated staging не означает сохранённый каталог. Этот раздел уточняет краткую таблицу catalog endpoints выше и [план Части 7](PART_7_IMPLEMENTATION_PLAN.md).
 
 #### Доступ, версии и общие типы
 
@@ -964,7 +964,7 @@ Freshness DTO для каждого поля: `{state: unknown|source_current|ex
 | `POST /imports/{id}/preview` | `{}` и If-Match import | 202: operation_id асинхронного preview |
 | `GET /imports/{id}/preview` | — | 200: готовность, файлы/листы, заголовки и до 5 безопасных sample rows на лист |
 | `PATCH /imports/{id}/mapping` | `{mapping, source_revision}` и If-Match import | 200: ImportRead, новый ETag |
-| `POST /imports/{id}/start` | `{confirm_empty_snapshot:false}` и If-Match import | 202: operation_id полного parser/validation/finalization pipeline |
+| `POST /imports/{id}/start` | `{confirm_empty_snapshot:false}` и If-Match import | 202: operation_id parser/validation; на шаге 3 готовит staging до validated, финализация подключается шагом 4 |
 | `POST /imports/{id}/cancel` | `{}` и If-Match import | 202: запрос отмены; итог подтверждает worker |
 | `GET /imports/{id}/errors` | cursor, limit 1–100 | 200: ошибки строк |
 | `GET /imports/{id}/errors/export` | разрешённый формат CSV | безопасный экспорт с защитой от spreadsheet formula injection |
@@ -1009,9 +1009,8 @@ ImportRead:
 {
   "id":"<import_id>", "revision":1, "mode":"snapshot", "source_id":"<source_id>",
   "status":"processing", "stage":"validation", "source_as_of":null,
-  "progress":{"read_rows":1200,"total_rows":null},
-  "statistics":{"valid":1150,"rejected":50,"created":0,"updated":0,
-                "unchanged":0,"deactivated":0,"duplicates":0},
+  "progress":{"read":1200,"processed":1200,"batch":3},
+  "statistics":{"read":1200,"valid":1150,"rejected":50,"duplicates":0},
   "completeness":{"source_read_complete":false,"structural_error":false,
                   "deactivation_safe":false,"reasons":["rejected_identity_rows"]},
   "indexing":{"status":"pending","generation_id":null},
@@ -1019,13 +1018,29 @@ ImportRead:
 }
 ```
 
-Import status: `draft → uploading → ready → pending → processing → completed|completed_with_errors`; альтернативы `failed`, `cancel_requested → cancelled`. Pending соответствует принятому durable job, не подтверждённому результату. Для старых внутренних записей сохраняются pending/processing и snapshot-семантика. `stage` описывает upload/preview/parsing/validation/finalization; состояние индексации отдельно: pending/processing/ready/failed. Успех PostgreSQL импорта не равен готовности поиска. Счётчики сохранённых изменений публикуются после commit, не как предварительное обещание.
+Import status: `draft → uploading → ready → pending → processing → validated`; затем будущая финализация переводит в completed/completed_with_errors. Альтернативы: failed, cancel_requested → cancelled. Pending соответствует принятому durable job, не подтверждённому результату. Для старых внутренних записей сохраняются pending/processing и snapshot-семантика. `stage` описывает upload/preview/parsing/validated/validation_failed/finalization; состояние индексации отдельно: pending/processing/ready/failed. Счётчики created/updated/unchanged/deactivated отсутствуют до commit финализатора, а не содержат предварительные оценки. Успех PostgreSQL импорта не равен готовности поиска.
+
+#### Реализованный разбор и отчёт — шаг 3
+
+Start требует ready-файлы всего manifest, явные columns с external_id/name, для XLSX — непустой список выбранных видимых sheets. Mapping содержит `attributes: ["color", ...]`; column `attributes.color` разрешена только после декларации. Поля включают category и все описанные коммерческие поля. Для каждого file mapping предусмотрена `empty_values: retain|clear`, default retain: пустая необязательная ячейка не попадает в present_fields. Clear сохраняет явный null (для images — пустой массив); отсутствующая колонка и пустые required поля являются ошибкой. Отображение fields/cells не выполняет произвольный код.
+
+Нормализаторы фиксированы типом целевого поля: trim для текста, decimal с заданными разделителями, boolean (true/false, yes/no, да/нет, 1/0), date. Пробел/NBSP/узкий NBSP эквивалентны только при group_separator=" "; неправильные группы или лишние значащие дробные знаки отклоняются. Числа XLSX берутся из исходных XML значений через Decimal, не из округлённого float. Строковые ID сохраняются; целочисленные Excel ID/SKU с форматом `00000` сохраняют отображаемые нули. Даты CSV — ISO с timezone; native datetime Excel интерпретируется по timezone проекта, зафиксированной при start; неоднозначные DST значения отклоняются. HTTP(S) URL не скачиваются, userinfo запрещено; images — до 20 URL, JSON array или разделитель `|`.
+
+Новые поля ImportRead: `error_count`, `validation_status`, `finalization_ready`, `validation_run`, `validation_started_at`, `validated_at`, `files` с file/sheet counters. Статистика read = valid + rejected + duplicates относится к сохранённым staging-строкам; duplicates считает идентичные повторы сверх первой строки. Структурный сбой может дополнительно создать общую диагностическую ошибку без товарной строки. Blank rows учитываются отдельно. Конфликтующий повтор ID отклоняет все строки группы. Parent проверяется в рамках проекта/источника, с пределом цепочки 64; финализатор ещё должен перепроверить объединённый граф и текущую catalog revision.
+
+`validated` означает завершение разбора, `validation_status` — passed/has_errors/requires_confirmation. При структурной ошибке status=failed, validation_status=failed, finalization_ready=false; усечение по лимиту не считается успешным чтением. Для snapshot любая отклонённая строка блокирует finalization_ready/deactivation_safe; для patch завершённый разбор может подготовить валидные строки вместе с отчётом об отклонённых. `completed_at` до финализации остаётся null. В statistics сохраняются служебные request/run identifiers, parse_job_id и base_catalog_revision; lease owner/attempt проверяются по серверному контексту и записи задания. Эти поля не становятся произвольными командами public API.
+
+Пустота определяется асинхронно: неподтверждённый пустой snapshot получает validated / requires_confirmation и причину empty_snapshot_confirmation_required. Повторный start с актуальным If-Match, новым Idempotency-Key и confirm_empty_snapshot=true подтверждает намерение; запись/деактивация товаров всё равно относится к финализации. Один pending/processing импорт на проект; до 5 новых start в час (effective limit в GET limits). Idempotent replay не считается новым запуском. Изменение mapping после validated/failed разрешено только при сохранённых ready-файлах, инвалидирует staging/ошибки/результат и возвращает ready для нового start.
+
+Счётчики прогресса обновляются пакетами (default 500 строк / 1 MiB raw cell текста), без увеличения командной revision на каждый пакет: If-Match остаётся пригодным для отмены работающего импорта. Revision меняется при переходах состояния/командах; GET import имеет Cache-Control: no-store. Progress.batch и validation_run позволяют различить изменения прогресса и новую попытку. При retry старая попытка не может дописывать staging: проверяются worker lease owner, attempt, run и scope проекта. Очередь parser — catalog_import, verify/preview/cancel остаются в catalog_upload. Обе очереди используют один private storage root.
+
+GET errors возвращает `{items, next_cursor, validation_run, complete}`. Cursor привязан к run; после нового start/смены mapping устаревший cursor даёт 409 report_revision_conflict. Во время parsing список может дополняться; окончательный отчёт читается после complete=true. CSV export до окончания проверки даёт 409 report_not_ready; затем отдаёт поток из REPEATABLE READ READ ONLY snapshot с timeouts, UTF-8 BOM и экранированием формул. Диагностика не содержит исходных значений; SQL infrastructure errors преобразуются в безопасную причину retry без нормализованных строк в логах.
 
 Upload status: uploading → assembled → verifying → ready, либо failed/expired/cancelled. Принятые части имеют уникальную пару upload/part_number и неизменный checksum. В staging `row_number` — сквозной ordinal по всему импорту; `source_row_number` — номер в исходном файле/листе. Нормализованные поля и `present_fields` различают пропущенную колонку и явное очищение nullable значения. Исходные строки целиком в ошибки и логи не копируются.
 
 Одна запись ошибки агрегирует диагностику сквозной строки: `{id, row_number, file_key, filename, sheet_name, source_row_number, field, code, message, severity, blocks_snapshot, details:[{field,code,message,severity}]}`. Category хранится как completeness-critical/non-critical; `blocks_snapshot` вычисляется из category. Главный code/message описывает строку, details содержит остальные ошибки полей. Ошибки разных файлов с одинаковыми локальными номерами не конфликтуют благодаря сквозному ordinal. Message/details редактируются от секретов/ПДн; excerpt ограничивается, содержимое произвольных полей не логируется.
 
-Snapshot финализируется только после всех manifest files, полного прохода выбранных листов и обработки строк без усечения, структурных ошибок, конфликтов ID и completeness-critical пропусков. По умолчанию отклонённая товарная строка блокирует деактивацию. Неполный snapshot не изменяет состав каталога и не выдаётся за частичную успешную замену. Пустой валидный snapshot дополнительно требует `confirm_empty_snapshot=true` в start-команде, иначе 422. Несколько файлов — один snapshot; промежуточный файл не деактивирует остальные товары.
+Snapshot финализируется только после всех manifest files, полного прохода выбранных листов и обработки строк без усечения, структурных ошибок, конфликтов ID и completeness-critical пропусков. По умолчанию отклонённая товарная строка блокирует деактивацию. Неполный snapshot не изменяет состав каталога и не выдаётся за частичную успешную замену. Пустой валидный snapshot требует confirm_empty_snapshot=true; асинхронное обнаружение пустоты отражается через requires_confirmation, как описано выше. Несколько файлов — один snapshot; промежуточный файл не деактивирует остальные товары.
 
 Patch меняет только переданные товары и присутствующие поля; отсутствующие товары/колонки не очищаются. Политика пустой ячейки задаётся mapping: retain (default) либо clear для nullable поля. В patch валидные строки могут применяться при отдельно отражённых ошибках других строк, но структурная ошибка/усечение файла запрещает успешную финализацию. Текущий legacy `finalize_catalog_import` исполняет только snapshot; patch до нового staged finalizer отклоняется явно, чтобы случайно не выполнить полную замену.
 

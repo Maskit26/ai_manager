@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     catalog_upload_rows: int = Field(default=500000, ge=1)
     catalog_upload_xlsx_unpacked_bytes: int = Field(default=512 * 1024**2, ge=1)
     catalog_upload_timeout_seconds: int = Field(default=120, ge=1, le=600)
+    catalog_parse_batch_rows: int = Field(default=500, ge=1, le=1000)
+    catalog_parse_batch_bytes: int = Field(default=1024**2, ge=1024, le=8 * 1024**2)
+    catalog_parse_timeout_seconds: int = Field(default=300, ge=1, le=3600)
+    catalog_import_starts_per_hour: int = Field(default=5, ge=1, le=100)
+    catalog_report_timeout_seconds: int = Field(default=120, ge=1, le=600)
 
     model_config = SettingsConfigDict(
         env_file=".env",

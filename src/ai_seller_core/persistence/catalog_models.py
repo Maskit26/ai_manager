@@ -76,7 +76,8 @@ class CatalogImport(Base):
         UniqueConstraint("project_id", "id", name="uq_catalog_imports_project_id"),
         CheckConstraint(
             "status IN ('draft', 'uploading', 'ready', 'pending', 'processing', "
-            "'completed', 'completed_with_errors', 'failed', 'cancel_requested', 'cancelled')",
+            "'completed', 'completed_with_errors', 'failed', 'cancel_requested', "
+            "'cancelled', 'validated')",
             name="ck_catalog_imports_status",
         ),
         CheckConstraint(
