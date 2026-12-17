@@ -6,7 +6,10 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -14,29 +17,104 @@ from ai_seller_core.core.config import Settings
 from ai_seller_core.persistence.search_index import (
     SearchIndexCleanupError,
     SearchIndexOperationError,
+    SearchRequestRejectedError,
+    SearchSubmissionAmbiguousError,
+    SearchTaskFailedError,
+    SearchTaskPendingError,
+    SearchTaskReceiptError,
 )
 
 FILTERABLE = ["project_id", "generation_id", "object_type"]
 MAX_BATCH_BYTES = 8 * 1024 * 1024
+SUPPORTED_VERSION = "1.60.1"
+MAX_EMBEDDERS = 128
+SEARCH_ACTIONS = ["search", "settings.get", "indexes.get"]
+INDEX_ACTIONS = [
+    "documents.get",
+    "documents.add",
+    "documents.delete",
+    "settings.get",
+    "indexes.get",
+    "tasks.get",
+]
+
+
+def index_profile(*, products: bool, attributes=()):
+    profile = {
+        "filterableAttributes": FILTERABLE
+        + (
+            ["active", "category", "currency", "price", "in_stock"]
+            + ["attributes." + name for name in attributes]
+            if products
+            else []
+        ),
+        "displayedAttributes": [
+            "id",
+            "product_id" if products else "chunk_id",
+            "project_id",
+            "generation_id",
+            "object_type",
+        ],
+        "searchableAttributes": [
+            "sku_normalized",
+            "external_id",
+            "sku",
+            "name",
+            "category",
+            "brand",
+            "attributes",
+            "description",
+        ]
+        if products
+        else ["content"],
+        "sortableAttributes": ["price", "name_sort"] if products else [],
+        "pagination": {"maxTotalHits": 1000},
+    }
+    if products:
+        profile["typoTolerance"] = {"disableOnAttributes": ["sku", "sku_normalized", "external_id"]}
+    return profile
+
+
+@dataclass(frozen=True)
+class SearchTask:
+    uid: int
+    status: str
+    index_uid: str | None
+    error_code: str | None = None
+
+
+def scoped_document_id(project_id, generation_id, object_id):
+    if not isinstance(object_id, str) or not object_id:
+        raise ValueError("A source object ID is required")
+    return hashlib.sha256(json.dumps([project_id, generation_id, object_id]).encode()).hexdigest()
 
 
 def embedding_space(model_id: str, model_version: int, dimension: int) -> str:
-    if not model_id or isinstance(model_version, bool) or model_version < 1:
+    if (
+        not isinstance(model_id, str)
+        or not model_id
+        or not isinstance(model_version, int)
+        or isinstance(model_version, bool)
+        or model_version < 1
+    ):
         raise ValueError("Invalid embedding model identity")
-    if dimension < 1:
+    if not isinstance(dimension, int) or isinstance(dimension, bool) or dimension < 1:
         raise ValueError("Invalid embedding dimension")
     identity = json.dumps([model_id, model_version, dimension, "text-v1"])
     return "space_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
-def _scope(project_id: str, generation_id: str | None = None) -> str:
+def _scope(project_id: str, generation_id: str | None = None, object_type="kb_chunk") -> str:
     if not isinstance(project_id, str) or not project_id.strip():
         raise ValueError("A trusted project scope is required")
     clauses = [f"project_id = {json.dumps(project_id)}"]
     if generation_id is not None:
-        if not generation_id.strip():
+        if not isinstance(generation_id, str) or not generation_id.strip():
             raise ValueError("A trusted generation scope is required")
-        clauses += [f"generation_id = {json.dumps(generation_id)}", 'object_type = "kb_chunk"']
+        clauses += [
+            f"generation_id = {json.dumps(generation_id)}",
+            f"object_type = {json.dumps(object_type)}",
+        ]
     return " AND ".join(clauses)
 
 
@@ -45,149 +123,289 @@ def _vector(vector: object) -> list[float]:
         raise ValueError("A nonempty finite vector is required")
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in vector):
         raise ValueError("Vector must contain numbers")
-    result = [float(v) for v in vector]
+    try:
+        result = [float(v) for v in vector]
+    except OverflowError:
+        raise ValueError("Vector must be finite") from None
     if not all(math.isfinite(v) for v in result) or not any(result):
         raise ValueError("Vector must be finite and nonzero")
     return result
 
 
 class MeilisearchIndex:
-    def __init__(self, client: httpx.AsyncClient, settings: Settings):
+    def __init__(self, client: httpx.AsyncClient, settings: Settings, *, admin_key=None):
         self.client = client
         self.settings = settings
         self.products = settings.meilisearch_index_products
         self.knowledge = settings.meilisearch_index_kb_chunks
         self._settings_lock = asyncio.Lock()
+        self._admin_key = admin_key
+        self.metrics = {"requests": 0, "polls": 0, "pending": 0, "failed": 0, "ambiguous": 0}
 
-    async def _request(self, method: str, path: str, *, body=None, search=False, params=None):
+    async def _request(
+        self, method: str, path: str, *, body=None, search=False, params=None, admin=False
+    ):
         key = (
-            self.settings.meilisearch_search_api_key
-            if search and self.settings.meilisearch_search_api_key is not None
-            else self.settings.meilisearch_api_key
+            self._admin_key
+            if admin
+            else (
+                self.settings.meilisearch_search_api_key
+                if search
+                else self.settings.meilisearch_api_key
+            )
         )
         if key is None:
-            raise SearchIndexOperationError("Search index is not configured")
+            raise SearchIndexOperationError("Search credential is not configured")
+        self.metrics["requests"] += 1
+        mutation = method in {"PUT", "PATCH", "DELETE"} or (
+            method == "POST"
+            and not path.endswith(("/search", "/documents/fetch"))
+            and path != "multi-search"
+        )
         try:
             response = await self.client.request(
-                method, path, json=body, params=params,
+                method,
+                path,
+                json=body,
+                params=params,
                 headers={"Authorization": f"Bearer {key.get_secret_value()}"},
             )
+            if response.status_code >= 500 and mutation:
+                self.metrics["ambiguous"] += 1
+                raise SearchSubmissionAmbiguousError("Search submission outcome is unknown")
             response.raise_for_status()
             data = response.json()
             if not isinstance(data, dict):
                 raise ValueError("Invalid search response shape")
             return data
-        except (httpx.HTTPError, ValueError):
-            # Do not expose engine bodies, keys, internal URL or indexed data in errors.
+        except (httpx.TransportError, ValueError):
+            if mutation:
+                self.metrics["ambiguous"] += 1
+                raise SearchSubmissionAmbiguousError(
+                    "Search submission outcome is unknown"
+                ) from None
             raise SearchIndexOperationError("Search index request failed") from None
+        except httpx.HTTPStatusError:
+            raise SearchRequestRejectedError(response.status_code) from None
 
-    async def _wait(self, task):
-        try:
-            uid = task["taskUid"]
-            if not isinstance(uid, int) or isinstance(uid, bool):
-                raise ValueError
-        except (KeyError, TypeError, ValueError):
-            raise SearchIndexOperationError("Invalid search task receipt") from None
+    @staticmethod
+    def task_uid(receipt):
+        uid = receipt.get("taskUid") if isinstance(receipt, dict) else None
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid < 0:
+            raise SearchSubmissionAmbiguousError("Invalid search task receipt")
+        return uid
+
+    async def poll_task(self, uid, *, index_uid=None, admin=False):
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid < 0:
+            raise ValueError("Invalid task UID")
+        self.metrics["polls"] += 1
+        data = await self._request("GET", f"tasks/{uid}", admin=admin)
+        if (
+            not isinstance(data.get("uid"), int)
+            or isinstance(data.get("uid"), bool)
+            or data.get("uid") != uid
+            or (index_uid is not None and data.get("indexUid") != index_uid)
+        ):
+            raise SearchTaskReceiptError("Search task identity mismatch")
+        status = data.get("status")
+        if not isinstance(status, str) or status not in {
+            "enqueued",
+            "processing",
+            "succeeded",
+            "failed",
+            "canceled",
+        }:
+            raise SearchTaskReceiptError("Invalid search task state")
+        error = data.get("error")
+        if error is not None and not isinstance(error, dict):
+            raise SearchTaskReceiptError("Invalid search task error")
+        code = (error or {}).get("code")
+        if not isinstance(code, str) or not re.fullmatch(r"[a-zA-Z0-9_]{1,100}", code):
+            code = None
+        return SearchTask(uid, status, data.get("indexUid"), code)
+
+    async def wait_task(self, uid, *, index_uid=None, admin=False):
         deadline = (
             asyncio.get_running_loop().time() + self.settings.meilisearch_task_timeout_seconds
         )
-        while asyncio.get_running_loop().time() < deadline:
-            result = await self._request("GET", f"tasks/{uid}")
-            if result.get("status") == "succeeded":
-                return
-            if result.get("status") in {"failed", "canceled"}:
-                raise SearchIndexOperationError(f"Search task {uid} did not succeed")
-            await asyncio.sleep(0.1)
-        raise SearchIndexOperationError(f"Search task {uid} confirmation timed out")
+        delay = 0.1
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                self.metrics["pending"] += 1
+                raise SearchTaskPendingError(uid)
+            try:
+                async with asyncio.timeout(remaining):
+                    result = await self.poll_task(uid, index_uid=index_uid, admin=admin)
+            except (TimeoutError, SearchIndexOperationError):
+                raise SearchTaskPendingError(uid) from None
+            if result.status == "succeeded":
+                return result
+            if result.status in {"failed", "canceled"}:
+                self.metrics["failed"] += 1
+                raise SearchTaskFailedError(uid, result.error_code or "search_task_failed")
+            await asyncio.sleep(min(delay, max(0, deadline - asyncio.get_running_loop().time())))
+            delay = min(2.0, delay * 2)
+
+    async def _wait(self, task, *, admin=False):
+        return await self.wait_task(
+            self.task_uid(task), index_uid=task.get("indexUid"), admin=admin
+        )
 
     async def provision(self):
-        """Explicit administration only; normal API/worker startup never changes settings."""
+        """Explicit administration only. Startup and tenant work never change settings."""
+        if self._admin_key is None:
+            raise SearchIndexOperationError("An explicit administrative credential is required")
+        version = await self._request("GET", "version", admin=True)
+        if version.get("pkgVersion") != SUPPORTED_VERSION:
+            raise SearchIndexOperationError("Unsupported search engine version")
         for index in (self.products, self.knowledge):
-            # GET must distinguish a missing index from permission/transport failures.
-            try:
-                response = await self.client.get(
-                    f"indexes/{index}",
-                    headers={
-                        "Authorization": "Bearer "
-                        + self.settings.meilisearch_api_key.get_secret_value()
-                    },
-                )
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise ValueError
-            except (httpx.HTTPError, ValueError):
-                raise SearchIndexOperationError("Cannot inspect search index") from None
-            if response.status_code == 404 and data.get("code") == "index_not_found":
-                await self._wait(await self._request(
-                    "POST", "indexes", body={"uid": index, "primaryKey": "id"},
-                ))
-            elif response.status_code != 200:
-                raise SearchIndexOperationError("Cannot inspect search index for provisioning")
-            current = await self._request("GET", f"indexes/{index}/settings")
-            filters = sorted(set(current.get("filterableAttributes", [])) | set(FILTERABLE))
-            await self._wait(await self._request(
-                "PATCH", f"indexes/{index}/settings", body={
-                    "filterableAttributes": filters,
-                    "displayedAttributes": sorted(set(
-                        [] if current["displayedAttributes"] == ["*"]
-                        else current["displayedAttributes"]
-                    ) | {
-                        "id", "chunk_id", "project_id", "generation_id", "object_type",
-                    }),
-                    "searchableAttributes": (
-                        ["content"] if current["searchableAttributes"] == ["*"]
-                        else current["searchableAttributes"]
+            response = await self.client.get(
+                f"indexes/{index}",
+                headers={"Authorization": "Bearer " + self._admin_key.get_secret_value()},
+            )
+            if response.status_code == 404:
+                await self._wait(
+                    await self._request(
+                        "POST", "indexes", body={"uid": index, "primaryKey": "id"}, admin=True
                     ),
-                },
-            ))
+                    admin=True,
+                )
+            elif response.status_code != 200 or response.json().get("primaryKey") != "id":
+                raise SearchIndexOperationError("Cannot provision an incompatible search index")
+            await self._wait(
+                await self._request(
+                    "PATCH",
+                    f"indexes/{index}/settings",
+                    admin=True,
+                    body=index_profile(
+                        products=index == self.products,
+                        attributes=self.settings.meilisearch_filterable_product_attributes,
+                    ),
+                ),
+                admin=True,
+            )
 
-    async def check(self) -> None:
+    async def check(self):
         for index in (self.products, self.knowledge):
             current = await self._request("GET", f"indexes/{index}/settings", search=True)
-            if not set(FILTERABLE) <= set(current.get("filterableAttributes", [])):
-                raise SearchIndexOperationError("Search index tenant filters are not configured")
+            expected = index_profile(
+                products=index == self.products,
+                attributes=self.settings.meilisearch_filterable_product_attributes,
+            )
+            for field in (
+                "filterableAttributes",
+                "displayedAttributes",
+                "searchableAttributes",
+                "sortableAttributes",
+            ):
+                actual = current.get(field)
+                valid = (
+                    actual == expected[field]
+                    if field == "searchableAttributes"
+                    else (
+                        isinstance(actual, list)
+                        and all(isinstance(a, str) for a in actual)
+                        and set(actual) == set(expected[field])
+                    )
+                )
+                if not valid:
+                    raise SearchIndexOperationError("Search index profile is not configured")
+            if current.get("pagination", {}).get("maxTotalHits") != 1000:
+                raise SearchIndexOperationError("Search result window is not configured")
+            if index == self.products and set(
+                current.get("typoTolerance", {}).get("disableOnAttributes", [])
+            ) != set(expected["typoTolerance"]["disableOnAttributes"]):
+                raise SearchIndexOperationError("Product identifier typo policy is not configured")
 
-    async def _ensure_space(self, space: str, dimension: int) -> set[str]:
+    async def provision_space(self, *, index, model_id, model_version, dimension):
+        if self._admin_key is None or index not in (self.products, self.knowledge):
+            raise SearchIndexOperationError("Embedding registration requires administration")
+        space = embedding_space(model_id, model_version, dimension)
         async with self._settings_lock:
-            current = await self._request("GET", f"indexes/{self.knowledge}/settings/embedders")
+            current = await self._request("GET", f"indexes/{index}/settings/embedders", admin=True)
             expected = {"source": "userProvided", "dimensions": dimension}
             if space in current:
                 if any(current[space].get(k) != v for k, v in expected.items()):
                     raise SearchIndexOperationError("Embedding space configuration conflicts")
-                return set(current)
-            if len(current) >= 128:
+                return space
+            if len(current) >= MAX_EMBEDDERS:
                 raise SearchIndexOperationError("Embedding space capacity reached")
-            # userProvided requires an explicit opt-out on existing documents before a
-            # new space is added. Only vector metadata changes; other spaces are preserved.
             offset = 0
             while True:
                 page = await self._request(
-                    "GET", f"indexes/{self.knowledge}/documents",
+                    "GET",
+                    f"indexes/{index}/documents",
                     params={"fields": "id", "offset": offset, "limit": 1000},
+                    admin=True,
                 )
                 records = page.get("results")
                 if not isinstance(records, list) or any(
-                    not isinstance(record, dict) or not isinstance(record.get("id"), str)
-                    for record in records
+                    not isinstance(r, dict) or not isinstance(r.get("id"), str) for r in records
                 ):
                     raise SearchIndexOperationError("Invalid index document listing")
                 if not records:
                     break
-                await self._wait(await self._request(
-                    "PUT", f"indexes/{self.knowledge}/documents",
-                    body=[{"id": record["id"], "_vectors": {space: None}} for record in records],
-                ))
+                await self._wait(
+                    await self._request(
+                        "PUT",
+                        f"indexes/{index}/documents",
+                        admin=True,
+                        body=[{"id": r["id"], "_vectors": {space: None}} for r in records],
+                    ),
+                    admin=True,
+                )
                 offset += len(records)
-            # PATCH only this named space. Never replace another tenant's embedder map.
-            await self._wait(await self._request(
-                "PATCH", f"indexes/{self.knowledge}/settings/embedders",
-                body={space: expected},
-            ))
-            return set(current) | {space}
+            await self._wait(
+                await self._request(
+                    "PATCH",
+                    f"indexes/{index}/settings/embedders",
+                    body={space: expected},
+                    admin=True,
+                ),
+                admin=True,
+            )
+        return space
+
+    async def require_embedding_space(self, *, model_id, model_version, index=None):
+        index = index or self.knowledge
+        if index not in (self.products, self.knowledge):
+            raise ValueError("Unknown search index")
+        spaces = await self._request("GET", f"indexes/{index}/settings/embedders")
+        matching = []
+        for name, config in spaces.items():
+            dim = config.get("dimensions")
+            if (
+                config.get("source") == "userProvided"
+                and isinstance(dim, int)
+                and not isinstance(dim, bool)
+                and dim > 0
+                and embedding_space(model_id, model_version, dim) == name
+            ):
+                matching.append(dim)
+        if len(matching) != 1:
+            raise SearchIndexOperationError("Embedding space must be provisioned by administration")
+        return matching[0]
+
+    async def _ensure_space(self, space, dimension):
+        current = await self._request("GET", f"indexes/{self.knowledge}/settings/embedders")
+        config = current.get(space)
+        if (
+            not isinstance(config, dict)
+            or config.get("source") != "userProvided"
+            or config.get("dimensions") != dimension
+        ):
+            raise SearchIndexOperationError("Embedding space must be provisioned by administration")
+        return set(current)
 
     async def upsert_knowledge_documents(
-        self, *, project_id: str, generation_id: str, model_id: str,
-        model_version: int, documents: list[dict[str, object]],
+        self,
+        *,
+        project_id: str,
+        generation_id: str,
+        model_id: str,
+        model_version: int,
+        documents: list[dict[str, object]],
     ) -> None:
         _scope(project_id, generation_id)
         if not documents or len(documents) > 1000:
@@ -211,14 +429,17 @@ class MeilisearchIndex:
             if not isinstance(chunk_id, str) or not chunk_id:
                 raise ValueError("Chunk ID is required")
             # Hash scope into the primary key: duplicate chunk IDs across tenants cannot overwrite.
-            identifier = hashlib.sha256(
-                json.dumps([project_id, generation_id, chunk_id]).encode()
-            ).hexdigest()
-            output.append({
-                "id": identifier, "chunk_id": chunk_id, "project_id": project_id,
-                "generation_id": generation_id, "object_type": "kb_chunk",
-                "_vectors": {space: vector},
-            })
+            identifier = scoped_document_id(project_id, generation_id, chunk_id)
+            output.append(
+                {
+                    "id": identifier,
+                    "chunk_id": chunk_id,
+                    "project_id": project_id,
+                    "generation_id": generation_id,
+                    "object_type": "kb_chunk",
+                    "_vectors": {space: vector},
+                }
+            )
         if len(json.dumps(output).encode()) > MAX_BATCH_BYTES:
             raise ValueError("Serialized knowledge batch exceeds 8 MiB")
         spaces = await self._ensure_space(space, dimension)
@@ -228,32 +449,53 @@ class MeilisearchIndex:
             document["_vectors"][space] = selected
         if len(json.dumps(output).encode()) > MAX_BATCH_BYTES:
             raise ValueError("Serialized vector slots exceed knowledge batch limit")
-        await self._wait(await self._request(
-            "POST", f"indexes/{self.knowledge}/documents", body=output,
-        ))
+        await self._wait(
+            await self._request(
+                "POST",
+                f"indexes/{self.knowledge}/documents",
+                body=output,
+            )
+        )
 
     async def search_knowledge_documents(
-        self, *, project_id: str, generation_id: str, vector: list[float],
-        model_id: str, model_version: int, limit: int,
+        self,
+        *,
+        project_id: str,
+        generation_id: str,
+        vector: list[float],
+        model_id: str,
+        model_version: int,
+        limit: int,
     ) -> list[tuple[str, float]]:
         scope = _scope(project_id, generation_id)
         if isinstance(limit, bool) or not 1 <= limit <= 5:
             raise ValueError("Knowledge search limit must be between 1 and 5")
         vector = _vector(vector)
         space = embedding_space(model_id, model_version, len(vector))
-        result = await self._request("POST", f"indexes/{self.knowledge}/search", search=True, body={
-            "vector": vector, "hybrid": {"embedder": space, "semanticRatio": 1},
-            "filter": scope, "limit": limit, "showRankingScore": True,
-            "attributesToRetrieve": ["chunk_id", "project_id", "generation_id", "object_type"],
-        })
+        result = await self._request(
+            "POST",
+            f"indexes/{self.knowledge}/search",
+            search=True,
+            body={
+                "vector": vector,
+                "hybrid": {"embedder": space, "semanticRatio": 1},
+                "filter": scope,
+                "limit": limit,
+                "showRankingScore": True,
+                "attributesToRetrieve": ["chunk_id", "project_id", "generation_id", "object_type"],
+            },
+        )
         try:
             hits = result["hits"]
             if not isinstance(hits, list) or len(hits) > limit:
                 raise ValueError
             output = []
             for hit in hits:
-                if (hit["project_id"] != project_id or hit["generation_id"] != generation_id
-                        or hit["object_type"] != "kb_chunk"):
+                if (
+                    hit["project_id"] != project_id
+                    or hit["generation_id"] != generation_id
+                    or hit["object_type"] != "kb_chunk"
+                ):
                     raise ValueError
                 score = float(hit["_rankingScore"])
                 if not math.isfinite(score) or not isinstance(hit["chunk_id"], str):
@@ -267,9 +509,20 @@ class MeilisearchIndex:
 
     async def _delete(self, index: str, scope: str):
         try:
-            await self._wait(await self._request(
-                "POST", f"indexes/{index}/documents/delete", body={"filter": scope},
-            ))
+            await self._wait(
+                await self._request(
+                    "POST",
+                    f"indexes/{index}/documents/delete",
+                    body={"filter": scope},
+                )
+            )
+            result = await self._request(
+                "POST",
+                f"indexes/{index}/documents/fetch",
+                body={"filter": scope, "fields": ["id"], "limit": 1},
+            )
+            if result.get("results") != []:
+                raise SearchIndexOperationError("Search cleanup verification failed")
         except SearchIndexOperationError as error:
             raise SearchIndexCleanupError("Search index cleanup was not confirmed") from error
 
@@ -281,9 +534,195 @@ class MeilisearchIndex:
         for index in (self.products, self.knowledge):
             await self._delete(index, scope)
 
+    async def submit_catalog_operation(self, session_factory, *, project_id, operation_id):
+        """Persist submitting before I/O, then the receipt; never resend an ambiguous write.
+
+        Projection, revision/generation orchestration and reconciliation belong to step 7.
+        This method transports an already prepared, scoped operation only.
+        """
+        from sqlalchemy import select
+
+        from ai_seller_core.persistence.catalog_pipeline_models import CatalogIndexOperation
+        from ai_seller_core.persistence.models import Project
+
+        async with session_factory() as session, session.begin():
+            operation = await session.scalar(
+                select(CatalogIndexOperation)
+                .where(
+                    CatalogIndexOperation.project_id == project_id,
+                    CatalogIndexOperation.id == operation_id,
+                )
+                .with_for_update()
+            )
+            if operation is None:
+                raise SearchIndexOperationError("Search operation not found")
+            if operation.task_uid is not None:
+                return operation.task_uid
+            if operation.status == "submitting":
+                operation.status = "ambiguous"
+                operation.error_code = "submission_receipt_missing"
+                return None
+            if operation.status != "pending":
+                return None
+            project = await session.get(Project, project_id)
+            if project is None or project.status != "active":
+                raise SearchIndexOperationError("Search project is not active")
+            index = operation.index_name
+            if index != self.products:
+                raise SearchIndexOperationError("Search operation index is not allowed")
+            generation = operation.generation_id
+            kind = "product" if index == self.products else "kb_chunk"
+            if operation.kind == "upsert":
+                body = operation.payload.get("documents")
+                if not isinstance(body, list) or not 1 <= len(body) <= 1000:
+                    raise ValueError("Invalid prepared document batch")
+                for doc in body:
+                    if (
+                        not isinstance(doc, dict)
+                        or doc.get("project_id") != project_id
+                        or doc.get("generation_id") != generation
+                        or doc.get("object_type") != kind
+                        or not isinstance(doc.get("id"), str)
+                        or not doc["id"]
+                    ):
+                        raise ValueError("Prepared document is outside the operation scope")
+                    if doc["id"] != scoped_document_id(
+                        project_id, generation, doc.get("product_id")
+                    ):
+                        raise ValueError("Prepared document ID is outside the operation scope")
+                method, path = "POST", f"indexes/{index}/documents"
+            elif operation.kind in {"delete", "cleanup"}:
+                body = {"filter": _scope(project_id, generation, kind)}
+                method, path = "POST", f"indexes/{index}/documents/delete"
+            else:
+                raise ValueError("Unknown search operation kind")
+            canonical = json.dumps(
+                body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            ).encode()
+            if len(canonical) > MAX_BATCH_BYTES:
+                raise ValueError("Prepared search request exceeds 8 MiB")
+            if hashlib.sha256(canonical).hexdigest() != operation.request_hash:
+                raise ValueError("Prepared search request hash differs")
+            operation.status = "submitting"
+            operation.attempts += 1
+            attempt = operation.attempts
+            prepared_hash = operation.request_hash
+        uid = None
+        error = None
+        try:
+            uid = self.task_uid(await self._request(method, path, body=body))
+        except SearchSubmissionAmbiguousError:
+            error = "submission_unconfirmed"
+        except SearchIndexOperationError:
+            error = "submission_rejected"
+        async with session_factory() as session, session.begin():
+            operation = await session.scalar(
+                select(CatalogIndexOperation)
+                .where(
+                    CatalogIndexOperation.project_id == project_id,
+                    CatalogIndexOperation.id == operation_id,
+                )
+                .with_for_update()
+            )
+            if (
+                operation is None
+                or operation.attempts != attempt
+                or operation.request_hash != prepared_hash
+            ):
+                raise SearchIndexOperationError("Search receipt fence changed")
+            if uid is not None:
+                if operation.task_uid is not None and operation.task_uid != uid:
+                    raise SearchIndexOperationError("Conflicting search receipt")
+                operation.task_uid = uid
+            # A second caller may have observed submitting while this request was
+            # still in flight. Its conservative ambiguous marker must not lose a
+            # subsequently received, valid receipt for the same immutable attempt.
+            if operation.status == "submitting" or (
+                operation.status == "ambiguous"
+                and operation.error_code == "submission_receipt_missing"
+            ):
+                operation.error_code = error
+                operation.status = (
+                    "enqueued"
+                    if uid is not None
+                    else ("failed" if error == "submission_rejected" else "ambiguous")
+                )
+            if operation.status == "failed":
+                operation.completed_at = datetime.now(UTC)
+        return uid
+
+    async def poll_catalog_operation(self, session_factory, *, project_id, operation_id):
+        """One short request and a separate commit. No SQL transaction is held over HTTP."""
+        from sqlalchemy import select
+
+        from ai_seller_core.persistence.catalog_pipeline_models import CatalogIndexOperation
+
+        async with session_factory() as session:
+            operation = await session.scalar(
+                select(CatalogIndexOperation).where(
+                    CatalogIndexOperation.project_id == project_id,
+                    CatalogIndexOperation.id == operation_id,
+                )
+            )
+            if operation is None:
+                raise SearchIndexOperationError("Search operation not found")
+            if (
+                operation.status in {"succeeded", "failed", "ambiguous"}
+                or operation.task_uid is None
+            ):
+                return operation.status
+            uid, index = operation.task_uid, operation.index_name
+            if index != self.products:
+                raise SearchIndexOperationError("Search operation index is not allowed")
+        ambiguous = None
+        try:
+            task = await self.poll_task(uid, index_uid=index)
+        except SearchTaskReceiptError:
+            task = None
+            ambiguous = "task_receipt_invalid"
+        except SearchRequestRejectedError as error:
+            task = None
+            if error.status_code == 404:
+                ambiguous = "task_receipt_missing"
+        except SearchIndexOperationError:
+            task = None
+        async with session_factory() as session, session.begin():
+            operation = await session.scalar(
+                select(CatalogIndexOperation)
+                .where(
+                    CatalogIndexOperation.project_id == project_id,
+                    CatalogIndexOperation.id == operation_id,
+                )
+                .with_for_update()
+            )
+            if operation is None or operation.task_uid != uid:
+                raise SearchIndexOperationError("Search task receipt fence changed")
+            if operation.status in {"succeeded", "failed", "ambiguous"}:
+                return operation.status
+            delay = max(
+                0.2, min(30.0, (operation.available_at - operation.updated_at).total_seconds() * 2)
+            )
+            if ambiguous:
+                operation.status = "ambiguous"
+                operation.error_code = ambiguous
+                return "ambiguous"
+            if task is None:
+                operation.error_code = "task_confirmation_pending"
+                operation.available_at = datetime.now(UTC) + timedelta(seconds=delay)
+                return "pending_confirmation"
+            operation.status = "failed" if task.status in {"failed", "canceled"} else task.status
+            operation.error_code = (
+                (task.error_code or "search_task_failed") if operation.status == "failed" else None
+            )
+            if operation.status in {"succeeded", "failed"}:
+                operation.completed_at = datetime.now(UTC)
+            else:
+                operation.available_at = datetime.now(UTC) + timedelta(seconds=delay)
+            return operation.status
+
 
 @asynccontextmanager
-async def search_index_lifespan(settings: Settings):
+async def search_index_lifespan(settings: Settings, *, admin_key=None):
     if settings.meilisearch_url is None:
         yield None
         return
@@ -293,7 +732,10 @@ async def search_index_lifespan(settings: Settings):
             settings.meilisearch_timeout_seconds,
             connect=settings.meilisearch_connect_timeout_seconds,
         ),
-        limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        limits=httpx.Limits(
+            max_connections=settings.meilisearch_max_connections,
+            max_keepalive_connections=settings.meilisearch_max_keepalive_connections,
+        ),
         follow_redirects=False,
     ) as client:
-        yield MeilisearchIndex(client, settings)
+        yield MeilisearchIndex(client, settings, admin_key=admin_key)

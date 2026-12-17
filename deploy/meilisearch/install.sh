@@ -28,6 +28,8 @@ if ! test -f "$binary"; then
     install -m 0755 -o root -g root "$download" "$binary"
 fi
 printf '%s  %s\n' "$sha256" "$binary" | sha256sum --check --status
+printf '%s  %s\n' "$sha256" "$binary" > "$binary.sha256"
+chmod 0644 "$binary.sha256"
 if ! test -f /etc/meilisearch/meilisearch.env; then
     umask 0077
     memory_kib=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
@@ -54,5 +56,7 @@ fi
 install -m 0644 "$script_dir/meilisearch.service" /etc/systemd/system/meilisearch.service
 systemd-analyze verify /etc/systemd/system/meilisearch.service
 systemctl daemon-reload
+cpu_quota=$(( $(nproc) * 50 ))
+systemctl set-property meilisearch.service "CPUQuota=${cpu_quota}%"
 systemctl enable --now meilisearch.service
 echo 'Meilisearch installed. Verify health, authenticated access and temporary indexing.'

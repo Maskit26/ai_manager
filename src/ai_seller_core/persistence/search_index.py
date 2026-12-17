@@ -11,6 +11,35 @@ class SearchIndexOperationError(RuntimeError):
     """The external search index rejected or failed an operation."""
 
 
+class SearchTaskPendingError(SearchIndexOperationError):
+    """The task is accepted; keep its UID and resume polling instead of resubmission."""
+
+    def __init__(self, task_uid: int):
+        self.task_uid = task_uid
+        super().__init__(f"Search task {task_uid} confirmation is pending")
+
+
+class SearchSubmissionAmbiguousError(SearchIndexOperationError):
+    """A write may have reached the engine but no usable receipt was received."""
+
+
+class SearchRequestRejectedError(SearchIndexOperationError):
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(f"Search request rejected ({status_code})")
+
+
+class SearchTaskReceiptError(SearchIndexOperationError):
+    """A known task returned an incompatible identity or response schema."""
+
+
+class SearchTaskFailedError(SearchIndexOperationError):
+    def __init__(self, task_uid: int, code: str = "search_task_failed"):
+        self.task_uid = task_uid
+        self.code = code
+        super().__init__(f"Search task {task_uid} did not succeed")
+
+
 class ProjectSearchCleanup(Protocol):
     async def delete_project_documents(self, project_id: str) -> None: ...
 

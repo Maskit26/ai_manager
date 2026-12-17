@@ -151,6 +151,27 @@ def build_knowledge_reindex_handler(
             )
             return
 
+        # Actual Meilisearch verifies administrative space registration before any paid call.
+        require_space = getattr(search_index, "require_embedding_space", None)
+        if require_space is not None:
+            try:
+                await search_index.check()
+                configured_dimension = await require_space(
+                    model_id=model_id, model_version=model_version
+                )
+                if dimension is not None and dimension != configured_dimension:
+                    raise SearchIndexOperationError("Embedding space dimension changed")
+                dimension = configured_dimension
+            except SearchIndexOperationError:
+                await _fail_generation(
+                    session_factory,
+                    project_id=project_id,
+                    generation_id=generation_id,
+                    error_code="embedding_space_unavailable",
+                    search_index=search_index,
+                )
+                return
+
         provider = embedding_provider_factory(model_id)
         batches = [
             chunks[index : index + _EMBEDDING_BATCH_SIZE]

@@ -15,7 +15,6 @@ from fastapi.security import SecurityScopes
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy import func, insert, select, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -45,7 +44,6 @@ from ai_seller_core.persistence.models import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-DATABASE_TUNNEL_PORT = 5433
 
 
 def _upgrade_head(sync_connection, schema: str) -> None:
@@ -65,9 +63,7 @@ def _upgrade_head(sync_connection, schema: str) -> None:
 
 def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) -> None:
     try:
-        database_url = make_url(
-            Settings().database_url.get_secret_value()
-        ).set(port=DATABASE_TUNNEL_PORT).render_as_string(hide_password=False)
+        database_url = Settings().database_url.get_secret_value()
     except ValidationError:
         pytest.skip("Configure DATABASE_URL for PostgreSQL knowledge settings tests")
 
@@ -87,7 +83,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
 
             engine = create_async_engine(
                 database_url,
-                connect_args={"server_settings": {"search_path": f"{schema},public"}},
+                connect_args={"server_settings": {"search_path": schema}},
             )
             try:
                 async with engine.begin() as connection:
@@ -99,9 +95,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                 other_project_id = str(uuid4())
                 user_id = str(uuid4())
                 async with session_factory() as session, session.begin():
-                    await session.execute(
-                        insert(Account).values(id=account_id, status="active")
-                    )
+                    await session.execute(insert(Account).values(id=account_id, status="active"))
                     await session.execute(insert(User).values(id=user_id))
                     await session.execute(
                         insert(Project).values(
@@ -177,9 +171,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                     user_id=user_id,
                     account_id=account_id,
                     role=AccountRole.ADMIN,
-                    scopes=frozenset(
-                        {"projects:read", "projects:write", "billing:read"}
-                    ),
+                    scopes=frozenset({"projects:read", "projects:write", "billing:read"}),
                 )
                 current_principal = [principal]
                 app = FastAPI()
@@ -191,6 +183,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                         yield session
 
                 app.dependency_overrides[get_session] = override_session
+
                 async def override_principal(
                     security_scopes: SecurityScopes,
                 ) -> Principal:
@@ -270,13 +263,11 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                     assert isolated_update.status_code in {403, 404}
                     current_principal[0] = principal
 
-                    models = await client.get(
-                        "/api/v1/llm/models?capability=embeddings"
-                    )
+                    models = await client.get("/api/v1/llm/models?capability=embeddings")
                     assert models.status_code == 200
-                    assert [
-                        item["model_id"] for item in models.json()["items"]
-                    ] == ["embedding-model"]
+                    assert [item["model_id"] for item in models.json()["items"]] == [
+                        "embedding-model"
+                    ]
 
                     updated = await client.patch(
                         path,
@@ -349,10 +340,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                         },
                     )
                     assert no_documents.status_code == 422
-                    assert (
-                        no_documents.json()["error"]["code"]
-                        == "knowledge_documents_required"
-                    )
+                    assert no_documents.json()["error"]["code"] == "knowledge_documents_required"
 
                     document_id = str(uuid4())
                     async with session_factory() as session, session.begin():
@@ -480,9 +468,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                     )
 
                     async with session_factory() as session:
-                        old_generation = await session.get(
-                            KnowledgeGeneration, generation_id
-                        )
+                        old_generation = await session.get(KnowledgeGeneration, generation_id)
                         new_generation = await session.get(
                             KnowledgeGeneration, candidate_generation_id
                         )

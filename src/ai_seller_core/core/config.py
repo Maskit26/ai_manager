@@ -1,3 +1,4 @@
+import re
 from functools import lru_cache
 from typing import Literal
 
@@ -31,6 +32,9 @@ class Settings(BaseSettings):
     meilisearch_connect_timeout_seconds: float = Field(default=3, gt=0, le=30)
     meilisearch_timeout_seconds: float = Field(default=5, gt=0, le=30)
     meilisearch_task_timeout_seconds: float = Field(default=60, gt=0, le=300)
+    meilisearch_max_connections: int = Field(default=10, ge=1, le=100)
+    meilisearch_max_keepalive_connections: int = Field(default=5, ge=0, le=100)
+    meilisearch_filterable_product_attributes: list[str] = Field(default_factory=list)
     llm_base_url: AnyHttpUrl | None = None
     llm_api_key: SecretStr | None = None
     llm_auth_url: AnyHttpUrl | None = None
@@ -121,6 +125,17 @@ class Settings(BaseSettings):
             raise ValueError("MEILISEARCH_URL and MEILISEARCH_API_KEY must be configured together")
         if self.meilisearch_search_api_key is not None and self.meilisearch_url is None:
             raise ValueError("MEILISEARCH_SEARCH_API_KEY requires MEILISEARCH_URL")
+        if self.meilisearch_url is not None and self.meilisearch_search_api_key is None:
+            raise ValueError("A separate MEILISEARCH_SEARCH_API_KEY is required")
+        if self.meilisearch_max_keepalive_connections > self.meilisearch_max_connections:
+            raise ValueError("Meilisearch keepalive limit exceeds connection limit")
+        attributes = self.meilisearch_filterable_product_attributes
+        if (
+            len(attributes) > 32
+            or len(set(attributes)) != len(attributes)
+            or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", a) for a in attributes)
+        ):
+            raise ValueError("Invalid platform allowlist of product filter attributes")
         if self.meilisearch_index_products == self.meilisearch_index_kb_chunks:
             raise ValueError("Product and knowledge indexes must be distinct")
         if self.meilisearch_url is not None:
@@ -172,8 +187,6 @@ class Settings(BaseSettings):
             raise ValueError("PUBLIC_API_BASE_URL must not contain query or fragment")
         return value
 
-
-
     @field_validator("llm_base_url", "llm_auth_url")
     @classmethod
     def validate_llm_urls(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
@@ -198,8 +211,6 @@ class Settings(BaseSettings):
         if _is_placeholder(value):
             raise ValueError("LLM_AUTH_SCOPE must not contain a placeholder")
         return value
-
-
 
     @field_validator("auth_exchange_server_credential")
     @classmethod

@@ -7,6 +7,7 @@ Type=simple
 User=meilisearch
 Group=meilisearch
 EnvironmentFile=/etc/meilisearch/meilisearch.env
+ExecStartPre=/usr/bin/sha256sum --check --status /opt/meilisearch/1.60.1/meilisearch.sha256
 ExecStart=/opt/meilisearch/1.60.1/meilisearch
 WorkingDirectory=/var/lib/meilisearch
 StateDirectory=meilisearch
@@ -24,6 +25,9 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 ReadWritePaths=/var/lib/meilisearch
+MemoryHigh=40%
+MemoryMax=50%
+CPUWeight=25
 
 [Install]
 WantedBy=multi-user.target
