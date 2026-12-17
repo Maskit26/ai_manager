@@ -484,3 +484,111 @@ def build_catalog_finalization_handler(*, session_factory, settings):
             ) from None
 
     return finalize
+
+
+async def request_catalog_reindex(session, *, principal, project_id, expected_revision):
+    from ai_seller_core.persistence.catalog_pipeline_models import CatalogGeneration
+    from ai_seller_core.persistence.dialog_settings_service import (
+        DialogSettingsRevisionConflictError,
+    )
+    from ai_seller_core.persistence.knowledge_settings_service import (
+        get_active_knowledge_settings,
+        require_embedding_model,
+    )
+
+    await require_project_access(
+        session, principal, project_id, permission=ProjectPermission.MANAGE
+    )
+    project = await session.scalar(
+        select(Project).where(Project.id == project_id).with_for_update(key_share=True)
+    )
+    if project.status != "active":
+        raise uploads.CatalogUploadError(409, "project_not_active")
+    current = await get_active_knowledge_settings(session, project_id=project_id)
+    revision = current.revision if current else 0
+    if revision != expected_revision:
+        raise DialogSettingsRevisionConflictError(revision)
+    if current is None or current.embedding_model_id is None:
+        raise uploads.CatalogUploadError(422, "embedding_model_required")
+    model = await require_embedding_model(
+        session, current.embedding_model_id, current.embedding_model_version
+    )
+    await check_access(
+        session, account_id=project.account_id, action="catalog_import", project_id=project_id
+    )
+    if await session.scalar(
+        select(CatalogGeneration.id)
+        .where(CatalogGeneration.project_id == project_id, CatalogGeneration.status == "building")
+        .limit(1)
+    ):
+        raise uploads.CatalogUploadError(409, "catalog_generation_already_building")
+    source = await session.scalar(
+        select(CatalogSource).where(
+            CatalogSource.project_id == project_id,
+            CatalogSource.is_authoritative.is_(True),
+            CatalogSource.status == "active",
+        )
+    )
+    if source is None:
+        raise uploads.CatalogUploadError(422, "catalog_products_required")
+    count = await session.scalar(
+        text("""SELECT count(*) FROM products WHERE project_id=:project
+        AND source_id=:source AND status='active'"""),
+        {"project": project_id, "source": source.id},
+    )
+    if not count:
+        raise uploads.CatalogUploadError(422, "catalog_products_required")
+    settings = await session.scalar(
+        select(CatalogSettings).where(CatalogSettings.project_id == project_id)
+    )
+    if settings is None:
+        settings = CatalogSettings(
+            project_id=project_id, source_id=source.id, source_revision=source.revision
+        )
+        session.add(settings)
+    generation = CatalogGeneration(
+        project_id=project_id,
+        model_id=model.model_id,
+        model_version=model.version,
+        target_revision=settings.catalog_revision or 1,
+        total_products=count,
+        indexed_products=0,
+        status="building",
+    )
+    session.add(generation)
+    await session.flush()
+    job = await enqueue_job(
+        session,
+        project_id=project_id,
+        queue="catalog_reindex",
+        kind="reindex_catalog",
+        payload={
+            "generation_id": generation.id,
+            "requested_by": principal.user_id,
+            "source_id": source.id,
+            "embedding_settings_revision": revision,
+        },
+        idempotency_key=f"catalog-reindex:{generation.id}",
+        correlation_id=generation.id,
+    )
+    return catalog_reindex_read(generation, job)
+
+
+def catalog_reindex_read(generation, job):
+    return {
+        "id": generation.id,
+        "job_id": job.id,
+        "model_id": generation.model_id,
+        "model_version": generation.model_version,
+        "status": generation.status,
+        "dimension": generation.dimension,
+        "target_revision": generation.target_revision,
+        "total_products": generation.total_products,
+        "indexed_products": generation.indexed_products,
+        "cancel_requested": generation.cancel_requested,
+        "error_code": generation.error_code,
+        "created_at": generation.created_at.isoformat(),
+        "completed_at": generation.completed_at.isoformat() if generation.completed_at else None,
+        "job_status": job.status,
+        "execution_available": False,
+    }

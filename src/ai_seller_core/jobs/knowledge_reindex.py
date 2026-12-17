@@ -124,9 +124,7 @@ def build_knowledge_reindex_handler(
                 chunks = [
                     (document.id, index, content)
                     for document in documents
-                    for index, content in enumerate(
-                        split_knowledge_text(document.content or "")
-                    )
+                    for index, content in enumerate(split_knowledge_text(document.content or ""))
                 ]
                 if not chunks:
                     generation.status = "failed"
@@ -172,6 +170,15 @@ def build_knowledge_reindex_handler(
                     search_index=search_index,
                 )
                 return
+            if work_state == "model_changed":
+                await _fail_generation(
+                    session_factory,
+                    project_id=project_id,
+                    generation_id=generation_id,
+                    error_code="project_model_changed",
+                    search_index=search_index,
+                )
+                return
             if work_state != "building":
                 return
 
@@ -195,9 +202,7 @@ def build_knowledge_reindex_handler(
 
                 points: list[dict[str, object]] = []
                 new_chunks: list[KbChunk] = []
-                for (document_id, chunk_index, content), vector in zip(
-                    batch, vectors, strict=True
-                ):
+                for (document_id, chunk_index, content), vector in zip(batch, vectors, strict=True):
                     chunk_id = str(
                         uuid5(
                             NAMESPACE_URL,
@@ -263,9 +268,11 @@ def build_knowledge_reindex_handler(
                     project_id=project_id,
                     generation_id=generation_id,
                     error_code=(
-                        error.code if isinstance(error, KnowledgeReindexError) else
-                        "embedding_call_failed" if isinstance(error, LLMProviderCallError) else
-                        "vector_upsert_failed"
+                        error.code
+                        if isinstance(error, KnowledgeReindexError)
+                        else "embedding_call_failed"
+                        if isinstance(error, LLMProviderCallError)
+                        else "vector_upsert_failed"
                     ),
                     search_index=search_index,
                 )
@@ -318,6 +325,18 @@ async def _reindex_work_state(
             return generation.status
         if generation.cancel_requested:
             return "cancel"
+        current = await session.scalar(
+            select(ProjectKnowledgeSettings)
+            .where(ProjectKnowledgeSettings.project_id == project_id)
+            .order_by(ProjectKnowledgeSettings.revision.desc())
+            .limit(1)
+        )
+        if (
+            current is None
+            or current.embedding_model_id != generation.model_id
+            or current.embedding_model_version != generation.model_version
+        ):
+            return "model_changed"
         return "building"
 
 
@@ -473,6 +492,7 @@ async def _activate_generation(
             elif (
                 current is None
                 or current.embedding_model_id != generation.model_id
+                or current.embedding_model_version != generation.model_version
                 or generation.dimension is None
                 or generation.indexed_chunks != generation.total_chunks
                 or generation.indexed_chunks != chunk_count

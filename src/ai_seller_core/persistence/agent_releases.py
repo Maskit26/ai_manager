@@ -14,6 +14,7 @@ from ai_seller_core.persistence.agent_release_projection_service import (
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.knowledge_settings_service import (
+    ensure_embedding_settings,
     get_active_knowledge_generation,
     get_active_knowledge_settings,
 )
@@ -553,6 +554,7 @@ async def create_agent(db: AsyncSession, *, principal: Principal, project_id: st
         project_id=project_id,
     )
     agent = Agent(project_id=project_id, status="draft")
+    await ensure_embedding_settings(db, project_id=project_id, actor_id=principal.user_id)
     db.add(agent)
     await db.flush()
     db.add(

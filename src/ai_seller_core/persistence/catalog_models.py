@@ -573,6 +573,14 @@ class ProjectKnowledgeSettings(Base):
     __tablename__ = "project_knowledge_settings"
     __table_args__ = (
         CheckConstraint(
+            "(embedding_model_id IS NULL) = (embedding_model_version IS NULL)",
+            name="ck_project_embedding_model_pair",
+        ),
+        CheckConstraint(
+            "embedding_model_version IS NULL OR embedding_model_version > 0",
+            name="ck_project_embedding_model_version",
+        ),
+        CheckConstraint(
             "revision >= 1",
             name="ck_project_knowledge_settings_revision_positive",
         ),

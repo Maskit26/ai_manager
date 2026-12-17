@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,15 +16,17 @@ from ai_seller_core.api.dependencies import (
     ProjectManager,
     ProjectReader,
 )
+from ai_seller_core.catalog.schemas import EmptyCommand
 from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
 from ai_seller_core.persistence.authorization_service import require_project_access
-from ai_seller_core.persistence.billing_models import LlmModel
+from ai_seller_core.persistence.catalog import catalog_reindex_read, request_catalog_reindex
 from ai_seller_core.persistence.catalog_models import (
     KbDocument,
     KnowledgeGeneration,
     ProjectKnowledgeSettings,
 )
+from ai_seller_core.persistence.catalog_pipeline_models import CatalogGeneration
 from ai_seller_core.persistence.dialog_settings_service import (
     DialogSettingsPreconditionError,
     DialogSettingsRevisionConflictError,
@@ -33,11 +36,14 @@ from ai_seller_core.persistence.knowledge_chunking import split_knowledge_text
 from ai_seller_core.persistence.knowledge_settings_service import (
     EmbeddingModelUnavailableError,
     KnowledgeDocumentsRequiredError,
+    embedding_domain_state,
+    estimate_embedding_rebuild,
     get_active_knowledge_generation,
     get_active_knowledge_settings,
+    require_embedding_model,
     update_knowledge_settings,
 )
-from ai_seller_core.persistence.models import BackgroundJob
+from ai_seller_core.persistence.models import BackgroundJob, Project
 
 router = APIRouter(tags=["projects"])
 
@@ -59,6 +65,18 @@ class KnowledgeGenerationRead(BaseModel):
     status: str
 
 
+class CatalogGenerationStateRead(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+    id: UUID
+    model_id: str | None
+    model_version: int | None
+    status: str
+    dimension: int | None
+    target_revision: int
+    total_products: int
+    indexed_products: int
+
+
 class KnowledgeSettingsRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -69,6 +87,10 @@ class KnowledgeSettingsRead(BaseModel):
     active_generation_id: UUID | None
     active_generation: KnowledgeGenerationRead | None
     updated_at: datetime | None
+    selected_model_available: bool = False
+    knowledge_reindex_required: bool = False
+    catalog_reindex_required: bool = False
+    catalog_active_generation: CatalogGenerationStateRead | None = None
 
 
 class KnowledgeReindexRead(BaseModel):
@@ -92,19 +114,22 @@ def _read_model(
     project_id: str,
     record: ProjectKnowledgeSettings | None,
     generation: KnowledgeGeneration | None,
+    domain_state: dict | None = None,
 ) -> KnowledgeSettingsRead:
+    state = domain_state or {}
+    catalog = state.get("catalog_active_generation")
     return KnowledgeSettingsRead(
+        selected_model_available=state.get("selected_model_available", False),
+        knowledge_reindex_required=state.get("knowledge_reindex_required", False),
+        catalog_reindex_required=state.get("catalog_reindex_required", False),
+        catalog_active_generation=CatalogGenerationStateRead.model_validate(catalog)
+        if catalog
+        else None,
         project_id=project_id,
         revision=record.revision if record is not None else 0,
-        embedding_model_id=(
-            record.embedding_model_id if record is not None else None
-        ),
-        embedding_model_version=(
-            record.embedding_model_version if record is not None else None
-        ),
-        active_generation_id=(
-            record.active_generation_id if record is not None else None
-        ),
+        embedding_model_id=(record.embedding_model_id if record is not None else None),
+        embedding_model_version=(record.embedding_model_version if record is not None else None),
+        active_generation_id=(record.active_generation_id if record is not None else None),
         active_generation=(
             KnowledgeGenerationRead(
                 id=generation.id,
@@ -124,8 +149,9 @@ def _response_data(
     project_id: str,
     record: ProjectKnowledgeSettings | None,
     generation: KnowledgeGeneration | None,
+    domain_state: dict | None = None,
 ) -> dict[str, object]:
-    return _read_model(project_id, record, generation).model_dump(mode="json")
+    return _read_model(project_id, record, generation, domain_state).model_dump(mode="json")
 
 
 def _parse_if_match(value: str | None) -> int:
@@ -133,12 +159,19 @@ def _parse_if_match(value: str | None) -> int:
         raise DialogSettingsPreconditionError("If-Match header is required")
     match = re.fullmatch(r'"(0|[1-9][0-9]*)"', value.strip())
     if match is None:
-        raise DialogSettingsPreconditionError(
-            'If-Match must be a quoted revision, for example "0"'
-        )
+        raise DialogSettingsPreconditionError('If-Match must be a quoted revision, for example "0"')
     return int(match.group(1))
 
 
+@router.get(
+    "/projects/{project_id}/agent/embedding-settings",
+    response_model=KnowledgeSettingsRead,
+    summary="Получить общую embedding-модель агента",
+    description=(
+        "Возвращает общий выбор модели, revision и независимые активные поколения "
+        "каталога и БЗ. Не запускает оплату или переиндексацию."
+    ),
+)
 @router.get(
     "/projects/{project_id}/knowledge/settings",
     response_model=KnowledgeSettingsRead,
@@ -169,15 +202,27 @@ async def get_knowledge_settings(
         generation = await get_active_knowledge_generation(
             session,
             project_id=str(project_id),
-            generation_id=(
-                record.active_generation_id if record is not None else None
-            ),
+            generation_id=(record.active_generation_id if record is not None else None),
+        )
+        domain_state = await embedding_domain_state(
+            session, project_id=str(project_id), record=record
         )
     revision = record.revision if record is not None else 0
     response.headers["ETag"] = f'"{revision}"'
-    return _read_model(str(project_id), record, generation)
+    response.headers["Cache-Control"] = "no-store"
+    return _read_model(str(project_id), record, generation, domain_state)
 
 
+@router.patch(
+    "/projects/{project_id}/agent/embedding-settings",
+    response_model=KnowledgeSettingsRead,
+    summary="Выбрать общую embedding-модель агента",
+    description=(
+        "Сохраняет одну модель для каталога и БЗ. Пустое тело инициализирует default, "
+        "пара null явно очищает выбор. Требует If-Match и Idempotency-Key; "
+        "платная перестройка запускается отдельно."
+    ),
+)
 @router.patch(
     "/projects/{project_id}/knowledge/settings",
     response_model=KnowledgeSettingsRead,
@@ -200,6 +245,9 @@ async def patch_knowledge_settings(
     expected_revision = _parse_if_match(if_match)
     try:
         async with session.begin():
+            await require_project_access(
+                session, principal, str(project_id), permission=ProjectPermission.MANAGE
+            )
             response_data, _ = await execute_idempotently(
                 session,
                 scope=f"account:{principal.account_id}",
@@ -210,6 +258,7 @@ async def patch_knowledge_settings(
                     "if_match": if_match,
                     "embedding_model_id": body.embedding_model_id,
                     "embedding_model_version": body.embedding_model_version,
+                    "initialize_default": not body.model_fields_set,
                 },
                 action=lambda: _update_response(
                     session,
@@ -218,6 +267,7 @@ async def patch_knowledge_settings(
                     expected_revision=expected_revision,
                     embedding_model_id=body.embedding_model_id,
                     embedding_model_version=body.embedding_model_version,
+                    initialize_default=not body.model_fields_set,
                 ),
             )
     except EmbeddingModelUnavailableError as exc:
@@ -244,6 +294,7 @@ async def _update_response(
     expected_revision: int,
     embedding_model_id: str | None,
     embedding_model_version: int | None,
+    initialize_default: bool = False,
 ) -> dict[str, object]:
     record = await update_knowledge_settings(
         session,
@@ -252,15 +303,19 @@ async def _update_response(
         expected_revision=expected_revision,
         embedding_model_id=embedding_model_id,
         embedding_model_version=embedding_model_version,
+        initialize_default=initialize_default,
     )
     generation = await get_active_knowledge_generation(
         session,
         project_id=project_id,
-        generation_id=(
-            record.active_generation_id if record is not None else None
-        ),
+        generation_id=(record.active_generation_id if record is not None else None),
     )
-    return _response_data(project_id, record, generation)
+    return _response_data(
+        project_id,
+        record,
+        generation,
+        await embedding_domain_state(session, project_id=project_id, record=record),
+    )
 
 
 def _reindex_read(
@@ -305,112 +360,89 @@ async def start_knowledge_reindex(
 ) -> KnowledgeReindexRead:
     expected_revision = _parse_if_match(if_match)
     project_id_text = str(project_id)
-    async with session.begin():
-        await require_project_access(
-            session,
-            principal,
-            project_id_text,
-            permission=ProjectPermission.MANAGE,
-        )
-        current = await get_active_knowledge_settings(
-            session,
-            project_id=project_id_text,
-        )
-        current_revision = current.revision if current is not None else 0
-        if current_revision != expected_revision:
-            raise DialogSettingsRevisionConflictError(current_revision)
-        if current is None or current.embedding_model_id is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={
-                    "code": "embedding_model_required",
-                    "message": "Select an embedding model before starting reindex.",
-                },
+    try:
+        async with session.begin():
+            await require_project_access(
+                session, principal, project_id_text, permission=ProjectPermission.MANAGE
             )
+            project = await session.scalar(
+                select(Project).where(Project.id == project_id_text).with_for_update(key_share=True)
+            )
+            if project.status != "active":
+                raise HTTPException(409, detail={"code": "project_not_active"})
 
-        document_contents = list(
-            (
-                await session.scalars(
+            async def _create_generation():
+                current = await get_active_knowledge_settings(session, project_id=project_id_text)
+                revision = current.revision if current else 0
+                if revision != expected_revision:
+                    raise DialogSettingsRevisionConflictError(revision)
+                if current is None or current.embedding_model_id is None:
+                    raise HTTPException(422, detail={"code": "embedding_model_required"})
+                model = await require_embedding_model(
+                    session, current.embedding_model_id, current.embedding_model_version
+                )
+                if await session.scalar(
+                    select(KnowledgeGeneration.id)
+                    .where(
+                        KnowledgeGeneration.project_id == project_id_text,
+                        KnowledgeGeneration.status == "building",
+                        KnowledgeGeneration.cancel_requested.is_(False),
+                    )
+                    .limit(1)
+                ):
+                    raise HTTPException(
+                        409, detail={"code": "knowledge_generation_already_building"}
+                    )
+                contents = await session.stream_scalars(
                     select(KbDocument.content)
                     .where(
                         KbDocument.project_id == project_id_text,
                         KbDocument.status == "active",
                         KbDocument.content.is_not(None),
                     )
-                    .order_by(KbDocument.id)
+                    .execution_options(yield_per=100)
                 )
-            ).all()
-        )
-        total_chunks = sum(
-            len(split_knowledge_text(content))
-            for content in document_contents
-            if content is not None
-        )
-        if total_chunks == 0:
-            raise KnowledgeDocumentsRequiredError(
-                "Нет непустых текстов для переиндексации. Загрузите текст."
-            )
+                total_chunks = 0
+                async for content in contents:
+                    total_chunks += len(split_knowledge_text(content))
+                if not total_chunks:
+                    raise KnowledgeDocumentsRequiredError("No nonempty knowledge documents")
+                generation_id = str(uuid4())
+                generation = KnowledgeGeneration(
+                    id=generation_id,
+                    project_id=project_id_text,
+                    model_id=model.model_id,
+                    model_version=model.version,
+                    dimension=None,
+                    status="building",
+                    total_chunks=total_chunks,
+                    indexed_chunks=0,
+                    cancel_requested=False,
+                )
+                session.add(generation)
+                job = await enqueue_job(
+                    session,
+                    project_id=project_id_text,
+                    queue="knowledge_reindex",
+                    kind="reindex_knowledge",
+                    payload={"generation_id": generation_id, "requested_by": principal.user_id},
+                    idempotency_key=f"knowledge-reindex:{generation_id}",
+                    correlation_id=generation_id,
+                )
+                await session.flush()
+                return _reindex_read(generation, job_id=job.id).model_dump(mode="json")
 
-        model = await session.scalar(
-            select(LlmModel).where(
-                LlmModel.model_id == current.embedding_model_id,
-                LlmModel.version == current.embedding_model_version,
-                LlmModel.is_active.is_(True),
-            )
-        )
-        if model is None or model.capabilities.get("embeddings") is not True:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={
-                    "code": "embedding_model_unavailable",
-                    "message": (
-                        "The configured embedding model version is not active or unavailable."
-                    ),
-                },
-            )
-
-        async def _create_generation() -> dict[str, object]:
-            generation_id = str(uuid4())
-            generation = KnowledgeGeneration(
-                id=generation_id,
-                project_id=project_id_text,
-                model_id=model.model_id,
-                model_version=model.version,
-                dimension=None,
-                status="building",
-                total_chunks=total_chunks,
-                indexed_chunks=0,
-                cancel_requested=False,
-            )
-            session.add(generation)
-            job = await enqueue_job(
+            response_data, _ = await execute_idempotently(
                 session,
-                project_id=project_id_text,
-                queue="knowledge_reindex",
-                kind="reindex_knowledge",
-                payload={
-                    "project_id": project_id_text,
-                    "generation_id": generation_id,
-                    "requested_by": principal.user_id,
-                },
-                idempotency_key=f"knowledge-reindex:{generation_id}",
-                correlation_id=generation_id,
+                scope=f"account:{principal.account_id}",
+                operation=f"project.knowledge.reindex:{project_id_text}",
+                key=idempotency_key,
+                request_data={"project_id": project_id_text, "revision": expected_revision},
+                action=_create_generation,
             )
-            await session.flush()
-            return _reindex_read(generation, job_id=job.id).model_dump(mode="json")
-
-        response_data, _ = await execute_idempotently(
-            session,
-            scope=f"account:{principal.account_id}",
-            operation=f"project.knowledge.reindex:{project_id_text}",
-            key=idempotency_key,
-            request_data={
-                "project_id": project_id_text,
-                "revision": expected_revision,
-            },
-            action=_create_generation,
-        )
-        response.headers["ETag"] = f'"{expected_revision}"'
+            response.headers["ETag"] = f'"{expected_revision}"'
+    except EmbeddingModelUnavailableError as exc:
+        raise HTTPException(422, detail={"code": "embedding_model_unavailable"}) from exc
     return KnowledgeReindexRead.model_validate(response_data)
 
 
@@ -514,3 +546,204 @@ async def cancel_knowledge_generation(
         if job is None:
             raise RuntimeError("Knowledge generation has no reindex job")
         return _reindex_read(generation, job_id=job.id)
+
+
+class EmbeddingEstimateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    domains: list[Literal["catalog", "knowledge"]] = Field(
+        default=["catalog", "knowledge"], min_length=1, max_length=2
+    )
+
+    @field_validator("domains")
+    @classmethod
+    def unique_domains(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("domains must be unique")
+        return value
+
+
+class EmbeddingDomainEstimate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    domain: Literal["catalog", "knowledge"]
+    items: int = Field(ge=0)
+    maximum_input_tokens: int = Field(ge=0)
+    maximum_cost: str
+
+
+class EmbeddingEstimateRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int
+    model_id: str
+    model_version: int
+    price_version: int
+    estimate_kind: Literal["context_window_reserve_upper_bound"]
+    price_is_fixed: Literal[False]
+    items: list[EmbeddingDomainEstimate]
+
+
+class CatalogReindexRead(CatalogGenerationStateRead):
+    job_id: UUID
+    cancel_requested: bool
+    error_code: str | None
+    created_at: datetime
+    completed_at: datetime | None
+    job_status: str
+    execution_available: bool
+
+
+@router.post(
+    "/projects/{project_id}/agent/embedding-settings/reindex/estimate",
+    response_model=EmbeddingEstimateRead,
+    summary="Оценить резерв на перестройку поисковых индексов",
+    description=(
+        "Считает верхнюю границу по текущему тарифу и context window без вызова модели, "
+        "резерва средств и создания jobs. Требует If-Match общей настройки. "
+        "Тариф при последующем платном вызове выбирается заново."
+    ),
+)
+async def estimate_reindex(
+    project_id: UUID,
+    body: EmbeddingEstimateRequest,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> EmbeddingEstimateRead:
+    revision = _parse_if_match(if_match)
+    try:
+        async with session.begin():
+            await require_project_access(
+                session, principal, str(project_id), permission=ProjectPermission.MANAGE
+            )
+            await session.scalar(
+                select(Project.id)
+                .where(Project.id == str(project_id))
+                .with_for_update(key_share=True)
+            )
+            result = await estimate_embedding_rebuild(
+                session,
+                project_id=str(project_id),
+                expected_revision=revision,
+                domains=body.domains,
+            )
+    except ValueError as exc:
+        raise HTTPException(422, detail={"code": "embedding_estimate_unavailable"}) from exc
+    return EmbeddingEstimateRead.model_validate(result)
+
+
+@router.post(
+    "/projects/{project_id}/catalog/reindex",
+    response_model=CatalogReindexRead,
+    status_code=202,
+    summary="Запросить перестройку каталога выбранной embedding-моделью",
+    description=(
+        "Создаёт независимое поколение и durable задание каталога. Требует If-Match "
+        "общей настройки и Idempotency-Key. Действующий индекс не переключается. "
+        "Исполнитель индексации подключается в шаге 7; до этого execution_available=false."
+    ),
+)
+async def start_catalog_reindex(
+    project_id: UUID,
+    body: EmptyCommand,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> CatalogReindexRead:
+    revision = _parse_if_match(if_match)
+    try:
+        async with session.begin():
+            await require_project_access(
+                session, principal, str(project_id), permission=ProjectPermission.MANAGE
+            )
+            result, _ = await execute_idempotently(
+                session,
+                scope=f"account:{principal.account_id}",
+                operation=f"project.catalog.reindex:{project_id}",
+                key=idempotency_key,
+                request_data={"revision": revision},
+                action=lambda: request_catalog_reindex(
+                    session,
+                    principal=principal,
+                    project_id=str(project_id),
+                    expected_revision=revision,
+                ),
+            )
+    except EmbeddingModelUnavailableError as exc:
+        raise HTTPException(422, detail={"code": "embedding_model_unavailable"}) from exc
+    return CatalogReindexRead.model_validate(result)
+
+
+async def _catalog_generation(session, project_id, generation_id, *, lock=False):
+    query = select(CatalogGeneration).where(
+        CatalogGeneration.project_id == project_id, CatalogGeneration.id == generation_id
+    )
+    generation = await session.scalar(query.with_for_update() if lock else query)
+    if generation is None:
+        raise HTTPException(404, detail={"code": "not_found"})
+    job = await session.scalar(
+        select(BackgroundJob).where(
+            BackgroundJob.project_id == project_id,
+            BackgroundJob.kind == "reindex_catalog",
+            BackgroundJob.payload["generation_id"].astext == generation_id,
+        )
+    )
+    if job is None:
+        raise RuntimeError("Catalog generation has no rebuild job")
+    return generation, job
+
+
+@router.get(
+    "/projects/{project_id}/catalog/generations/{generation_id}",
+    response_model=CatalogReindexRead,
+    summary="Получить прогресс поколения каталога",
+    description="Возвращает модель, состояние и прогресс поколения только внутри проекта.",
+)
+async def get_catalog_generation(
+    project_id: UUID,
+    generation_id: UUID,
+    principal: ProjectReader,
+    session: DatabaseSession,
+) -> CatalogReindexRead:
+    async with session.begin():
+        await require_project_access(
+            session, principal, str(project_id), permission=ProjectPermission.READ
+        )
+        generation, job = await _catalog_generation(session, str(project_id), str(generation_id))
+        return CatalogReindexRead.model_validate(catalog_reindex_read(generation, job))
+
+
+@router.post(
+    "/projects/{project_id}/catalog/generations/{generation_id}/cancel",
+    response_model=CatalogReindexRead,
+    status_code=202,
+    summary="Отменить перестройку каталога",
+    description=(
+        "Отменяет ещё не начатое поколение либо выставляет запрос отмены для worker. "
+        "Действующее поколение каталога и база знаний сохраняются."
+    ),
+)
+async def cancel_catalog_generation(
+    project_id: UUID,
+    generation_id: UUID,
+    principal: ProjectManager,
+    session: DatabaseSession,
+) -> CatalogReindexRead:
+    async with session.begin():
+        await require_project_access(
+            session, principal, str(project_id), permission=ProjectPermission.MANAGE
+        )
+        await session.scalar(
+            select(Project.id).where(Project.id == str(project_id)).with_for_update(key_share=True)
+        )
+        generation, job = await _catalog_generation(
+            session, str(project_id), str(generation_id), lock=True
+        )
+        if generation.status not in {"building", "cancelled"}:
+            raise HTTPException(409, detail={"code": "catalog_generation_not_building"})
+        generation.cancel_requested = True
+        if generation.status == "building" and job.status == "pending" and job.attempts == 0:
+            generation.status = "cancelled"
+            generation.completed_at = datetime.now(UTC)
+            job.status = "completed"
+        await session.flush()
+        return CatalogReindexRead.model_validate(catalog_reindex_read(generation, job))

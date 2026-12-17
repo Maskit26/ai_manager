@@ -853,7 +853,7 @@ API endpoints для подключения фронтенда:
 | `GET` | `/api/v1/projects/{project_id}/catalog/products/{product_id}` | Карточка товара и актуальность коммерческих данных |
 | `GET`, `POST` | `/api/v1/projects/{project_id}/knowledge/documents` | Список документов и асинхронная загрузка документа |
 | `GET`, `DELETE` | `/api/v1/projects/{project_id}/knowledge/documents/{document_id}` | Просмотр состояния и удаление документа |
-| `GET`, `PATCH` | `/api/v1/projects/{project_id}/knowledge/settings` | Настройки knowledge-проекта: выбранная embedding-модель, revision и активное поколение индекса. До первой записи `GET` возвращает `revision=0` и `null` для модели/поколения. `GET` возвращает ETag; `PATCH` требует актуальный `If-Match` и `Idempotency-Key`, принимает `embedding_model_id` (включая `null`) и не переключает активное поколение до успешного reindex. Модель должна иметь `capabilities.embeddings = true`. |
+| `GET`, `PATCH` | `/api/v1/projects/{project_id}/knowledge/settings` | Совместимый alias единой embedding-настройки агента для каталога и БЗ; модель задаётся парой embedding_model_id/embedding_model_version. До первой записи GET возвращает revision=0 и null. PATCH требует If-Match и Idempotency-Key; не запускает перестройку и не переключает активные поколения. |
 | `POST` | `/api/v1/projects/{project_id}/knowledge/reindex` | Требует `If-Match` и `Idempotency-Key`; создаёт generation и ставит задачу в очередь `knowledge_reindex` (для обработки нужен worker `uv run ai-seller-worker --queue knowledge_reindex`). При отсутствии активных документов с непустым текстом возвращает `422 knowledge_documents_required` и ничего не ставит в очередь. Чанки формируются максимум по 4 000 символов с overlap 400 символов; при разбиении предпочтительны границы абзацев. Размерность фиксируется по реальному embedding-ответу; отдельные probe-вызовы не выполняются. |
 | `GET` | `/api/v1/projects/{project_id}/knowledge/generations/{generation_id}` | Возвращает статус, прогресс, размерность и ошибку generation. Generation доступна только в рамках своего проекта. |
 | `POST` | `/api/v1/projects/{project_id}/knowledge/generations/{generation_id}/cancel` | Запрашивает отмену generation в статусе `building`; worker останавливается между batch и удаляет только точки/чанки этой project-generation. |
@@ -1054,6 +1054,28 @@ Preflight и worker повторно проверяют source_revision, base_ca
 При бизнес-конфликте во время worker-обработки товары остаются прежними, импорт возвращается в validated с finalization_error. Временный SQL-сбой откатывает всю транзакцию и повторяется Worker; после исчерпания попыток повторная finalize-команда с новым ключом разрешена для pending импорта, если прежнее задание failed. Ожидающая финализация отменяется существующим cancel. Если worker уже удерживает блокировку проекта для атомарного применения, cancel ждёт её освобождения: после успешного commit завершённый импорт отменить нельзя, возвращается 409 import_not_cancellable.
 
 Product, catalog_revision, статистика и задание catalog_sync_revision записываются одним commit. ImportRead.indexing содержит `{status:"pending", generation_id:null|uuid, operation_id:uuid, catalog_revision:int}`. Успех импорта не означает готовность Meilisearch. Исполнитель синхронизации подключается отдельным шагом; здесь сохраняется надёжное задание полной сверки проекта/источника с fencing по catalog_revision. Изменение только цены/остатка создаёт задание обновления поисковой копии без изменения hash embedding-текста. Счётчики created/updated/unchanged/deactivated появляются только после успешного commit; unchanged не исключает обновления метаданных подтверждения.
+
+#### Общая embedding-модель агента — реализовано в шаге 5
+
+Все пути ниже имеют префикс `/api/v1/projects/{project_id}`. Настройка общая для агента, каталога и БЗ; модель не сохраняется повторно в draft/release или настройках каталога.
+
+| Method / path | Вход | Результат |
+|---|---|---|
+| `GET /agent/embedding-settings` | — | Общая настройка, ETag, выбранная модель и независимые активные поколения |
+| `PATCH /agent/embedding-settings` | `{embedding_model_id, embedding_model_version}`, If-Match и Idempotency-Key | Сохранённая revision; смена выбора без платных операций |
+| `POST /agent/embedding-settings/reindex/estimate` | `{domains:["catalog","knowledge"]}`, If-Match общей настройки | Верхняя граница резерва без списания, reservation и jobs |
+| `POST /knowledge/reindex` | If-Match общей настройки, Idempotency-Key | 202: отдельное поколение/задача БЗ |
+| `POST /catalog/reindex` | `{}`, If-Match общей настройки, Idempotency-Key | 202: отдельное поколение/задача каталога, execution_available=false до подключения индексатора в шаге 7 |
+| `GET /catalog/generations/{id}` | — | Модель, target_revision, status, total_products/indexed_products, job_status, cancel_requested, error_code |
+| `POST /catalog/generations/{id}/cancel` | — | 202: отмена не начатого поколения либо запрос отмены worker; действующие pointers сохраняются |
+
+Список моделей для selector: `GET /api/v1/llm/models?capability=embeddings`, стабильный порядок model_id/version. При создании агента default сохраняется один раз. Для старого проекта первая настройка — PATCH {} с If-Match "0"; сервер сохраняет первую подходящую активную модель, либо null при отсутствии моделей. Повтор PATCH {} уже сохранённый выбор не меняет; для очищения передать обе model-поля null. GET не инициализирует настройку и имеет Cache-Control: no-store. Поля agent.model_settings.embedding_model_id/version не поддерживаются и отклоняются, чтобы не создавать второй источник конфигурации.
+
+Совместимый `/knowledge/settings` читает и меняет тот же ресурс: revision и If-Match общие, конфликт редакторов через разные aliases даёт 409. Неполная пара id/version, неактивная модель или отсутствие JSON boolean capability embeddings=true дают 422. Права управления проверяются до идемпотентного replay. В ответ добавлены selected_model_available, knowledge_reindex_required, catalog_reindex_required и catalog_active_generation; прежние active_generation_id/active_generation относятся к БЗ. Выбранная модель может отличаться от модели активного поколения во время перехода. Смена выбора не перестраивает/не выключает автоматически прежние индексы и не меняет immutable releases.
+
+Оценка возвращает model_id/model_version, текущую price_version, estimate_kind=context_window_reserve_upper_bound, price_is_fixed=false и items по доменам: `{domain, items, maximum_input_tokens, maximum_cost}`. Стоимость — десятичная строка в Dancoin. Это верхняя граница резерва по context window и округлению пакетов, а не точный подсчёт токенов или прогноз фактического списания. Пустой домен имеет нулевые items/tokens/cost. Неизвестные/повторяющиеся domains отклоняются, устаревший If-Match даёт 409. Оценка не фиксирует цену: preflight каждого оплачиваемого вызова выбирает актуальную цену заново. Каталог и БЗ перестраиваются разными jobs, и каждый pointer переключается только своим исполнителем после проверки полноты.
+
+Для каталога новое поколение пока ожидает исполнителя шага 7: status=building, indexed_products=0, job_status=pending, execution_available=false. Это durable запрос, не доказательство наличия векторов или готовности Meilisearch. Не начатая отменённая задача завершается без вызова провайдера; другое поколение/домен сохраняются. GET чужого generation_id внутри проекта даёт 404. При ошибке новой модели или переиндексации старые активные поколения остаются назначенными.
 
 #### Список, карточка, поиск и tools
 
