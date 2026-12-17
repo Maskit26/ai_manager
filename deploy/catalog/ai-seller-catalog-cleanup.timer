@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically clean expired catalog uploads
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+Persistent=true
+Unit=ai-seller-catalog-cleanup.service
+
+[Install]
+WantedBy=timers.target

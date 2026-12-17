@@ -45,6 +45,17 @@ class Settings(BaseSettings):
     job_lease_seconds: int = 60
     project_deletion_retention_days: int | None = Field(default=30, ge=1)
     activity_retention_days: int | None = Field(default=30, ge=1)
+    catalog_upload_storage_root: str = ".runtime/catalog_uploads"
+    catalog_upload_part_bytes: int = Field(default=8 * 1024**2, ge=64 * 1024, le=8 * 1024**2)
+    catalog_upload_file_bytes: int = Field(default=64 * 1024**2, ge=1)
+    catalog_upload_import_bytes: int = Field(default=256 * 1024**2, ge=1)
+    catalog_upload_project_bytes: int = Field(default=1024**3, ge=1)
+    catalog_upload_account_bytes: int = Field(default=4 * 1024**3, ge=1)
+    catalog_upload_ttl_seconds: int = Field(default=86400, ge=60)
+    catalog_upload_max_files: int = Field(default=32, ge=1, le=100)
+    catalog_upload_rows: int = Field(default=500000, ge=1)
+    catalog_upload_xlsx_unpacked_bytes: int = Field(default=512 * 1024**2, ge=1)
+    catalog_upload_timeout_seconds: int = Field(default=120, ge=1, le=600)
 
     model_config = SettingsConfigDict(
         env_file=".env",

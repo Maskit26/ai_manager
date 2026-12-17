@@ -1,0 +1,129 @@
+"""Strict transport contracts for catalog upload and source configuration."""
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class StrictDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class FileManifest(StrictDTO):
+    file_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    filename: str = Field(min_length=1, max_length=255)
+    format: Literal["csv", "xlsx"]
+    size_bytes: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("filename")
+    @classmethod
+    def safe_filename(cls, value: str) -> str:
+        if any(ord(c) < 32 or c in "/\\" for c in value) or value in {".", ".."}:
+            raise ValueError("Invalid display filename")
+        return value
+
+
+class FileMapping(StrictDTO):
+    file_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    sheets: list[str] = Field(default_factory=list, max_length=100)
+    header_row: int = Field(default=1, ge=1, le=1000)
+    columns: dict[str, int] = Field(default_factory=dict, max_length=100)
+
+    @field_validator("columns")
+    @classmethod
+    def known_columns(cls, value: dict[str, int]) -> dict[str, int]:
+        allowed = {
+            "external_id",
+            "sku",
+            "name",
+            "description",
+            "brand",
+            "url",
+            "images",
+            "parent_external_id",
+            "min_order_quantity",
+            "package_multiple",
+            "unit",
+            "price",
+            "old_price",
+            "currency",
+            "stock",
+            "in_stock",
+            "price_valid_until",
+            "stock_valid_until",
+        }
+        if any(k not in allowed or not 1 <= v <= 100 for k, v in value.items()):
+            raise ValueError("Unknown target field or invalid column number")
+        if value and not {"external_id", "name"} <= value.keys():
+            raise ValueError("Identity and name mappings are required")
+        return value
+
+    @field_validator("sheets")
+    @classmethod
+    def unique_sheets(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value) or any(len(s) > 255 for s in value):
+            raise ValueError("Invalid sheet selection")
+        return value
+
+
+class CatalogMapping(StrictDTO):
+    schema_version: Literal[1] = 1
+    encoding: Literal["utf-8", "utf-8-sig", "windows-1251"] = "utf-8-sig"
+    delimiter: Literal[",", ";", "tab"] = ";"
+    decimal_separator: Literal[".", ","] = "."
+    group_separator: Literal["", " ", ".", ","] = ""
+    default_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    files: list[FileMapping] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def unique_files(self):
+        if len({f.file_key for f in self.files}) != len(self.files):
+            raise ValueError("Duplicate mapping file key")
+        if self.group_separator == self.decimal_separator:
+            raise ValueError("Numeric separators must differ")
+        return self
+
+
+class SourceUpdate(StrictDTO):
+    kind: Literal["csv", "xlsx"]
+    mapping: CatalogMapping = Field(default_factory=CatalogMapping)
+
+
+class ImportCreate(StrictDTO):
+    mode: Literal["patch", "snapshot"] = "patch"
+    source_revision: int = Field(ge=1)
+    source_as_of: datetime | None = None
+    files: list[FileManifest] = Field(min_length=1, max_length=100)
+
+    @field_validator("source_as_of", mode="before")
+    @classmethod
+    def iso_timestamp(cls, value):
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value is not None and (not isinstance(value, datetime) or value.tzinfo is None):
+            raise ValueError("Timezone is required")
+        return value
+
+    @model_validator(mode="after")
+    def unique_files(self):
+        if len({f.file_key for f in self.files}) != len(self.files):
+            raise ValueError("Duplicate manifest file key")
+        return self
+
+
+class UploadCreate(StrictDTO):
+    file_key: str = Field(min_length=1, max_length=100)
+    content_type: Literal[
+        "text/csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    ]
+
+
+class MappingUpdate(StrictDTO):
+    source_revision: int = Field(ge=1)
+    mapping: CatalogMapping
+
+
+class EmptyCommand(StrictDTO):
+    pass

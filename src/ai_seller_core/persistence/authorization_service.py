@@ -51,6 +51,27 @@ async def require_project_access(
     )
 
 
+async def require_catalog_read_access(session, principal: Principal, project_id: str) -> Project:
+    """Catalog-only read access for an operator assigned to this project."""
+    if principal.role != AccountRole.OPERATOR:
+        return await require_project_access(
+            session,
+            principal,
+            project_id,
+            permission=ProjectPermission.READ,
+            required_scopes={"projects:read"},
+        )
+    require_scopes(principal, {"dialogs:read"})
+    project = await require_project_belongs_to_account(
+        session, account_id=principal.account_id, project_id=project_id
+    )
+    if not await _has_active_project_operator_access(
+        session, account_id=principal.account_id, project_id=project_id, user_id=principal.user_id
+    ):
+        raise AuthorizationError("Principal is not authorized to read this catalog")
+    return project
+
+
 async def has_assigned_dialog_access(
     session: AsyncSession,
     *,

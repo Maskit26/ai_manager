@@ -1,0 +1,39 @@
+"""Independent upload maintenance; does not depend on Meilisearch availability."""
+
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from sqlalchemy import select
+
+from ai_seller_core.catalog.upload_storage import LocalCatalogStorage
+from ai_seller_core.core.config import get_settings
+from ai_seller_core.core.logging import configure_logging
+from ai_seller_core.persistence.base import database_lifespan, get_session_factory
+from ai_seller_core.persistence.catalog_pipeline_models import CatalogUploadSession
+from ai_seller_core.persistence.catalog_upload_service import cleanup_catalog_uploads, prefix
+
+
+async def run_once():
+    settings = get_settings()
+    storage = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
+    async with database_lifespan(settings):
+        factory = get_session_factory()
+        count = await cleanup_catalog_uploads(factory, settings, storage)
+        async with factory() as session, session.begin():
+            uploads = (await session.scalars(select(CatalogUploadSession))).all()
+            active = {prefix(upload) for upload in uploads}
+        await storage.cleanup_orphans(
+            active, datetime.now(UTC) - timedelta(seconds=settings.catalog_upload_ttl_seconds)
+        )
+    logging.getLogger(__name__).info("Catalog uploads expired", extra={"upload_imports": count})
+
+
+def main():
+    configure_logging("catalog-cleanup")
+    asyncio.run(run_once())
+
+
+if __name__ == "__main__":
+    main()

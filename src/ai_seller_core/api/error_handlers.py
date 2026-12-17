@@ -19,6 +19,7 @@ from ai_seller_core.persistence.agent_releases import (
     AgentDraftPreconditionError,
     AgentDraftRevisionConflictError,
 )
+from ai_seller_core.persistence.catalog_upload_service import CatalogUploadError
 from ai_seller_core.persistence.dialog_settings_service import (
     DialogSettingsPreconditionError,
     DialogSettingsRevisionConflictError,
@@ -325,7 +326,7 @@ async def handle_entitlement_access_error(
         request,
         status_code=exc.status_code,
         code=exc.code,
-        message=exc.message,
+        message=str(exc),
     )
 
 
@@ -407,6 +408,7 @@ async def handle_knowledge_documents_required_error(
 
 
 def register_exception_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(CatalogUploadError, handle_catalog_upload_error)
     app.add_exception_handler(StarletteHTTPException, handle_http_error)
     app.add_exception_handler(AgentTestChatApiError, handle_agent_test_chat_error)
     app.add_exception_handler(RequestValidationError, handle_request_validation_error)
@@ -467,3 +469,8 @@ async def handle_unexpected_error(request: Request, exc: Exception) -> JSONRespo
         code="internal_error",
         message="Internal server error",
     )
+
+
+async def handle_catalog_upload_error(request: Request, exc: CatalogUploadError) -> JSONResponse:
+    return _error_response(request, status_code=exc.status, code=exc.code,
+                           message="Не удалось выполнить операцию с загрузкой прайса.")

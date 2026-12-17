@@ -172,6 +172,7 @@ def create_app() -> FastAPI:
         debug=False,
         openapi_tags=[
             {"name": "health", "description": "Состояние и готовность сервиса."},
+            {"name": "catalog", "description": "Источники каталога и загрузка прайсов частями."},
             {
                 "name": "account",
                 "description": "Контекст текущего аккаунта и управление участниками.",

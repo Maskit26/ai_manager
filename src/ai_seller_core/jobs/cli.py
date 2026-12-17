@@ -40,6 +40,11 @@ def build_handlers(
     )
 
     session_factory = get_session_factory()
+    from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
+
+    catalog_handlers = build_catalog_upload_handlers(
+        session_factory=session_factory, settings=settings,
+    )
     billing_session_factory = (
         session_factory
         if settings.app_env not in {"local", "development", "test"}
@@ -157,7 +162,7 @@ def build_handlers(
         )
 
         logger.warning("Using development dialog runtime")
-        return build_development_handlers(
+        return catalog_handlers | build_development_handlers(
             worker_id=worker_id,
             lease_seconds=settings.job_lease_seconds,
             session_factory=session_factory,
@@ -166,7 +171,7 @@ def build_handlers(
         )
 
     from ai_seller_core.jobs.production_handlers import build_production_handlers
-    return build_production_handlers(
+    return catalog_handlers | build_production_handlers(
         worker_id=worker_id,
         lease_seconds=settings.job_lease_seconds,
         max_api_client=max_api_client,

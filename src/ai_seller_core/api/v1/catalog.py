@@ -1,0 +1,605 @@
+"""Catalog source configuration and resumable binary uploads."""
+
+import asyncio
+import hashlib
+import re
+from pathlib import Path
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Header, Query, Request, Response, Security
+from sqlalchemy import select
+
+from ai_seller_core.api.auth import get_current_principal
+from ai_seller_core.api.dependencies import (
+    DatabaseSession,
+    IdempotencyKey,
+    ProjectManager,
+)
+from ai_seller_core.catalog.responses import (
+    ImportListRead,
+    ImportRead,
+    LimitsRead,
+    OperationRead,
+    PartRead,
+    PreviewRead,
+    SourceRead,
+    UploadRead,
+)
+from ai_seller_core.catalog.schemas import (
+    EmptyCommand,
+    ImportCreate,
+    MappingUpdate,
+    SourceUpdate,
+    UploadCreate,
+)
+from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
+from ai_seller_core.core.config import get_settings
+from ai_seller_core.persistence import catalog_upload_service as service
+from ai_seller_core.persistence.access_policy import Principal
+from ai_seller_core.persistence.catalog_models import CatalogImport
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogUploadPart,
+    CatalogUploadSession,
+)
+from ai_seller_core.persistence.idempotency_service import execute_idempotently
+
+CatalogReader = Annotated[Principal, Security(get_current_principal)]
+
+router = APIRouter(prefix="/projects/{project_id}/catalog", tags=["catalog"])
+
+
+def config(request: Request):
+    return getattr(request.app.state, "settings", None) or get_settings()
+
+
+def storage(request: Request):
+    return LocalCatalogStorage(Path(config(request).catalog_upload_storage_root))
+
+
+def etag(response, data):
+    if "revision" in data:
+        response.headers["ETag"] = f'"{data["revision"]}"'
+    return data
+
+
+async def mutate(session, principal, project_id, key, operation, data, action):
+    # Authorization always runs before replaying a cached response.
+    project = await service.authorize(session, principal, str(project_id), write=True)
+    result, replay = await execute_idempotently(
+        session,
+        scope=f"account:{project.account_id}",
+        operation=operation_id(project_id, operation),
+        key=key,
+        request_data=data,
+        action=action,
+    )
+    return result, replay
+
+
+def operation_id(project_id, operation):
+    # api_idempotency_records.operation is VARCHAR(80); paths contain multiple UUIDs.
+    return "catalog:" + hashlib.sha256(f"{project_id}:{operation}".encode()).hexdigest()
+
+
+@router.get(
+    "/limits",
+    response_model=LimitsRead,
+    summary="Получить лимиты загрузки прайсов",
+    description="Возвращает действующие серверные квоты, размер частей и срок загрузки.",
+)
+async def limits(
+    project_id: UUID, request: Request, principal: CatalogReader, session: DatabaseSession
+) -> dict:
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+    cfg = config(request)
+    return {
+        "file_bytes": cfg.catalog_upload_file_bytes,
+        "import_bytes": cfg.catalog_upload_import_bytes,
+        "project_bytes": cfg.catalog_upload_project_bytes,
+        "account_bytes": cfg.catalog_upload_account_bytes,
+        "storage_reservation_factor": 3,
+        "part_bytes": cfg.catalog_upload_part_bytes,
+        "max_files": cfg.catalog_upload_max_files,
+        "rows": cfg.catalog_upload_rows,
+        "upload_ttl_seconds": cfg.catalog_upload_ttl_seconds,
+        "xlsx_unpacked_bytes": cfg.catalog_upload_xlsx_unpacked_bytes,
+    }
+
+
+@router.get(
+    "/source",
+    response_model=SourceRead,
+    summary="Получить настройки источника каталога",
+    description="Возвращает выбранный источник, сопоставление колонок и его ревизию.",
+)
+async def read_source(
+    project_id: UUID, response: Response, principal: CatalogReader, session: DatabaseSession
+) -> dict:
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        source, _, revision = await service.selected_source(session, str(project_id))
+        return etag(response, service.source_read(source, revision))
+
+
+@router.put(
+    "/source",
+    response_model=SourceRead,
+    summary="Настроить источник каталога",
+    description="Сохраняет конфигурацию CSV/XLSX без переключения действующего каталога.",
+)
+async def write_source(
+    project_id: UUID,
+    body: SourceUpdate,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            "source",
+            body.model_dump(mode="json") | {"if_match": if_match},
+            lambda: service.update_source(session, str(project_id), body, expected),
+        )
+        return etag(response, data)
+
+
+@router.post(
+    "/imports",
+    response_model=ImportRead,
+    status_code=201,
+    summary="Создать импорт прайса",
+    description="Фиксирует режим и перечень файлов до загрузки. Разбор товаров не запускается.",
+)
+async def new_import(
+    project_id: UUID,
+    body: ImportCreate,
+    request: Request,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+) -> dict:
+    async with session.begin():
+        project = await service.authorize(session, principal, str(project_id), write=True)
+        data, _ = await execute_idempotently(
+            session,
+            scope=f"account:{project.account_id}",
+            operation=f"catalog:{project_id}:import.create",
+            key=idempotency_key,
+            request_data=body.model_dump(mode="json"),
+            action=lambda: service.create_import(session, project, body, config(request)),
+        )
+        return etag(response, data)
+
+
+@router.get(
+    "/imports",
+    response_model=ImportListRead,
+    summary="Получить список импортов каталога",
+    description="Возвращает импорты текущего проекта с ограничением размера страницы.",
+)
+async def imports(
+    project_id: UUID,
+    principal: CatalogReader,
+    session: DatabaseSession,
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: UUID | None = None,
+) -> dict:
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        query = select(CatalogImport).where(CatalogImport.project_id == str(project_id))
+        if cursor:
+            query = query.where(CatalogImport.id > str(cursor))
+        rows = (await session.scalars(query.order_by(CatalogImport.id).limit(limit + 1))).all()
+        return {
+            "items": [service.import_read(r) for r in rows[:limit]],
+            "next_cursor": rows[limit - 1].id if len(rows) > limit else None,
+        }
+
+
+@router.get(
+    "/imports/{import_id}",
+    response_model=ImportRead,
+    summary="Получить состояние импорта каталога",
+    description="Возвращает manifest, прогресс и ревизию импорта своего проекта.",
+)
+async def read_import(
+    project_id: UUID,
+    import_id: UUID,
+    response: Response,
+    principal: CatalogReader,
+    session: DatabaseSession,
+) -> dict:
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        record = await service.get_import(session, str(project_id), str(import_id))
+        return etag(response, service.import_read(record))
+
+
+@router.post(
+    "/imports/{import_id}/uploads",
+    response_model=UploadRead,
+    status_code=201,
+    summary="Создать сессию загрузки файла прайса",
+    description="Резервирует файл из manifest и возвращает параметры загрузки частями.",
+)
+async def new_upload(
+    project_id: UUID,
+    import_id: UUID,
+    body: UploadCreate,
+    request: Request,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+
+    async def action():
+        record = await service.get_import(session, str(project_id), str(import_id), lock=True)
+        service.match_revision(record, expected)
+        return await service.create_upload(session, record, body, config(request))
+
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            f"{import_id}:upload",
+            body.model_dump() | {"if_match": if_match},
+            action,
+        )
+        return etag(response, data)
+
+
+@router.get(
+    "/uploads/{upload_id}",
+    response_model=UploadRead,
+    summary="Получить состояние загрузки прайса",
+    description="Возвращает принятые и недостающие номера частей для продолжения загрузки.",
+)
+async def read_upload(
+    project_id: UUID,
+    upload_id: UUID,
+    response: Response,
+    principal: CatalogReader,
+    session: DatabaseSession,
+) -> dict:
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        upload = await service.get_upload(session, str(project_id), str(upload_id))
+        return etag(response, await service.upload_read(session, upload))
+
+
+@router.put(
+    "/uploads/{upload_id}/parts/{part_number}",
+    response_model=PartRead,
+    status_code=201,
+    summary="Загрузить часть файла прайса",
+    description=(
+        "Принимает бинарное тело с проверкой SHA-256 и точного размера "
+        "без накопления файла в памяти."
+    ),
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+            },
+        }
+    },
+)
+async def put_part(
+    project_id: UUID,
+    upload_id: UUID,
+    part_number: int,
+    request: Request,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    x_part_sha256: str = Header(alias="X-Part-SHA256"),
+) -> dict:
+    if request.headers.get("content-type", "").split(";")[0] != "application/octet-stream":
+        raise service.CatalogUploadError(415, "binary_content_type_required")
+    if not re.fullmatch(r"[0-9a-f]{64}", x_part_sha256):
+        raise service.CatalogUploadError(422, "invalid_part_sha256")
+    cfg = config(request)
+    async with session.begin():
+        project = await service.authorize(session, principal, str(project_id), write=True)
+        upload = await service.get_upload(session, str(project_id), str(upload_id))
+        record = await service.get_import(session, str(project_id), upload.import_id, lock=True)
+        upload = await service.get_upload(session, str(project_id), str(upload_id), lock=True)
+        service.require_live(upload)
+        if not 1 <= part_number <= upload.total_parts:
+            raise service.CatalogUploadError(422, "invalid_part_number")
+        size = min(upload.part_size, upload.expected_size - (part_number - 1) * upload.part_size)
+        length = request.headers.get("content-length")
+        if length is not None and (not length.isdecimal() or int(length) != size):
+            raise service.CatalogUploadError(
+                413 if length.isdecimal() and int(length) > size else 422, "part_size_mismatch"
+            )
+        part = await session.scalar(
+            select(CatalogUploadPart).where(
+                CatalogUploadPart.project_id == str(project_id),
+                CatalogUploadPart.upload_id == str(upload_id),
+                CatalogUploadPart.part_number == part_number,
+            )
+        )
+        if part and (part.sha256 != x_part_sha256 or part.size_bytes != size):
+            raise service.CatalogUploadError(409, "part_conflict")
+        if part is None:
+            service.require_editable(record)
+            if upload.status != "uploading":
+                raise service.CatalogUploadError(409, "upload_not_uploading")
+        key = f"{service.prefix(upload)}/part-{part_number}"
+
+        async def receive(*, validate_only=False):
+            try:
+                async with asyncio.timeout(cfg.catalog_upload_timeout_seconds):
+                    store = storage(request)
+                    if validate_only:
+                        await store.validate(
+                            request.stream(), expected_size=size, sha256=x_part_sha256
+                        )
+                    else:
+                        await store.receive(
+                            request.stream(), key=key, expected_size=size, sha256=x_part_sha256
+                        )
+            except TimeoutError as exc:
+                raise service.CatalogUploadError(408, "upload_timeout") from exc
+            except UploadStorageError as exc:
+                raise service.CatalogUploadError(
+                    413 if exc.code == "part_too_large" else 422, exc.code
+                ) from exc
+
+        if part is not None:
+            await receive(validate_only=True)
+
+        async def action():
+            if part is None:
+                await receive()
+                session.add(
+                    CatalogUploadPart(
+                        project_id=str(project_id),
+                        upload_id=upload.id,
+                        part_number=part_number,
+                        size_bytes=size,
+                        byte_offset=(part_number - 1) * upload.part_size,
+                        sha256=x_part_sha256,
+                        storage_key=key,
+                    )
+                )
+                upload.received_parts += 1
+                upload.received_size += size
+                upload.revision += 1
+                await session.flush()
+            return {
+                "part_number": part_number,
+                "sha256": x_part_sha256,
+                "size_bytes": size,
+                "revision": upload.revision,
+            }
+
+        data, replay = await execute_idempotently(
+            session,
+            scope=f"account:{project.account_id}",
+            operation=operation_id(project_id, f"{upload_id}:part:{part_number}"),
+            key=idempotency_key,
+            request_data={"sha256": x_part_sha256, "size_bytes": size},
+            action=action,
+        )
+        if part is not None or replay:
+            response.status_code = 200
+        return etag(response, data)
+
+
+@router.post(
+    "/uploads/{upload_id}/complete",
+    response_model=OperationRead,
+    status_code=202,
+    summary="Завершить загрузку файла прайса",
+    description="Ставит сборку и проверку целостности файла в фоновую очередь.",
+)
+async def finish_upload(
+    project_id: UUID,
+    upload_id: UUID,
+    body: EmptyCommand,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+
+    async def action():
+        upload = await service.get_upload(session, str(project_id), str(upload_id))
+        record = await service.get_import(session, str(project_id), upload.import_id, lock=True)
+        upload = await service.get_upload(session, str(project_id), str(upload_id), lock=True)
+        return await service.complete_upload(session, record, upload, expected)
+
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            f"{upload_id}:complete",
+            {"if_match": if_match},
+            action,
+        )
+        return data
+
+
+@router.patch(
+    "/imports/{import_id}/mapping",
+    response_model=ImportRead,
+    summary="Настроить колонки импорта прайса",
+    description="Сохраняет проверенное сопоставление колонок и сбрасывает устаревший preview.",
+)
+async def patch_mapping(
+    project_id: UUID,
+    import_id: UUID,
+    body: MappingUpdate,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+
+    async def action():
+        record = await service.get_import(session, str(project_id), str(import_id), lock=True)
+        service.match_revision(record, expected)
+        service.require_editable(record)
+        _, _, revision = await service.selected_source(session, str(project_id))
+        if body.source_revision != revision:
+            raise service.CatalogUploadError(409, "source_revision_conflict")
+        if any(
+            f.file_key not in {i["file_key"] for i in record.manifest} for f in body.mapping.files
+        ):
+            raise service.CatalogUploadError(422, "unknown_mapping_file")
+        record.mapping_snapshot = body.mapping.model_dump(mode="json") | {
+            "source_revision": revision
+        }
+        record.statistics = {
+            k: v for k, v in record.statistics.items() if not k.startswith("preview")
+        }
+        record.revision += 1
+        return service.import_read(record)
+
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            f"{import_id}:mapping",
+            body.model_dump(mode="json") | {"if_match": if_match},
+            action,
+        )
+        return etag(response, data)
+
+
+@router.post(
+    "/imports/{import_id}/preview",
+    response_model=OperationRead,
+    status_code=202,
+    summary="Подготовить предварительный просмотр прайса",
+    description="Ставит ограниченный и обезличенный просмотр CSV/XLSX в фоновую очередь.",
+)
+async def preview_start(
+    project_id: UUID,
+    import_id: UUID,
+    body: EmptyCommand,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+
+    async def action():
+        record = await service.get_import(session, str(project_id), str(import_id), lock=True)
+        service.match_revision(record, expected)
+        service.require_editable(record)
+        uploads = (
+            await session.scalars(
+                select(CatalogUploadSession).where(
+                    CatalogUploadSession.project_id == str(project_id),
+                    CatalogUploadSession.import_id == record.id,
+                )
+            )
+        ).all()
+        if len(uploads) != len(record.manifest) or any(u.status != "ready" for u in uploads):
+            raise service.CatalogUploadError(409, "files_not_ready")
+        for upload in uploads:
+            service.require_live(upload)
+        record.statistics = {**record.statistics, "preview_status": "pending", "stage": "preview"}
+        record.revision += 1
+        return await service.queue_command(session, record, "catalog_upload_preview")
+
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            f"{import_id}:preview",
+            {"if_match": if_match},
+            action,
+        )
+        return data
+
+
+@router.get(
+    "/imports/{import_id}/preview",
+    response_model=PreviewRead,
+    summary="Получить предварительный просмотр прайса",
+    description="Возвращает до пяти безопасных строк на видимый лист без выполнения формул.",
+)
+async def preview_read(
+    project_id: UUID, import_id: UUID, principal: CatalogReader, session: DatabaseSession
+) -> dict:
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        record = await service.get_import(session, str(project_id), str(import_id))
+        info = record.statistics
+        return {
+            "ready": info.get("preview_status") == "ready",
+            "status": info.get("preview_status", "not_requested"),
+            "files": info.get("preview_files", []),
+            "error_code": info.get("preview_error"),
+        }
+
+
+@router.post(
+    "/imports/{import_id}/cancel",
+    response_model=OperationRead,
+    status_code=202,
+    summary="Отменить загрузку прайса",
+    description="Запрашивает фоновую очистку временных файлов и отмену неподтверждённого импорта.",
+)
+async def cancel(
+    project_id: UUID,
+    import_id: UUID,
+    body: EmptyCommand,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+) -> dict:
+    expected = service.precondition(if_match)
+
+    async def action():
+        record = await service.get_import(session, str(project_id), str(import_id), lock=True)
+        service.match_revision(record, expected)
+        if record.status not in service.EDITABLE | {"failed"}:
+            raise service.CatalogUploadError(409, "import_not_cancellable")
+        record.status = "cancel_requested"
+        record.revision += 1
+        return await service.queue_command(session, record, "catalog_upload_cancel")
+
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            f"{import_id}:cancel",
+            {"if_match": if_match},
+            action,
+        )
+        return data

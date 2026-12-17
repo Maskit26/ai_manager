@@ -15,6 +15,8 @@ dependencies = [
     "fastapi>=0.115,<1",
     "httpx>=0.27,<1",
     "langgraph==1.2.24",
+    "openpyxl==3.1.5",
+    "defusedxml>=0.7.1,<1",
     "pydantic-settings>=2.6,<3",
     "pyjwt[crypto]>=2.8,<3",
     "sqlalchemy[asyncio]>=2.0.38,<3",
@@ -24,6 +26,7 @@ dependencies = [
 
 [project.scripts]
 ai-seller-worker = "ai_seller_core.jobs.cli:main"
+ai-seller-catalog-cleanup = "ai_seller_core.jobs.catalog_upload_cleanup:main"
 
 [project.optional-dependencies]
 dev = [
