@@ -49,6 +49,7 @@ PROJECT_SCOPED_TABLES = (
     "catalog_import_staging",
     "catalog_index_operations",
     "catalog_embedding_cache",
+    "catalog_search_rate_limits",
     "channels",
     "chat_messages",
     "customer_identities",

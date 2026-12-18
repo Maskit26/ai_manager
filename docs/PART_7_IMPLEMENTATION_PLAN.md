@@ -123,6 +123,8 @@ Backend выбирает keyword/semantic/hybrid; начальное semanticRat
 
 ### Шаг 8. Поисковые tools и API
 
+Статус: реализован. `search_products`/`get_product` подключены к общему ToolRegistry, production и test-chat. Добавлены PostgreSQL-список/карточка, бесплатный keyword/SKU поиск с ограниченным cursor и оплачиваемый асинхронный semantic/hybrid поиск через прежние BackgroundJob/operations. Лимиты 60/10 запросов в минуту проверяются backend; повтор платной операции идемпотентен. Платная очередь `catalog_search` обслуживается существующим `ai-seller-catalog.service`, новых служб нет. Актуальные цены/остатки и tenant scope повторно проверяются по PostgreSQL. Реализованный контракт — в API_CONTRACT, модель и результаты проверки — в DATA_MODEL_DESIGN. Полный RAG остаётся Частью 8.
+
 Реализовать `search_products`/`get_product` через registry/allowlist. Модель передаёт query, category/разрешённые attributes, price bounds/currency, in_stock и top_k; не принимает project/index/space/raw filter/URL. После ранжирования перечитать найденные товары в PostgreSQL по project+ID, повторно проверить ограничения/активность и актуальность коммерческих полей. `get_product` читает PostgreSQL напрямую.
 
 Карточка: ID/SKU, название, описание, атрибуты, варианты, цена/валюта/остаток, timestamps и freshness status, source/import provenance. Деньги в JSON — десятичные строки. Валютный фильтр исключает товары другой валюты; конвертации нет. Нулевой результат, несколько кандидатов и недоступный движок различаются. API ошибки: 403/404 по текущим access rules, 409 revision/состояние, 413 размер, 422 mapping/формат, 429 лимит, 503 search unavailable. Bulk indexing credential наружу не выдаётся.

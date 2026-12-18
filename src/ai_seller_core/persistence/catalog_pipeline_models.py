@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -146,6 +147,21 @@ class CatalogSettings(ProjectRow, Base):
     active_generation_id: Mapped[str | None] = mapped_column(String(36))
     price_ttl_seconds: Mapped[int | None] = mapped_column(Integer)
     stock_ttl_seconds: Mapped[int | None] = mapped_column(Integer)
+
+
+class CatalogSearchRateLimit(Base):
+    """One bounded keyword-search counter per authenticated user/project."""
+
+    __tablename__ = "catalog_search_rate_limits"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
+        CheckConstraint("request_count BETWEEN 1 AND 60", name="ck_catalog_search_rate_count"),
+    )
+    project_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    request_count: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class CatalogUploadSession(ProjectRow, Base):

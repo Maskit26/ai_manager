@@ -18,7 +18,9 @@ class _Audit:
 
 
 def test_knowledge_search_is_registered_in_default_tool_registry() -> None:
-    available = DEFAULT_TOOL_REGISTRY.available_tools(project_id="project-1")
+    available = DEFAULT_TOOL_REGISTRY.available_tools(
+        project_id="project-1", allowed_names=["knowledge.search"]
+    )
     assert [item["function"]["name"] for item in available] == ["knowledge.search"]
 
 
@@ -54,11 +56,16 @@ async def test_knowledge_search_uses_active_generation_billed_embedding_and_scop
             content="Price is 100",
         )
     ]
+
     def session_factory():
         return _Session(chunks)
+
     generation = SimpleNamespace(
-        id="generation-1", model_id="embed-current", model_version=1,
-        dimension=2, status="active",
+        id="generation-1",
+        model_id="embed-current",
+        model_version=1,
+        dimension=2,
+        status="active",
     )
     monkeypatch.setattr(
         knowledge_search,
@@ -167,9 +174,11 @@ async def test_knowledge_search_ignores_non_active_generation(monkeypatch) -> No
     monkeypatch.setattr(
         knowledge_search,
         "get_active_knowledge_generation",
-        AsyncMock(return_value=SimpleNamespace(
-            id="generation-building", model_id="embed-current", status="building"
-        )),
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id="generation-building", model_id="embed-current", status="building"
+            )
+        ),
     )
     billed = AsyncMock()
     monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)

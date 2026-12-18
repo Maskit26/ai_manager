@@ -1,21 +1,26 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Security
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from ai_seller_core.api.dependencies import DatabaseSession, DialogReader
+from ai_seller_core.api.auth import get_current_principal
+from ai_seller_core.api.dependencies import DatabaseSession
 from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
 from ai_seller_core.api.v1.test_chats import AgentTestChatApiError
+from ai_seller_core.catalog.responses import ProductSearchRead
 from ai_seller_core.persistence.access_policy import (
     AccountRole,
+    Principal,
     ProjectPermission,
     can_access_project,
+    require_scopes,
 )
 from ai_seller_core.persistence.authorization_service import (
     has_assigned_dialog_access,
+    require_catalog_read_access,
     require_project_access,
     require_project_belongs_to_account,
 )
@@ -23,6 +28,7 @@ from ai_seller_core.persistence.membership_service import has_active_project_ope
 from ai_seller_core.persistence.models import BackgroundJob, OutboxMessage
 
 router = APIRouter(prefix="/operations", tags=["operations"], responses=COMMON_ERROR_RESPONSES)
+OperationReader = Annotated[Principal, Security(get_current_principal)]
 
 
 def _operation_not_found() -> AgentTestChatApiError:
@@ -55,26 +61,30 @@ class OperationStatusRead(BaseModel):
     created_at: datetime
     updated_at: datetime
     error: OperationErrorRead | None = None
+    result: ProductSearchRead | None = None
 
 
 @router.get(
     "/{operation_id}",
     response_model=OperationStatusRead,
+    response_model_exclude_unset=True,
     summary="Получить статус асинхронной операции",
     description=(
         "Возвращает статус фоновой операции по `operation_id` (UUID). Требуется "
-        "Bearer JWT со scope `dialogs:read`: владелец или администратор видит "
+        "Bearer JWT: для поиска каталога применяется доступ чтения каталога, "
+        "для остальных операций — scope `dialogs:read`. Владелец или администратор видит "
         "операции доступных ему проектов, оператор — только доставки из "
         "назначенных диалогов или собственные доставки завершения эскалации. "
         "Ответ HTTP 200 содержит `operation_id`, `status` (`queued`, "
         "`processing`, `succeeded` или `failed`), `created_at`, `updated_at` "
-        "и `error` при неудаче. Если операция отсутствует или недоступна, "
+        "и `error` при неудаче. Для завершённого поиска result содержит проверенные карточки "
+        "товаров; вектор запроса не раскрывается. Если операция отсутствует или недоступна, "
         "возвращается 404."
     ),
 )
 async def get_operation_status(
     operation_id: UUID,
-    principal: DialogReader,
+    principal: OperationReader,
     session: DatabaseSession,
 ) -> OperationStatusRead:
     async with session.begin():
@@ -83,7 +93,18 @@ async def get_operation_status(
         )
         if job is None:
             raise _operation_not_found()
-        if can_access_project(principal.role, ProjectPermission.READ):
+        if job.kind == "catalog_search_query":
+            await require_catalog_read_access(session, principal, job.project_id)
+            if (
+                principal.role == AccountRole.OPERATOR
+                and job.payload.get("requested_by") != principal.user_id
+            ):
+                raise _operation_not_found()
+        else:
+            require_scopes(principal, {"dialogs:read"})
+        if job.kind == "catalog_search_query":
+            pass
+        elif can_access_project(principal.role, ProjectPermission.READ):
             await require_project_access(
                 session,
                 principal,
@@ -116,14 +137,13 @@ async def get_operation_status(
                 session_id=outbox_message.session_id,
                 user_id=principal.user_id,
             )
-            requested_by_operator = (
-                payload.get("requested_by_user_id") == principal.user_id
-                and await has_active_project_operator_access(
-                    session,
-                    account_id=principal.account_id,
-                    project_id=outbox_message.project_id,
-                    user_id=principal.user_id,
-                )
+            requested_by_operator = payload.get(
+                "requested_by_user_id"
+            ) == principal.user_id and await has_active_project_operator_access(
+                session,
+                account_id=principal.account_id,
+                project_id=outbox_message.project_id,
+                user_id=principal.user_id,
             )
             if not has_dialog_access and not requested_by_operator:
                 raise _operation_not_found()
@@ -148,10 +168,24 @@ async def get_operation_status(
             if public_status == "failed"
             else None
         )
+        result = None
+        if job.kind == "catalog_search_query":
+            from ai_seller_core.jobs.catalog_search import operation_search_result
+
+            result = await operation_search_result(session, job)
+            if result is not None and result["outcome"] == "unavailable":
+                public_status = "failed"
+                error = OperationErrorRead(
+                    code=result["error_code"] or "search_unavailable",
+                    message="Поиск недоступен. Повторите запрос позже.",
+                )
+            elif public_status == "failed":
+                error = OperationErrorRead(code="search_unavailable", message="Поиск недоступен.")
         return OperationStatusRead(
             operation_id=UUID(job.id),
             status=public_status,
             created_at=job.created_at,
             updated_at=job.updated_at,
             error=error,
+            **({"result": result} if job.kind == "catalog_search_query" else {}),
         )

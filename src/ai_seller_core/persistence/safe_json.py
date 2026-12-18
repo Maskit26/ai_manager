@@ -58,20 +58,58 @@ def _is_sensitive_key(key: str) -> bool:
     )
 
 
-def redact_sensitive_data(value: Any, *, mask_personal_data: bool = False) -> Any:
+def redact_sensitive_data(
+    value: Any,
+    *,
+    mask_personal_data: bool = False,
+    preserve_commercial_numbers: bool = False,
+    _path: tuple = (),
+) -> Any:
     if isinstance(value, Mapping):
+        # Only backend card fields qualify. A supplier's attributes.price must not
+        # bypass phone masking by borrowing a commercial field name.
+        commercial_context = _path in ((), ("content",)) or (
+            len(_path) >= 2
+            and _path[-2] == "products"
+            and isinstance(_path[-1], int)
+            and _path[:-2] in ((), ("content",))
+        )
         return {
             str(key): (
                 "[REDACTED]"
                 if _is_sensitive_key(str(key))
                 or (mask_personal_data and str(key).casefold().replace("_", "-") in _PERSONAL_KEYS)
-                else redact_sensitive_data(item, mask_personal_data=mask_personal_data)
+                else item
+                if preserve_commercial_numbers
+                and commercial_context
+                and str(key)
+                in {
+                    "price",
+                    "old_price",
+                    "stock",
+                    "min_order_quantity",
+                    "package_multiple",
+                }
+                and isinstance(item, str)
+                and re.fullmatch(r"[0-9]+(?:\.[0-9]{1,4})?", item)
+                else redact_sensitive_data(
+                    item,
+                    mask_personal_data=mask_personal_data,
+                    preserve_commercial_numbers=preserve_commercial_numbers,
+                    _path=(*_path, str(key)),
+                )
             )
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
         return [
-            redact_sensitive_data(item, mask_personal_data=mask_personal_data) for item in value
+            redact_sensitive_data(
+                item,
+                mask_personal_data=mask_personal_data,
+                preserve_commercial_numbers=preserve_commercial_numbers,
+                _path=(*_path, index),
+            )
+            for index, item in enumerate(value)
         ]
     if isinstance(value, str):
         value = _SECRET_ASSIGNMENT.sub(r"\1\2[REDACTED]", value)

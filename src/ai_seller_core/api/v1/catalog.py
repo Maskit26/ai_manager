@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import re
 import time
 from pathlib import Path
@@ -10,7 +11,9 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request, Response, Security
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.dependencies import (
@@ -27,6 +30,9 @@ from ai_seller_core.catalog.responses import (
     OperationRead,
     PartRead,
     PreviewRead,
+    ProductKeywordSearchRead,
+    ProductListRead,
+    ProductRead,
     SourceRead,
     UploadRead,
 )
@@ -35,11 +41,14 @@ from ai_seller_core.catalog.schemas import (
     ImportCreate,
     ImportStart,
     MappingUpdate,
+    ProductFilters,
+    ProductSearchRequest,
     SourceUpdate,
     UploadCreate,
 )
 from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
 from ai_seller_core.core.config import get_settings
+from ai_seller_core.persistence import catalog_search
 from ai_seller_core.persistence import catalog_upload_service as service
 from ai_seller_core.persistence import catalog_validation as validation
 from ai_seller_core.persistence.access_policy import Principal
@@ -50,6 +59,7 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogUploadSession,
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
+from ai_seller_core.persistence.search_index import SearchIndexOperationError
 
 CatalogReader = Annotated[Principal, Security(get_current_principal)]
 
@@ -87,6 +97,201 @@ async def mutate(session, principal, project_id, key, operation, data, action):
 def operation_id(project_id, operation):
     # api_idempotency_records.operation is VARCHAR(80); paths contain multiple UUIDs.
     return "catalog:" + hashlib.sha256(f"{project_id}:{operation}".encode()).hexdigest()
+
+
+def read_filters(request, *, category, currency, price_min, price_max, in_stock, attributes):
+    allowed = {
+        "category",
+        "currency",
+        "price_min",
+        "price_max",
+        "in_stock",
+        "attributes",
+        "limit",
+        "cursor",
+        "sku",
+        "status",
+        "parent_product_id",
+        "q",
+        "top_k",
+    }
+    allowed -= (
+        {"sku", "status", "parent_product_id", "top_k"}
+        if request.url.path.endswith("/search")
+        else {"q", "top_k"}
+    )
+    if set(request.query_params) - allowed:
+        raise service.CatalogUploadError(422, "unknown_search_parameter")
+    try:
+        values = json.loads(attributes) if attributes else {}
+        return ProductFilters(
+            category=category,
+            currency=currency,
+            price_min=price_min,
+            price_max=price_max,
+            in_stock=in_stock,
+            attributes=values,
+        )
+    except (ValueError, ValidationError):
+        raise service.CatalogUploadError(422, "invalid_product_filters") from None
+
+
+@router.get(
+    "/products",
+    response_model=ProductListRead,
+    summary="Получить список товаров каталога",
+    description=(
+        "Читает актуальный источник из PostgreSQL с точными фильтрами "
+        "и проектным cursor. Платных вызовов нет."
+    ),
+)
+async def products_list(
+    project_id: UUID,
+    request: Request,
+    principal: CatalogReader,
+    session: DatabaseSession,
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=1024),
+    sku: str | None = Query(default=None, max_length=255),
+    status: str = Query(default="active", pattern="^(active|inactive|all)$"),
+    parent_product_id: UUID | None = None,
+    category: str | None = Query(default=None, max_length=255),
+    currency: str | None = None,
+    price_min: str | None = None,
+    price_max: str | None = None,
+    in_stock: bool | None = None,
+    attributes: str | None = Query(default=None, max_length=4096),
+):
+    filters = read_filters(
+        request,
+        category=category,
+        currency=currency,
+        price_min=price_min,
+        price_max=price_max,
+        in_stock=in_stock,
+        attributes=attributes,
+    )
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        return await catalog_search.list_products(
+            session,
+            str(project_id),
+            filters,
+            limit=limit,
+            cursor=cursor,
+            sku=sku,
+            status=status,
+            parent_product_id=str(parent_product_id) if parent_product_id else None,
+            config=config(request),
+        )
+
+
+@router.get(
+    "/products/{product_id}",
+    response_model=ProductRead,
+    summary="Получить карточку товара",
+    description=(
+        "Возвращает товар доступного проекта из PostgreSQL, варианты "
+        "и свежесть коммерческих данных."
+    ),
+)
+async def product_detail(
+    project_id: UUID, product_id: UUID, principal: CatalogReader, session: DatabaseSession
+):
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        product = await catalog_search.get_product(session, str(project_id), str(product_id))
+        if product is None:
+            raise service.CatalogUploadError(404, "product_not_found")
+        return product
+
+
+@router.get(
+    "/search",
+    response_model=ProductKeywordSearchRead,
+    summary="Найти товары по артикулу или тексту",
+    description=(
+        "Бесплатный поиск: сначала точный SKU в PostgreSQL, затем текстовый поиск "
+        "Meilisearch. Кандидаты проверяются в БД."
+    ),
+)
+async def keyword_search(
+    project_id: UUID,
+    request: Request,
+    principal: CatalogReader,
+    session: DatabaseSession,
+    q: str = Query(min_length=1, max_length=4000),
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=1024),
+    category: str | None = None,
+    currency: str | None = None,
+    price_min: str | None = None,
+    price_max: str | None = None,
+    in_stock: bool | None = None,
+    attributes: str | None = Query(default=None, max_length=4096),
+):
+    if not q.strip():
+        raise service.CatalogUploadError(422, "empty_search_query")
+    filters = read_filters(
+        request,
+        category=category,
+        currency=currency,
+        price_min=price_min,
+        price_max=price_max,
+        in_stock=in_stock,
+        attributes=attributes,
+    )
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        await catalog_search.admit_keyword_search(session, str(project_id), principal.user_id)
+    factory = async_sessionmaker(session.bind, expire_on_commit=False)
+    try:
+        return await catalog_search.search_products(
+            factory,
+            getattr(request.app.state, "search_index", None),
+            str(project_id),
+            q,
+            filters,
+            top_k=limit,
+            cursor=cursor,
+            paginate=True,
+            config=config(request),
+        )
+    except SearchIndexOperationError:
+        raise service.CatalogUploadError(503, "search_unavailable") from None
+
+
+@router.post(
+    "/search",
+    response_model=OperationRead,
+    status_code=202,
+    summary="Запустить поиск товаров по смыслу",
+    description=(
+        "Создаёт идемпотентную semantic/hybrid операцию с проверкой лимита и прав "
+        "на платный вызов. Результат — через GET /operations/{id}."
+    ),
+)
+async def paid_search(
+    project_id: UUID,
+    body: ProductSearchRequest,
+    request: Request,
+    principal: CatalogReader,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+):
+    from ai_seller_core.jobs.catalog_search import request_search
+
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        return await request_search(
+            session,
+            principal,
+            str(project_id),
+            body,
+            idempotency_key,
+            config(request),
+            getattr(request.app.state, "search_index", None),
+        )
 
 
 @router.get(

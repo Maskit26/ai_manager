@@ -38,22 +38,20 @@ def build_knowledge_search_executor(
     *,
     session_factory: async_sessionmaker[AsyncSession],
     embedding_provider_factory: Callable[[str], EmbeddingProvider],
-    search_index: ProjectSearchIndex,
+    search_index: ProjectSearchIndex | None,
     registry: ToolRegistry | None = None,
 ) -> RegisteredToolExecutor:
     selected_registry = registry or ToolRegistry()
 
-    async def search(
-        context: ToolContext, arguments: dict[str, object]
-    ) -> dict[str, object]:
+    async def search(context: ToolContext, arguments: dict[str, object]) -> dict[str, object]:
+        if search_index is None:
+            return {"chunks": [], "outcome": "unavailable", "error_code": "search_unavailable"}
         query = arguments["query"]
         top_k = arguments["top_k"]
         if not isinstance(query, str) or not isinstance(top_k, int):
             raise ToolExecutionError("Invalid knowledge search arguments")
         async with session_factory() as session, session.begin():
-            settings = await get_active_knowledge_settings(
-                session, project_id=context.project_id
-            )
+            settings = await get_active_knowledge_settings(session, project_id=context.project_id)
             if settings is None or settings.active_generation_id is None:
                 return {"chunks": []}
             generation = await get_active_knowledge_generation(
@@ -68,9 +66,7 @@ def build_knowledge_search_executor(
             model_version = generation.model_version
             dimension = generation.dimension
 
-        call_key = hashlib.sha256(
-            f"{context.session_id}:{context.call_id}".encode()
-        ).hexdigest()
+        call_key = hashlib.sha256(f"{context.session_id}:{context.call_id}".encode()).hexdigest()
         provider = embedding_provider_factory(model_id)
         billed = await run_billed_embedding_call(
             session_factory,
@@ -103,15 +99,21 @@ def build_knowledge_search_executor(
             chunks = (
                 await session.scalars(
                     select(KbChunk)
-                    .join(KbDocument, (
-                        (KbDocument.project_id == KbChunk.project_id)
-                        & (KbDocument.id == KbChunk.document_id)
-                    ))
+                    .join(
+                        KbDocument,
+                        (
+                            (KbDocument.project_id == KbChunk.project_id)
+                            & (KbDocument.id == KbChunk.document_id)
+                        ),
+                    )
                     .join(Project, Project.id == KbChunk.project_id)
-                    .join(KnowledgeGeneration, (
-                        (KnowledgeGeneration.project_id == KbChunk.project_id)
-                        & (KnowledgeGeneration.id == KbChunk.generation_id)
-                    ))
+                    .join(
+                        KnowledgeGeneration,
+                        (
+                            (KnowledgeGeneration.project_id == KbChunk.project_id)
+                            & (KnowledgeGeneration.id == KbChunk.generation_id)
+                        ),
+                    )
                     .where(
                         KbChunk.project_id == context.project_id,
                         KbChunk.generation_id == generation_id,
@@ -148,6 +150,14 @@ def build_knowledge_search_executor(
         max_result_bytes=32_768,
     )
     selected_registry.register(definition)
+    from ai_seller_core.dialog.catalog_tools import register_catalog_tools
+
+    register_catalog_tools(
+        selected_registry,
+        session_factory=session_factory,
+        embedding_provider_factory=embedding_provider_factory,
+        search_index=search_index,
+    )
     return RegisteredToolExecutor(
         selected_registry,
         audit_sink=DatabaseToolAuditSink(session_factory),

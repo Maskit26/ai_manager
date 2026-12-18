@@ -8,10 +8,12 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.runtime import ToolCall
 from ai_seller_core.persistence.application_models import ToolExecution
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 
 class ToolExecutionError(RuntimeError):
@@ -160,14 +162,54 @@ class DatabaseToolAuditSink:
 
     async def persist(self, record: ToolAuditRecord) -> None:
         async with self._session_factory() as session, session.begin():
+            from ai_seller_core.persistence.models import (
+                AgentTestSession,
+                AuditLog,
+                DialogSession,
+                Project,
+            )
+
+            dialog = await session.scalar(
+                select(DialogSession.id).where(
+                    DialogSession.project_id == record.project_id,
+                    DialogSession.id == record.session_id,
+                )
+            )
+            if dialog is None:
+                test = await session.scalar(
+                    select(AgentTestSession.id).where(
+                        AgentTestSession.project_id == record.project_id,
+                        AgentTestSession.id == record.session_id,
+                    )
+                )
+                project = await session.get(Project, record.project_id)
+                if project is not None:
+                    session.add(
+                        AuditLog(
+                            account_id=project.account_id,
+                            project_id=project.id,
+                            system_actor="tool_runtime",
+                            action="tool.runtime.executed",
+                            entity_type="agent_test_session" if test else "invalid_tool_scope",
+                            entity_id=record.session_id[:100],
+                            diff={
+                                "tool_name": record.tool_name[:128],
+                                "status": record.status,
+                                "error_code": record.error_code or "",
+                            },
+                        )
+                    )
+                return
             session.add(
                 ToolExecution(
                     project_id=record.project_id,
                     session_id=record.session_id,
                     tool_name=record.tool_name,
                     status=record.status,
-                    arguments=record.arguments,
-                    result=record.result,
+                    arguments=redact_sensitive_data(record.arguments, mask_personal_data=True),
+                    result=redact_sensitive_data(
+                        record.result, mask_personal_data=True, preserve_commercial_numbers=True
+                    ),
                     error_code=record.error_code,
                     started_at=record.started_at,
                     completed_at=record.completed_at,

@@ -655,6 +655,57 @@ class MeilisearchIndex:
         spaces = await self._request("GET", f"indexes/{self.products}/settings/embedders")
         return {name for name, config in spaces.items() if config.get("source") == "userProvided"}
 
+    async def search_catalog_documents(self, *, project_id, generation_id, query, filters,
+                                       vector=None, mode="keyword", model_id=None,
+                                       model_version=None, limit=10, offset=0):
+        if mode not in {"keyword", "semantic", "hybrid"} or not 1 <= limit <= 100:
+            raise ValueError("Invalid catalog search mode or limit")
+        if not 0 <= offset < 1000 or offset + limit > 1000:
+            raise ValueError("Catalog ranked window is limited to 1000 candidates")
+        clauses = [_scope(project_id, generation_id, "product"), "active = true"]
+        for key in ("category", "currency", "in_stock"):
+            if filters.get(key) is not None:
+                clauses.append(f"{key} = {json.dumps(filters[key], ensure_ascii=False)}")
+        # Float projection only narrows candidates; exact Decimal bounds are rechecked in SQL.
+        for key, operator, direction in (("price_min", ">=", -math.inf),
+                                         ("price_max", "<=", math.inf)):
+            if filters.get(key) is not None:
+                value = math.nextafter(float(filters[key]), direction)
+                clauses.append(f"price {operator} {json.dumps(value)}")
+        for key, value in filters.get("attributes", {}).items():
+            if key not in self.settings.meilisearch_filterable_product_attributes:
+                raise ValueError("Product attribute filter is not allowed")
+            clauses.append(f"attributes.{key} = {json.dumps(value, ensure_ascii=False)}")
+        body = {"q": query, "filter": " AND ".join(clauses), "limit": limit, "offset": offset,
+                "showRankingScore": True,
+                "attributesToRetrieve": [
+                    "id", "product_id", "project_id", "generation_id", "object_type"]}
+        if mode != "keyword":
+            vector = _vector(vector)
+            body["vector"] = vector
+            body["hybrid"] = {"embedder": embedding_space(model_id, model_version, len(vector)),
+                              "semanticRatio": 1 if mode == "semantic" else 0.5}
+        result = await self._request(
+            "POST", f"indexes/{self.products}/search", search=True, body=body)
+        try:
+            hits = result["hits"]
+            if not isinstance(hits, list) or len(hits) > limit:
+                raise ValueError
+            output = []
+            for hit in hits:
+                if (hit["project_id"] != project_id or hit["generation_id"] != generation_id
+                    or hit["object_type"] != "product"
+                    or hit["id"] != scoped_document_id(
+                        project_id, generation_id, hit["product_id"])):
+                    raise ValueError
+                score = float(hit["_rankingScore"])
+                if not math.isfinite(score) or not 0 <= score <= 1:
+                    raise ValueError
+                output.append((hit["product_id"], score))
+            return output
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise SearchIndexOperationError("Invalid scoped catalog search response") from None
+
     async def catalog_fingerprint(self, *, project_id, generation_id):
         """Exhaustive documents API, independent of the ranked search window."""
         count, checksum, offset = 0, 0, 0

@@ -1,6 +1,7 @@
 """Typed public responses; private storage identifiers are deliberately absent."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -10,6 +11,62 @@ from ai_seller_core.catalog.schemas import FileManifest
 
 class ReadDTO(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class FreshnessRead(ReadDTO):
+    state: Literal["unknown", "source_current", "expired"]
+    confirmed_at: datetime | None
+    source_as_of: datetime | None
+    source_valid_until: datetime | None
+    expires_at: datetime | None
+    import_id: str | None
+
+
+class ProductRead(ReadDTO):
+    id: str
+    external_id: str
+    sku: str | None
+    name: str
+    description: str | None
+    brand: str | None
+    category: str | None
+    attributes: dict
+    price: str | None
+    old_price: str | None
+    stock: str | None
+    currency: str | None
+    in_stock: bool | None
+    images: list[str]
+    url: str | None
+    parent_product_id: str | None
+    min_order_quantity: str | None
+    unit: str | None
+    package_multiple: str | None
+    status: str
+    version: int
+    source_id: str
+    last_seen_import_id: str | None
+    freshness: dict[str, FreshnessRead]
+    authoritative_fields: list[str]
+    variants: list[dict[str, str | None]]
+
+
+class ProductListRead(ReadDTO):
+    items: list[ProductRead]
+    next_cursor: str | None
+
+
+class ProductSearchRead(ReadDTO):
+    products: list[ProductRead]
+    outcome: Literal["found", "not_found", "ambiguous", "unavailable"]
+    authoritative_fields: list[str]
+    as_of: datetime
+    generation_id: str | None
+    error_code: str | None
+
+
+class ProductKeywordSearchRead(ProductSearchRead):
+    next_cursor: str | None
 
 
 class SourceRead(ReadDTO):

@@ -29,6 +29,40 @@ def _provider(handler, *, api_key: SecretStr | None = None, **kwargs):
 
 
 @pytest.mark.anyio
+async def test_catalog_tool_prices_survive_transport_redaction():
+    def handler(request):
+        body = json.loads(request.content)
+        content = json.loads(body["messages"][0]["content"])
+        assert content["price"] == "12345.6789"
+        assert content["confirmed_at"] == "2026-12-18T09:08:23.123456+00:00"
+        assert "999" not in content["description"]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+            },
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        await provider.generate(
+            messages=[
+                {
+                    "role": "tool",
+                    "tool_call_id": "catalog",
+                    "content": {
+                        "price": "12345.6789",
+                        "confirmed_at": "2026-12-18T09:08:23.123456+00:00",
+                        "description": "Позвоните +7 (999) 123-45-67",
+                    },
+                }
+            ],
+            tools=[],
+        )
+
+
+@pytest.mark.anyio
 async def test_list_models_uses_bearer_auth_and_normalizes_models():
     def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "https://llm.example/v1/models"
@@ -287,9 +321,7 @@ async def test_count_request_reports_unexpected_json_type() -> None:
 
 @pytest.mark.anyio
 async def test_count_request_rejects_non_gigachat_host() -> None:
-    provider, client = _provider(
-        lambda request: pytest.fail(f"Unexpected request: {request.url}")
-    )
+    provider, client = _provider(lambda request: pytest.fail(f"Unexpected request: {request.url}"))
     async with client:
         with pytest.raises(
             LLMProviderCallError,

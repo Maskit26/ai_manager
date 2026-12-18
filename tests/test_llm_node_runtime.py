@@ -29,6 +29,46 @@ from ai_seller_core.scenarios.config import (
 )
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("batches,executed", [([17], 0), ([9, 8], 9)])
+async def test_tool_call_budget_rejects_batch_before_execution(batches, executed):
+    class Tools:
+        calls = 0
+
+        def available_tools(self, **kwargs):
+            return []
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return {"ok": True}
+
+    class Provider:
+        round = 0
+
+        async def generate(self, **kwargs):
+            count = batches[self.round]
+            self.round += 1
+            return ModelTurn(
+                text=None,
+                tool_calls=tuple(ToolCall("lookup", {}, f"{self.round}-{i}") for i in range(count)),
+            )
+
+    tools = Tools()
+    executor = ProviderLLMNodeExecutor(Provider(), tools=tools)
+    with pytest.raises(LLMNodeExecutionError, match="tool-call limit"):
+        await executor.execute(
+            node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
+            scenario_id="recommend",
+            project_id="project",
+            session_id="session",
+            message="Find products",
+            history=(),
+            variables={},
+            project_currency="RUB",
+        )
+    assert tools.calls == executed
+
+
 def _snapshot() -> dict:
     return {
         "response_settings": {"unmatched_action": "handoff_to_operator"},

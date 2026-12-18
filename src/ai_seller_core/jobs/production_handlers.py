@@ -13,6 +13,7 @@ from ai_seller_core.jobs.agent_test_chat_handler import (
     build_agent_test_chat_handler,
 )
 from ai_seller_core.jobs.catalog_indexing import build_catalog_indexing_handlers
+from ai_seller_core.jobs.catalog_search import build_catalog_search_handler
 from ai_seller_core.jobs.delivery import ChannelSenderRegistry, build_outbox_delivery_handler
 from ai_seller_core.jobs.development_handlers import (
     ApiEventDecoder,
@@ -40,9 +41,7 @@ def build_production_handlers(
     max_api_client: httpx.AsyncClient,
     session_factory: async_sessionmaker[AsyncSession],
     llm_node_executor: LLMNodeExecutor | None = None,
-    llm_node_executor_factory: Callable[
-        [dict[str, object]], LLMNodeExecutor
-    ] | None = None,
+    llm_node_executor_factory: Callable[[dict[str, object]], LLMNodeExecutor] | None = None,
     embedding_provider_factory: Callable[[str], EmbeddingProvider] | None = None,
     knowledge_search_index: ProjectSearchIndex | None = None,
 ) -> dict[str, JobHandler]:
@@ -76,6 +75,11 @@ def build_production_handlers(
         )
 
     return {
+        "catalog_search_query": build_catalog_search_handler(
+            session_factory=session_factory,
+            embedding_provider_factory=embedding_provider_factory,
+            search_index=knowledge_search_index,
+        ),
         **build_catalog_indexing_handlers(
             session_factory=session_factory,
             embedding_provider_factory=embedding_provider_factory,
@@ -147,8 +151,7 @@ def _release_requires_semantic_embeddings(release_snapshot: dict[str, object]) -
             if not isinstance(conditions, list):
                 continue
             if any(
-                isinstance(condition, dict)
-                and condition.get("match_type") == "semantic"
+                isinstance(condition, dict) and condition.get("match_type") == "semantic"
                 for condition in conditions
             ):
                 return True

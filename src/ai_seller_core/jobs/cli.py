@@ -26,6 +26,7 @@ BACKGROUND_QUEUES = (
     "catalog_sync",
     "catalog_reindex",
     "knowledge_reindex",
+    "catalog_search",
 )
 
 
@@ -84,7 +85,6 @@ def build_handlers(
         session_factory if settings.app_env not in {"local", "development", "test"} else None
     )
     circuit_breakers: dict[str, CircuitBreaker] = {}
-    knowledge_search_executor_factory = None
 
     def _llm_node_executor_factory(
         release_snapshot: dict[str, object],
@@ -173,15 +173,14 @@ def build_handlers(
             timeout_seconds=settings.llm_timeout_seconds,
         )
 
-    if knowledge_search_index is not None:
+    def knowledge_search_executor_factory():
         from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
 
-        def knowledge_search_executor_factory():
-            return build_knowledge_search_executor(
-                session_factory=session_factory,
-                embedding_provider_factory=_embedding_provider_factory,
-                search_index=knowledge_search_index,
-            )
+        return build_knowledge_search_executor(
+            session_factory=session_factory,
+            embedding_provider_factory=_embedding_provider_factory,
+            search_index=knowledge_search_index,
+        )
 
     if settings.app_env in {"local", "development", "test"}:
         from ai_seller_core.jobs.development_handlers import (

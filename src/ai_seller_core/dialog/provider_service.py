@@ -53,13 +53,7 @@ async def prepare_llm_call(
     async with session_factory() as db:
         statement = select(LlmModel).where(LlmModel.model_id == model_id)
         if price_version is None:
-            models = list(
-                (
-                    await db.scalars(
-                        statement.where(LlmModel.is_active.is_(True))
-                    )
-                ).all()
-            )
+            models = list((await db.scalars(statement.where(LlmModel.is_active.is_(True)))).all())
             if len(models) > 1:
                 raise PricingConfigurationError(
                     f"Model {model_id!r} has more than one active price version"
@@ -69,9 +63,7 @@ async def prepare_llm_call(
             model = await db.scalar(statement.where(LlmModel.version == price_version))
     if model is None:
         if price_version is None:
-            raise PricingConfigurationError(
-                f"Model {model_id!r} has no active price version"
-            )
+            raise PricingConfigurationError(f"Model {model_id!r} has no active price version")
         raise PricingConfigurationError(
             f"Price version {model_id!r} v{price_version} does not exist"
         )
@@ -235,11 +227,7 @@ async def prepare_embedding_call(
         statement = select(LlmModel).where(LlmModel.model_id == model_id)
         if price_version is None:
             models = list(
-                (
-                    await session.scalars(
-                        statement.where(LlmModel.is_active.is_(True))
-                    )
-                ).all()
+                (await session.scalars(statement.where(LlmModel.is_active.is_(True)))).all()
             )
             if len(models) > 1:
                 raise PricingConfigurationError(
@@ -348,7 +336,11 @@ def _redact_provider_messages(
 ) -> list[dict[str, object]]:
     safe_messages: list[dict[str, object]] = []
     for message in messages:
-        safe_message = redact_sensitive_data(message, mask_personal_data=True)
+        safe_message = redact_sensitive_data(
+            message,
+            mask_personal_data=True,
+            preserve_commercial_numbers=message.get("role") == "tool",
+        )
         if not isinstance(safe_message, dict):
             raise ProviderConfigurationError("Provider message must be an object")
         safe_messages.append(safe_message)

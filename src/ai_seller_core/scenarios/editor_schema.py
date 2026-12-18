@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ai_seller_core.dialog import catalog_tools as _catalog_tools  # noqa: F401
 from ai_seller_core.dialog import knowledge_search as _knowledge_search  # noqa: F401
 from ai_seller_core.dialog.tool_executor import DEFAULT_TOOL_REGISTRY, ToolRegistry
 from ai_seller_core.scenarios.config import ScenarioGraph

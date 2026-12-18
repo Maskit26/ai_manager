@@ -128,6 +128,9 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogIndexOperation as CatalogIndexOperation,
 )
 from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogSearchRateLimit as CatalogSearchRateLimit,
+)
+from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogSettings as CatalogSettings,
 )
 from ai_seller_core.persistence.catalog_pipeline_models import (
@@ -926,6 +929,7 @@ class BackgroundJob(Base):
             "priority",
         ),
         Index("ix_background_jobs_project", "project_id"),
+        Index("ix_background_jobs_project_kind_time", "project_id", "kind", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)

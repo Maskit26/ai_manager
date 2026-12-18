@@ -158,8 +158,7 @@ async def handle_request_validation_error(
 ) -> JSONResponse:
     errors = exc.errors()
     if request.url.path.endswith("/dialog-settings") and any(
-        error.get("loc", ()) and error["loc"][0] == "body"
-        for error in errors
+        error.get("loc", ()) and error["loc"][0] == "body" for error in errors
     ):
         return _error_response(
             request,
@@ -388,10 +387,7 @@ async def handle_agent_config_validation_error(
         status_code=422,
         code="invalid_agent_config",
         message=str(exc),
-        details=[
-            {"field": issue.field, "reason": issue.reason}
-            for issue in exc.details
-        ],
+        details=[{"field": issue.field, "reason": issue.reason} for issue in exc.details],
     )
 
 
@@ -472,5 +468,12 @@ async def handle_unexpected_error(request: Request, exc: Exception) -> JSONRespo
 
 
 async def handle_catalog_upload_error(request: Request, exc: CatalogUploadError) -> JSONResponse:
-    return _error_response(request, status_code=exc.status, code=exc.code,
-                           message="Не удалось выполнить операцию с загрузкой прайса.")
+    response = _error_response(
+        request,
+        status_code=exc.status,
+        code=exc.code,
+        message="Не удалось выполнить операцию с каталогом.",
+    )
+    if exc.status == 429:
+        response.headers["Retry-After"] = "60"
+    return response

@@ -26,6 +26,7 @@ from ai_seller_core.persistence.base import Base
 from ai_seller_core.persistence.safe_json import PrivacyRedactedJSONB, RedactedJSONB
 
 _AUDIT_DIFF_FIELDS_BY_ACTION = {
+    "tool.runtime.executed": {"tool_name", "status", "error_code"},
     "account.provisioned": {"owner_user_id"},
     "membership.added": {"user_id", "role"},
     "membership.role_changed": {"user_id", "from_role", "to_role"},

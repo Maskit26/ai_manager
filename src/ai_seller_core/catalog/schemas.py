@@ -2,6 +2,7 @@
 
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -149,3 +150,40 @@ class EmptyCommand(StrictDTO):
 
 class ImportStart(StrictDTO):
     confirm_empty_snapshot: bool = False
+
+
+class ProductFilters(StrictDTO):
+    category: str | None = Field(default=None, max_length=255)
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    price_min: str | None = Field(default=None, pattern=r"^(0|[1-9][0-9]{0,13})(\.[0-9]{1,4})?$")
+    price_max: str | None = Field(default=None, pattern=r"^(0|[1-9][0-9]{0,13})(\.[0-9]{1,4})?$")
+    in_stock: bool | None = None
+    attributes: dict[str, str] = Field(default_factory=dict, max_length=32)
+
+    @model_validator(mode="after")
+    def valid_filters(self):
+        if (self.price_min is not None or self.price_max is not None) and not self.currency:
+            raise ValueError("Currency is required with price bounds")
+        if self.price_min is not None and self.price_max is not None:
+            if Decimal(self.price_min) > Decimal(self.price_max):
+                raise ValueError("Price bounds are reversed")
+        if any(
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", key) or len(value) > 500
+            for key, value in self.attributes.items()
+        ):
+            raise ValueError("Invalid attribute filter")
+        return self
+
+
+class ProductSearchRequest(StrictDTO):
+    query: str = Field(min_length=1, max_length=4000)
+    mode: Literal["semantic", "hybrid"]
+    filters: ProductFilters = Field(default_factory=ProductFilters)
+    top_k: int = Field(default=5, ge=1, le=10)
+
+    @field_validator("query")
+    @classmethod
+    def nonblank_query(cls, value):
+        if not value.strip():
+            raise ValueError("Query must not be blank")
+        return value.strip()

@@ -163,9 +163,7 @@ class ProviderLLMNodeExecutor:
         self._session_factory = session_factory
         self._model_price_versions = dict(model_price_versions or {})
         self._legacy_unpinned_prices = legacy_unpinned_prices
-        self._model_settings = (
-            dict(model_settings) if model_settings is not None else None
-        )
+        self._model_settings = dict(model_settings) if model_settings is not None else None
 
     async def execute(
         self,
@@ -215,8 +213,7 @@ class ProviderLLMNodeExecutor:
             available_tools = []
         if tools_unavailable:
             logging.getLogger(__name__).warning(
-                "LLM node declares tools but no executor is configured; "
-                "continuing without tools",
+                "LLM node declares tools but no executor is configured; continuing without tools",
                 extra={
                     "scenario_id": scenario_id,
                     "node_id": node.id,
@@ -296,6 +293,7 @@ class ProviderLLMNodeExecutor:
                 else {"type": "json_object"}
             )
         call_usages: list[LLMUsage] = []
+        tool_call_count = 0
         for round_number in range(self._max_tool_rounds + 1):
             if self._session_factory is None:
                 if response_format is None:
@@ -391,6 +389,11 @@ class ProviderLLMNodeExecutor:
             )
             if not turn.tool_calls:
                 break
+            tool_call_count += len(turn.tool_calls)
+            if tool_call_count > 16:
+                raise LLMNodeExecutionError(
+                    "LLM node exceeded the tool-call limit", usage=aggregate_llm_usage(call_usages)
+                )
             if self._tools is None:
                 unavailable = _tools_unavailable_execution(
                     scenario_id=scenario_id,
@@ -432,6 +435,7 @@ class ProviderLLMNodeExecutor:
                 safe_result = redact_sensitive_data(
                     result,
                     mask_personal_data=True,
+                    preserve_commercial_numbers=True,
                 )
                 if not isinstance(safe_result, dict):
                     raise LLMNodeExecutionError("Tool result must be an object")
@@ -542,9 +546,7 @@ def parse_llm_node_execution(
         key for key in extracted_raw if key.casefold() in FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS
     )
     if commercial_keys:
-        raise LLMNodeExecutionError(
-            "LLM node response contains unsupported commercial extractions"
-        )
+        raise LLMNodeExecutionError("LLM node response contains unsupported commercial extractions")
     extracted = {
         key: _validate_extracted_value(value, declared_fields[key].type)
         for key, value in extracted_raw.items()

@@ -123,7 +123,15 @@ class OpenAICompatibleProvider:
     ) -> ModelTurn:
         if self._model_id is None:
             raise LLMProviderCallError("LLM model ID is not configured")
-        safe_messages = redact_sensitive_data(messages, mask_personal_data=True)
+        safe_messages = [
+            redact_sensitive_data(
+                message,
+                mask_personal_data=True,
+                preserve_commercial_numbers=isinstance(message, dict)
+                and message.get("role") == "tool",
+            )
+            for message in messages
+        ]
         safe_tools = redact_sensitive_data(tools, mask_personal_data=True)
         if not isinstance(safe_messages, list) or not all(
             isinstance(message, dict) for message in safe_messages
@@ -477,31 +485,21 @@ def _normalize_tool(tool: dict[str, object]) -> dict[str, object]:
 
 def _parse_completion(payload: Any) -> ModelTurn:
     if not isinstance(payload, Mapping):
-        raise LLMProviderAmbiguousError(
-            "LLM service returned an invalid completion response"
-        )
+        raise LLMProviderAmbiguousError("LLM service returned an invalid completion response")
 
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
-        raise LLMProviderAmbiguousError(
-            "LLM service response did not contain a completion choice"
-        )
+        raise LLMProviderAmbiguousError("LLM service response did not contain a completion choice")
     choice = choices[0]
     if not isinstance(choice, Mapping):
-        raise LLMProviderAmbiguousError(
-            "LLM service returned an invalid completion choice"
-        )
+        raise LLMProviderAmbiguousError("LLM service returned an invalid completion choice")
     message = choice.get("message")
     if not isinstance(message, Mapping):
-        raise LLMProviderAmbiguousError(
-            "LLM service returned an invalid completion message"
-        )
+        raise LLMProviderAmbiguousError("LLM service returned an invalid completion message")
 
     text = message.get("content")
     if text is not None and not isinstance(text, str):
-        raise LLMProviderAmbiguousError(
-            "LLM service returned non-text completion content"
-        )
+        raise LLMProviderAmbiguousError("LLM service returned non-text completion content")
 
     raw_tool_calls = message.get("tool_calls", [])
     if not isinstance(raw_tool_calls, list):
@@ -510,9 +508,7 @@ def _parse_completion(payload: Any) -> ModelTurn:
 
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
-        raise LLMProviderAmbiguousError(
-            "LLM service response did not include token usage"
-        )
+        raise LLMProviderAmbiguousError("LLM service response did not include token usage")
     input_tokens = _token_count(usage.get("prompt_tokens"), "prompt_tokens")
     output_tokens = _token_count(usage.get("completion_tokens"), "completion_tokens")
     return ModelTurn(
@@ -533,9 +529,7 @@ def _parse_tool_call(value: object) -> ToolCall:
     name = function.get("name")
     raw_arguments = function.get("arguments")
     if not isinstance(name, str) or not name:
-        raise LLMProviderAmbiguousError(
-            "LLM service returned a tool call without a function name"
-        )
+        raise LLMProviderAmbiguousError("LLM service returned a tool call without a function name")
 
     if isinstance(raw_arguments, str):
         try:
