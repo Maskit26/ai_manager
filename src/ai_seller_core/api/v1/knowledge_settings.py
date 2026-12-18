@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Header, HTTPException, Response, status
+from fastapi import APIRouter, Header, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -591,6 +591,12 @@ class CatalogReindexRead(CatalogGenerationStateRead):
     execution_available: bool
 
 
+class CatalogGenerationListRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[CatalogGenerationStateRead]
+    next_cursor: UUID | None
+
+
 @router.post(
     "/projects/{project_id}/agent/embedding-settings/reindex/estimate",
     response_model=EmbeddingEstimateRead,
@@ -684,13 +690,48 @@ async def _catalog_generation(session, project_id, generation_id, *, lock=False)
     job = await session.scalar(
         select(BackgroundJob).where(
             BackgroundJob.project_id == project_id,
-            BackgroundJob.kind == "reindex_catalog",
-            BackgroundJob.payload["generation_id"].astext == generation_id,
+            BackgroundJob.kind.in_(["reindex_catalog", "catalog_sync_revision"]),
+            (BackgroundJob.id == generation.executor_job_id)
+            if generation.executor_job_id
+            else (BackgroundJob.payload["generation_id"].astext == generation_id),
         )
     )
     if job is None:
-        raise RuntimeError("Catalog generation has no rebuild job")
+        raise HTTPException(503, detail={"code": "catalog_generation_progress_unavailable"})
     return generation, job
+
+
+@router.get(
+    "/projects/{project_id}/catalog/generations",
+    response_model=CatalogGenerationListRead,
+    summary="Получить список поколений каталога",
+    description=(
+        "Возвращает поколения только выбранного проекта с прогрессом и моделью. "
+        "Позволяет восстановить экран индексации после перезагрузки. "
+        "Подробности и ошибки — в карточке поколения."
+    ),
+)
+async def list_catalog_generations(
+    project_id: UUID,
+    principal: ProjectReader,
+    session: DatabaseSession,
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: UUID | None = None,
+) -> CatalogGenerationListRead:
+    async with session.begin():
+        await require_project_access(
+            session, principal, str(project_id), permission=ProjectPermission.READ
+        )
+        query = select(CatalogGeneration).where(CatalogGeneration.project_id == str(project_id))
+        if cursor:
+            query = query.where(CatalogGeneration.id > str(cursor))
+        rows = list(
+            (await session.scalars(query.order_by(CatalogGeneration.id).limit(limit + 1))).all()
+        )
+        return CatalogGenerationListRead(
+            items=[CatalogGenerationStateRead.model_validate(row) for row in rows[:limit]],
+            next_cursor=rows[limit - 1].id if len(rows) > limit else None,
+        )
 
 
 @router.get(

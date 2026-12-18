@@ -599,6 +599,10 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                         transport=ASGITransport(app=app), base_url="http://test"
                     ) as client:
                         detail = await client.get(base + "/products/" + p1)
+                        generations = await client.get(base + "/generations?limit=1")
+                        assert generations.status_code == 200
+                        assert generations.json()["items"][0]["id"] == generation
+                        assert generations.json()["next_cursor"] is None
                         assert detail.status_code == 200, detail.text
                         assert detail.json()["price"] == "100.0000"
                         assert detail.json()["variants"][0]["id"] == variant

@@ -23,6 +23,7 @@ from ai_seller_core.api.dependencies import (
 )
 from ai_seller_core.catalog.report import FIELDS, csv_line, error_csv_row
 from ai_seller_core.catalog.responses import (
+    CatalogSettingsRead,
     ImportErrorsRead,
     ImportListRead,
     ImportRead,
@@ -37,6 +38,7 @@ from ai_seller_core.catalog.responses import (
     UploadRead,
 )
 from ai_seller_core.catalog.schemas import (
+    CatalogSettingsUpdate,
     EmptyCommand,
     ImportCreate,
     ImportStart,
@@ -65,6 +67,15 @@ CatalogReader = Annotated[Principal, Security(get_current_principal)]
 
 router = APIRouter(prefix="/projects/{project_id}/catalog", tags=["catalog"])
 
+REVISION_RESPONSE = {
+    "headers": {
+        "ETag": {
+            "description": 'Текущая ревизия ресурса в кавычках, например "1". Передать в If-Match.',
+            "schema": {"type": "string"},
+        }
+    }
+}
+
 
 def config(request: Request):
     return getattr(request.app.state, "settings", None) or get_settings()
@@ -75,9 +86,71 @@ def storage(request: Request):
 
 
 def etag(response, data):
+    response.headers["Cache-Control"] = "no-store"
     if "revision" in data:
         response.headers["ETag"] = f'"{data["revision"]}"'
     return data
+
+
+@router.get(
+    "/settings",
+    response_model=CatalogSettingsRead,
+    responses={200: REVISION_RESPONSE},
+    summary="Получить настройки свежести каталога",
+    description=(
+        "Возвращает TTL цены и остатка, отдельную ревизию настроек, "
+        "активное поколение и разрешённые атрибуты фильтрации. Платных вызовов нет."
+    ),
+)
+async def read_catalog_settings(
+    project_id: UUID,
+    request: Request,
+    response: Response,
+    principal: CatalogReader,
+    session: DatabaseSession,
+):
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        return etag(
+            response, await service.catalog_settings_read(session, str(project_id), config(request))
+        )
+
+
+@router.patch(
+    "/settings",
+    response_model=CatalogSettingsRead,
+    responses={200: REVISION_RESPONSE},
+    summary="Изменить сроки свежести цены и остатка",
+    description=(
+        "Частично изменяет TTL: отсутствие поля сохраняет значение, null отключает срок. "
+        "Требует If-Match настроек каталога и Idempotency-Key. "
+        "Embedding-модель и поколения не меняются, векторы не пересчитываются."
+    ),
+)
+async def patch_catalog_settings(
+    project_id: UUID,
+    body: CatalogSettingsUpdate,
+    request: Request,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+):
+    expected = service.precondition(if_match)
+    async with session.begin():
+        data, _ = await mutate(
+            session,
+            principal,
+            project_id,
+            idempotency_key,
+            "settings",
+            body.model_dump(exclude_unset=True) | {"if_match": if_match},
+            lambda: service.update_catalog_settings(
+                session, str(project_id), body, expected, config(request)
+            ),
+        )
+        return etag(response, data)
 
 
 async def mutate(session, principal, project_id, key, operation, data, action):
@@ -324,6 +397,7 @@ async def limits(
 @router.get(
     "/source",
     response_model=SourceRead,
+    responses={200: REVISION_RESPONSE},
     summary="Получить настройки источника каталога",
     description="Возвращает выбранный источник, сопоставление колонок и его ревизию.",
 )
@@ -339,6 +413,7 @@ async def read_source(
 @router.put(
     "/source",
     response_model=SourceRead,
+    responses={200: REVISION_RESPONSE},
     summary="Настроить источник каталога",
     description="Сохраняет конфигурацию CSV/XLSX без переключения действующего каталога.",
 )
@@ -368,6 +443,7 @@ async def write_source(
 @router.post(
     "/imports",
     response_model=ImportRead,
+    responses={201: REVISION_RESPONSE},
     status_code=201,
     summary="Создать импорт прайса",
     description="Фиксирует режим и перечень файлов до загрузки. Разбор товаров не запускается.",
@@ -422,6 +498,7 @@ async def imports(
 @router.get(
     "/imports/{import_id}",
     response_model=ImportRead,
+    responses={200: REVISION_RESPONSE},
     summary="Получить состояние импорта каталога",
     description="Возвращает manifest, прогресс и ревизию импорта своего проекта.",
 )
@@ -442,6 +519,7 @@ async def read_import(
 @router.post(
     "/imports/{import_id}/uploads",
     response_model=UploadRead,
+    responses={201: REVISION_RESPONSE},
     status_code=201,
     summary="Создать сессию загрузки файла прайса",
     description="Резервирует файл из manifest и возвращает параметры загрузки частями.",
@@ -480,6 +558,7 @@ async def new_upload(
 @router.get(
     "/uploads/{upload_id}",
     response_model=UploadRead,
+    responses={200: REVISION_RESPONSE},
     summary="Получить состояние загрузки прайса",
     description="Возвращает принятые и недостающие номера частей для продолжения загрузки.",
 )
@@ -499,6 +578,14 @@ async def read_upload(
 @router.put(
     "/uploads/{upload_id}/parts/{part_number}",
     response_model=PartRead,
+    responses={
+        201: REVISION_RESPONSE,
+        200: {
+            "model": PartRead,
+            "description": "Идентичная часть уже принята, повторная запись не выполняется.",
+            **REVISION_RESPONSE,
+        },
+    },
     status_code=201,
     summary="Загрузить часть файла прайса",
     description=(
@@ -659,6 +746,7 @@ async def finish_upload(
 @router.patch(
     "/imports/{import_id}/mapping",
     response_model=ImportRead,
+    responses={200: REVISION_RESPONSE},
     summary="Настроить колонки импорта прайса",
     description="Сохраняет проверенное сопоставление колонок и сбрасывает устаревший preview.",
 )

@@ -78,6 +78,15 @@ class SourceRead(ReadDTO):
     revision: int
 
 
+class CatalogSettingsRead(ReadDTO):
+    revision: int
+    price_ttl_seconds: int | None
+    stock_ttl_seconds: int | None
+    catalog_revision: int
+    active_generation_id: UUID | None
+    filterable_attributes: list[str]
+
+
 class CompletenessRead(ReadDTO):
     source_read_complete: bool
     structural_error: bool
@@ -90,6 +99,7 @@ class IndexingRead(ReadDTO):
     generation_id: UUID | None
     operation_id: UUID | None = None
     catalog_revision: int | None = None
+    error_code: str | None = None
 
 
 class ImportRead(ReadDTO):

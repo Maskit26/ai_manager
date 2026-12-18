@@ -16,8 +16,11 @@ class FileManifest(StrictDTO):
     file_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     filename: str = Field(min_length=1, max_length=255)
     format: Literal["csv", "xlsx"]
-    size_bytes: int = Field(gt=0)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size_bytes: int = Field(gt=0, description="Размер всего исходного файла в байтах.")
+    sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="SHA-256 всего исходного файла: 64 строчные hex-цифры.",
+    )
 
     @field_validator("filename")
     @classmethod
@@ -32,7 +35,11 @@ class FileMapping(StrictDTO):
     sheets: list[str] = Field(default_factory=list, max_length=100)
     header_row: int = Field(default=1, ge=1, le=1000)
     empty_values: Literal["retain", "clear"] = "retain"
-    columns: dict[str, int] = Field(default_factory=dict, max_length=100)
+    columns: dict[str, int] = Field(
+        default_factory=dict,
+        max_length=100,
+        description="Поле товара → номер колонки с 1. Обязательны external_id и name.",
+    )
 
     @field_validator("columns")
     @classmethod
@@ -110,9 +117,61 @@ class SourceUpdate(StrictDTO):
     mapping: CatalogMapping = Field(default_factory=CatalogMapping)
 
 
+class CatalogSettingsUpdate(StrictDTO):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "price_ttl_seconds": None,
+                    "stock_ttl_seconds": 86400,
+                }
+            ]
+        }
+    )
+    price_ttl_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=2147483647,
+        description=(
+            "Срок свежести цены в секундах. null отключает TTL, пропуск сохраняет значение."
+        ),
+    )
+    stock_ttl_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=2147483647,
+        description=(
+            "Срок свежести остатка в секундах. null отключает TTL, пропуск сохраняет значение."
+        ),
+    )
+
+
 class ImportCreate(StrictDTO):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "mode": "patch",
+                    "source_revision": 1,
+                    "files": [
+                        {
+                            "file_key": "main",
+                            "filename": "price.csv",
+                            "format": "csv",
+                            "size_bytes": 53,
+                            "sha256": (
+                                "8bef64799756ab134e7d8f4c1c9a617086b29b8f9c6852fa62d2ce47f131c6e0"
+                            ),
+                        }
+                    ],
+                }
+            ]
+        }
+    )
     mode: Literal["patch", "snapshot"] = "patch"
-    source_revision: int = Field(ge=1)
+    source_revision: int = Field(
+        ge=1, description="Ревизия из GET /catalog/source, не revision импорта."
+    )
     source_as_of: datetime | None = None
     files: list[FileManifest] = Field(min_length=1, max_length=100)
 
@@ -176,6 +235,18 @@ class ProductFilters(StrictDTO):
 
 
 class ProductSearchRequest(StrictDTO):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "query": "беспроводной пылесос",
+                    "mode": "hybrid",
+                    "filters": {"currency": "RUB", "price_max": "25000.00", "in_stock": True},
+                    "top_k": 5,
+                }
+            ]
+        }
+    )
     query: str = Field(min_length=1, max_length=4000)
     mode: Literal["semantic", "hybrid"]
     filters: ProductFilters = Field(default_factory=ProductFilters)

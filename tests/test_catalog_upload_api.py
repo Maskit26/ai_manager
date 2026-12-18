@@ -54,6 +54,9 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
         )
         factory = async_sessionmaker(engine, expire_on_commit=False)
         migration = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        migration.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+        )
 
         def upgrade(connection):
             migration.attributes["connection"] = connection
@@ -146,7 +149,7 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 user,
                 account,
                 AccountRole.OWNER,
-                frozenset({"projects:read", "projects:write", "dialogs:read"}),
+                frozenset({"projects:read", "projects:write"}),
             )
             current = [owner]
             app = FastAPI()
@@ -174,17 +177,85 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
             )
 
             async def run_job(operation):
+                queued = await client.get("/api/v1/operations/" + operation)
+                assert queued.status_code == 200 and queued.json()["status"] == "queued"
                 job = await worker._claim()
                 assert job is not None and job.id == operation
                 await worker._execute(job)
                 async with factory() as db, db.begin():
                     row = await db.get(BackgroundJob, operation)
                     assert row.status == "completed", row.last_error
+                completed = await client.get("/api/v1/operations/" + operation)
+                assert completed.status_code == 200 and completed.json()["status"] == "succeeded"
+                assert "result" not in completed.json()
 
             base = f"/api/v1/projects/{project}/catalog"
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
             ) as client:
+                settings = await client.get(base + "/settings")
+                assert settings.status_code == 200 and settings.json()["revision"] == 0
+                assert settings.headers["etag"] == '"0"'
+                assert settings.headers["cache-control"] == "no-store"
+                missing = await client.patch(
+                    base + "/settings",
+                    json={"price_ttl_seconds": 3600},
+                    headers={"Idempotency-Key": "ttl-missing"},
+                )
+                assert missing.status_code == 428
+                for value in (0, True, "3600", 2147483648):
+                    invalid = await client.patch(
+                        base + "/settings",
+                        json={"price_ttl_seconds": value},
+                        headers={"If-Match": '"0"', "Idempotency-Key": str(uuid4())},
+                    )
+                    assert invalid.status_code == 422
+                ttl_body = {"price_ttl_seconds": 3600, "stock_ttl_seconds": 60}
+                ttl_headers = {"If-Match": '"0"', "Idempotency-Key": "ttl"}
+                saved = await client.patch(base + "/settings", json=ttl_body, headers=ttl_headers)
+                assert saved.status_code == 200 and saved.json()["revision"] == 1, saved.text
+                replay = await client.patch(base + "/settings", json=ttl_body, headers=ttl_headers)
+                assert replay.json() == saved.json()
+                assert (await client.get(base + "/source")).json()["revision"] == 0
+                conflict = await client.patch(
+                    base + "/settings",
+                    json={"stock_ttl_seconds": None},
+                    headers={"If-Match": '"0"', "Idempotency-Key": "stale-ttl"},
+                )
+                assert conflict.status_code == 409
+                unchanged = await client.patch(
+                    base + "/settings",
+                    json={"price_ttl_seconds": 3600},
+                    headers={"If-Match": '"1"', "Idempotency-Key": "same-ttl"},
+                )
+                assert unchanged.json()["revision"] == 1
+                cleared = await client.patch(
+                    base + "/settings",
+                    json={"stock_ttl_seconds": None},
+                    headers={"If-Match": '"1"', "Idempotency-Key": "clear-stock-ttl"},
+                )
+                assert cleared.json()["revision"] == 2
+                assert cleared.json()["stock_ttl_seconds"] is None
+                assert cleared.json()["price_ttl_seconds"] == 3600
+                current[0] = Principal(
+                    user,
+                    str(uuid4()),
+                    AccountRole.OWNER,
+                    frozenset({"projects:read", "projects:write"}),
+                )
+                assert (await client.get(base + "/settings")).status_code == 404
+                current[0] = Principal(
+                    operator, account, AccountRole.OPERATOR, frozenset({"dialogs:read"})
+                )
+                assert (await client.get(base + "/settings")).status_code == 200
+                assert (
+                    await client.patch(
+                        base + "/settings",
+                        json={},
+                        headers={"If-Match": '"2"', "Idempotency-Key": "operator-ttl"},
+                    )
+                ).status_code == 403
+                current[0] = owner
                 source = await client.put(
                     base + "/source",
                     json={"kind": "csv"},

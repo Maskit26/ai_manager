@@ -21,6 +21,7 @@ from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router
 from ai_seller_core.catalog.upload_storage import LocalCatalogStorage
 from ai_seller_core.core.config import Settings
+from ai_seller_core.jobs.catalog_indexing import import_status
 from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
 from ai_seller_core.jobs.worker import Worker
 from ai_seller_core.main import JsonBodyLimitMiddleware
@@ -468,6 +469,19 @@ def test_catalog_finalization_end_to_end(tmp_path, caplog, quota):
                 assert len(first_jobs) == 1 and first_jobs[0].status == "pending"
                 assert report["indexing"]["status"] == "pending"
                 assert report["indexing"]["operation_id"] == first_jobs[0].id
+                async with factory() as db, db.begin():
+                    await import_status(
+                        db,
+                        project,
+                        report["indexing"]["catalog_revision"],
+                        None,
+                        "failed",
+                        "search_unavailable",
+                    )
+                indexed = await client.get(path)
+                assert indexed.status_code == 200, indexed.text
+                assert indexed.json()["status"] == "completed"
+                assert indexed.json()["indexing"]["error_code"] == "search_unavailable"
                 assert "catalog_sync_revision" not in parse_worker.handlers
 
                 # Price/stock are factual updates, not semantic text changes.

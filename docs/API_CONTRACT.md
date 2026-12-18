@@ -11,7 +11,7 @@
 ### Подтверждено
 
 - До переноса на сервер интеграционные проверки выполняются с fake-провайдерами.
-- На сервере рабочей БД будет копия Clover. Тестовые операции не должны очищать или пересоздавать эту БД; миграции и тестовые данные выполняются контролируемо.
+- Рабочая БД проекта — серверная PostgreSQL. Интеграционные тесты используют временные изолированные схемы; общую схему не очищают и не пересоздают. Миграции применяются к серверной БД после успешной изолированной проверки.
 - Для первого серверного smoke test подключается реальный MAX; если подключение невозможно — Telegram. Входящие сообщения должны пройти до обработки worker-ом.
 - На первом серверном smoke test LLM и Meilisearch допускаются fake; фактическая отправка ответа в мессенджер не является критерием прохождения.
 - API для фронта и webhook мессенджера входят в интерфейс диалогов.
@@ -69,7 +69,7 @@ FastAPI получает request-scoped `AsyncSession` через `get_session()
 
 - `200 OK` — синхронное чтение или изменение с телом ответа.
 - `201 Created` — синхронно созданный ресурс.
-- `202 Accepted` — запрос принят и сохранён для фоновой обработки; ответ содержит `operation_id`.
+- `202 Accepted` — запрос принят и сохранён для фоновой обработки; форма ответа задаётся endpoint. Обычно это `operation_id`, но catalog/knowledge reindex возвращают доменный ресурс поколения с `id`/`job_id`.
 - `204 No Content` — успешная операция без тела ответа.
 
 ## 3. Аутентификация и авторизация
@@ -210,7 +210,7 @@ Backend сам вычисляет scopes по актуальной роли пр
 | `POST /projects/{project_id}/agent`, `PATCH /projects/{project_id}/agent/draft`, `POST /projects/{project_id}/agent/draft/validate`, `/publish`, `/rollback`, `/agent/draft/template-installations`, а также мутации `/projects/{project_id}/scenario-templates...` | `agents:write` | `owner`, `admin`; validate дополнительно проверяет entitlement `configuration` |
 | `GET /projects/{project_id}/agent/test-sessions...` | `agents:read` | `owner`, `admin`; сессия ограничена создавшим её пользователем; чтение текущего агента делегируется persistence-сервису |
 | `POST /projects/{project_id}/agent/test-sessions...`, `PATCH /projects/{project_id}/agent/test-sessions/.../messages/{message_id}` | `agents:write` | `owner`, `admin`; явно требуется project `MANAGE`, для сессии проверяется создавший её пользователь |
-| `GET /operations/{operation_id}` | `dialogs:read` | `owner`, `admin` — операции доступных проектов; `operator` — только доставка из назначенного диалога или собственная доставка завершения эскалации |
+| `GET /operations/{operation_id}` | Для каталога: owner/admin `projects:read`, назначенный operator `dialogs:read`; для прочих операций `dialogs:read` | Каталог: операции доступного проекта, платный поиск оператора — только собственный. Остальные: owner/admin — доступные проекты, operator — назначенные доставки либо собственная доставка завершения эскалации |
 | `GET /projects/{project_id}/dialogs`, `GET /dialogs/{dialog_id}`, `GET /dialogs/{dialog_id}/messages` | `dialogs:read` | `owner`, `admin`; `operator` — только для доступных/назначенных диалогов |
 | `GET /projects/{project_id}/escalations` | `dialogs:read` | `owner`, `admin`; для `operator` требуется активный доступ к project |
 | `POST /dialogs/{dialog_id}/messages`, `/notes`, `/escalation/accept` | `dialogs:write` | `owner`, `admin`; `operator` — только для назначенного ему диалога |
@@ -305,7 +305,7 @@ Endpoint статуса фоновой операции:
 GET /api/v1/operations/{operation_id}
 ```
 
-Endpoint требует Bearer JWT со scope `agents:read` и доступ к проекту операции (`ProjectPermission.READ`). Ответ:
+Endpoint требует Bearer JWT и доступ к проекту операции. Для upload/import/indexing/search каталога применяется catalog read policy: owner/admin — projects:read; operator — dialogs:read и активное назначение в проекте (платные поиски только собственные). Прочие операции требуют dialogs:read и прежних project/dialog access checks. Ответ:
 
 ```json
 {
@@ -851,6 +851,8 @@ API endpoints для подключения фронтенда:
 | `GET` | `/api/v1/projects/{project_id}/catalog/imports/{import_id}` | Статус, статистика и ошибки импорта |
 | `GET` | `/api/v1/projects/{project_id}/catalog/products` | Список/поиск товаров с фильтрами и пагинацией |
 | `GET` | `/api/v1/projects/{project_id}/catalog/products/{product_id}` | Карточка товара и актуальность коммерческих данных |
+| `GET`, `PATCH` | `/api/v1/projects/{project_id}/catalog/settings` | TTL цены/остатка, собственная revision, catalog_revision, активное поколение и разрешённые атрибуты фильтрации |
+| `GET` | `/api/v1/projects/{project_id}/catalog/generations` | Список поколений своего проекта, limit 20/100, UUID cursor |
 | `GET` | `/api/v1/projects/{project_id}/catalog/search` | Бесплатный keyword/SKU поиск с фильтрами и ограниченным cursor |
 | `POST` | `/api/v1/projects/{project_id}/catalog/search` | Оплачиваемый semantic/hybrid поиск: 202 operation_id, результат через /operations/{id} |
 | `GET`, `POST` | `/api/v1/projects/{project_id}/knowledge/documents` | Список документов и асинхронная загрузка документа |
@@ -924,6 +926,8 @@ LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращ�
 
 ### Каталог: контракт Части 7, шаг 1
 
+Практический контракт шага 9 для фронтендера: [CATALOG_BITRIX_CONTRACT.md](CATALOG_BITRIX_CONTRACT.md). Он задаёт последовательность мастера, проверяемые JSON-примеры, отдельные ревизии, resume, polling, error handling и границы BFF. Машиночитаемые схемы доступны в актуальном `/openapi.json`; Битрикс не обращается к Meilisearch или PostgreSQL напрямую.
+
 Статус после шага 3: к upload API добавлены `POST /imports/{id}/start`, `GET /imports/{id}/errors` и `GET /imports/{id}/errors/export`. Start запускает полный разбор и проверку в staging, завершаясь статусом validated, а не публикацией товаров. Финализация, настройки TTL коммерческих полей, товары/поиск/reindex и tools ниже остаются следующими шагами. Наличие готового upload или validated staging не означает сохранённый каталог. Этот раздел уточняет краткую таблицу catalog endpoints выше и [план Части 7](PART_7_IMPLEMENTATION_PLAN.md).
 
 #### Доступ, версии и общие типы
@@ -946,7 +950,7 @@ Mapping — объект версии 1: `schema_version`, `encoding` (`utf-8`, 
 
 Revision ресурса `/source` — проектный монотонный `catalog_settings.source_revision`, который не начинается заново при замене source ID. `catalog_settings.source_id` указывает выбранную конфигурацию; версия строки источника сохраняется отдельно в `catalog_sources.revision`. При отсутствии settings используется существующий авторитетный источник с начальной revision 1 либо виртуальная revision 0. Смена конфигурации увеличивает source revision и общую settings revision; изменение только TTL не увеличивает source revision. Старый авторитетный каталог продолжает обслуживать чтение до успешной финализации нового источника. Эти правила применяются будущим application service; миграция сама источники не переключает.
 
-`GET /settings` → `{revision, price_ttl_seconds, stock_ttl_seconds, catalog_revision, active_generation_id}`. `PATCH /settings` меняет только TTL-поля; `null` означает отсутствие автоматического истечения, integer > 0 — срок в секундах. Смена TTL не вызывает embedding и не подтверждает исходные данные заново. Единственная embedding-модель выбирается через настройки агента; отдельного пользовательского model selector каталога этот endpoint не вводит.
+`GET /settings` → `{revision, price_ttl_seconds, stock_ttl_seconds, catalog_revision, active_generation_id, filterable_attributes}` + ETag. До первой записи revision=0, TTL и поколение null. `PATCH /settings` частично меняет только TTL-поля, требует If-Match этой настройки и Idempotency-Key. Пропуск сохраняет поле; null отключает автоматическое истечение, integer от 1 до 2147483647 задаёт секунды. Неизменившиеся значения не повышают revision. Read-only filterable_attributes — пересечение декларации действующего authoritative источника и административного allowlist. Смена TTL не вызывает embedding и не подтверждает исходные данные заново. Единственная embedding-модель выбирается через настройки агента; отдельного пользовательского model selector каталога этот endpoint не вводит. Ревизии источника, импорта, upload и embedding-настройки независимы от этой revision.
 
 В PostgreSQL Product отдельно хранит `price_confirmed_at`/`stock_confirmed_at`, `price_source_as_of`/`stock_source_as_of`, `price_import_id`/`stock_import_id` и optional `price_valid_until`/`stock_valid_until` — явные сроки из источника. Backend рассчитывает effective `expires_at` как минимум явного срока источника и `(source_as_of либо confirmed_at) + текущий TTL`. Если оба ограничения отсутствуют, последняя подтверждённая запись действует до следующего обновления по политике проекта; это не подтверждение реального остатка в текущую секунду.
 
@@ -1125,6 +1129,8 @@ Keyword лимит 60 запросов/60 секунд на пользовате
 Движок вызывается только backend и только ограниченным search key. Перед embedding проверяется наличие совместимого space. При отставании поискового поколения от catalog revision фильтры цены/наличия проверяются в PostgreSQL; если подтверждённых кандидатов нет, возвращается 503 catalog_index_updating вместо уверенного not_found. Сбой движка — 503 search_unavailable. Между engine и ответом повторно проверяются project/source/status/filters/generation. Tool allowlist и активная project/session scope обязательны; суммарно допускается до 16 вызовов tools за один ход LLM. Полный RAG в шаг 8 Части 7 не входит.
 
 #### Поколения и durable индексные операции
+
+`GET /generations?limit=20&cursor=<uuid>` возвращает `{items:[CatalogGenerationStateRead],next_cursor:uuid|null}` для своего проекта: максимум 100, порядок по ID. Карточка `GET /generations/{id}` возвращает CatalogReindexRead и поддерживает как явный reindex, так и автоматическую индексацию после импорта, используя привязанный executor_job_id. Если привязка к job утрачена, возвращается 503 catalog_generation_progress_unavailable. Generation state и job status — разные состояния. В `ImportRead.indexing` возвращается optional error_code; ошибка поискового индекса не должна ломать чтение применённого импорта.
 
 `POST /reindex` с If-Match settings и Idempotency-Key → 202 operation_id/generation_id; запускает отдельное поколение каталога по выбранной общей embedding-модели агента. `GET /generations`/`GET /generations/{id}` → status/progress/model identity/dimension/error_code. `POST /generations/{id}/cancel` → 202, сигнал отмены; активное поколение не сбрасывается до успешной замены. Модель/embedding space выбирает backend. Пользователь не задаёт price version: активная цена определяется billing preflight.
 

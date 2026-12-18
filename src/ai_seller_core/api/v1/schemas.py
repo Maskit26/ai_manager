@@ -1193,16 +1193,31 @@ class ScenarioTemplateInstallationRead(BaseModel):
 
 
 COMMON_ERROR_RESPONSES: dict[int, dict[str, Any]] = {
-    400: {"model": ErrorResponse, "description": "Malformed request."},
-    401: {"model": ErrorResponse, "description": "Authentication required."},
-    402: {"model": ErrorResponse, "description": "Payment required."},
-    403: {"model": ErrorResponse, "description": "Insufficient scope or role."},
-    404: {"model": ErrorResponse, "description": "Resource not found."},
-    409: {"model": ErrorResponse, "description": "Request conflicts with current state."},
-    413: {"model": ErrorResponse, "description": "Request body is too large."},
-    415: {"model": ErrorResponse, "description": "Unsupported media type."},
-    422: {"model": ErrorResponse, "description": "Request validation failed."},
-    429: {"model": ErrorResponse, "description": "Rate limit exceeded."},
-    500: {"model": ErrorResponse, "description": "Unexpected server error."},
-    503: {"model": ErrorResponse, "description": "Service is not configured."},
+    400: {"model": ErrorResponse, "description": "Некорректный запрос."},
+    401: {"model": ErrorResponse, "description": "Требуется аутентификация."},
+    402: {"model": ErrorResponse, "description": "Недостаточно средств или нет доступа по тарифу."},
+    403: {"model": ErrorResponse, "description": "Недостаточно прав или разрешений токена."},
+    404: {"model": ErrorResponse, "description": "Ресурс не найден или недоступен."},
+    408: {"model": ErrorResponse, "description": "Истекло время приёма данных."},
+    409: {"model": ErrorResponse, "description": "Конфликт ревизии или текущего состояния."},
+    410: {"model": ErrorResponse, "description": "Срок действия ресурса истёк."},
+    413: {"model": ErrorResponse, "description": "Превышен размер запроса или квота."},
+    415: {"model": ErrorResponse, "description": "Неподдерживаемый тип содержимого."},
+    422: {"model": ErrorResponse, "description": "Ошибка проверки полей запроса."},
+    428: {
+        "model": ErrorResponse,
+        "description": "Требуется заголовок If-Match с ревизией ресурса.",
+    },
+    429: {
+        "model": ErrorResponse,
+        "description": "Превышен лимит запросов.",
+        "headers": {
+            "Retry-After": {
+                "description": "Рекомендуемая пауза перед повтором в секундах, если задана.",
+                "schema": {"type": "integer", "minimum": 1},
+            },
+        },
+    },
+    500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервера."},
+    503: {"model": ErrorResponse, "description": "Сервис временно недоступен или не настроен."},
 }

@@ -87,8 +87,53 @@ async def selected_source(session, project_id: str):
                 CatalogSource.project_id == project_id, CatalogSource.is_authoritative.is_(True)
             )
         )
-    revision = settings.source_revision if settings else (source.revision if source else 0)
+    revision = (settings.source_revision if settings else source.revision) if source else 0
     return source, settings, revision
+
+
+async def catalog_settings_read(session, project_id, config):
+    _, settings, _ = await selected_source(session, project_id)
+    source = await session.scalar(
+        select(CatalogSource).where(
+            CatalogSource.project_id == project_id,
+            CatalogSource.is_authoritative.is_(True),
+            CatalogSource.status == "active",
+        )
+    )
+    declared = source.mapping.get("attributes", []) if source else []
+    return {
+        "revision": settings.revision if settings else 0,
+        "price_ttl_seconds": settings.price_ttl_seconds if settings else None,
+        "stock_ttl_seconds": settings.stock_ttl_seconds if settings else None,
+        "catalog_revision": settings.catalog_revision if settings else 0,
+        "active_generation_id": settings.active_generation_id if settings else None,
+        "filterable_attributes": sorted(
+            set(declared) & set(config.meilisearch_filterable_product_attributes)
+        ),
+    }
+
+
+async def update_catalog_settings(session, project_id, body, expected, config):
+    source, settings, source_revision = await selected_source(session, project_id)
+    if expected != (settings.revision if settings else 0):
+        raise CatalogUploadError(409, "revision_conflict")
+    changes = body.model_dump(exclude_unset=True)
+    if any(
+        value != (getattr(settings, key) if settings else None) for key, value in changes.items()
+    ):
+        if settings is None:
+            settings = CatalogSettings(
+                project_id=project_id,
+                source_id=source.id if source else None,
+                source_revision=max(source_revision, 1),
+            )
+            session.add(settings)
+        else:
+            settings.revision += 1
+        for key, value in changes.items():
+            setattr(settings, key, value)
+        await session.flush()
+    return await catalog_settings_read(session, project_id, config)
 
 
 def source_read(source, revision):
@@ -139,8 +184,11 @@ def import_read(record):
         "stage": info.get("stage", "upload"),
         "manifest": record.manifest,
         "mapping": record.mapping_snapshot,
-        "progress": {"read": record.total_rows, "processed": record.processed_rows,
-                     "batch": info.get("progress_revision", 0)},
+        "progress": {
+            "read": record.total_rows,
+            "processed": record.processed_rows,
+            "batch": info.get("progress_revision", 0),
+        },
         "statistics": {
             k: v
             for k, v in info.items()

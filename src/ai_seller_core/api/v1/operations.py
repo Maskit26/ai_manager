@@ -30,6 +30,19 @@ from ai_seller_core.persistence.models import BackgroundJob, OutboxMessage
 router = APIRouter(prefix="/operations", tags=["operations"], responses=COMMON_ERROR_RESPONSES)
 OperationReader = Annotated[Principal, Security(get_current_principal)]
 
+CATALOG_OPERATION_KINDS = frozenset(
+    {
+        "catalog_upload_verify",
+        "catalog_upload_preview",
+        "catalog_upload_cancel",
+        "catalog_import_parse",
+        "catalog_import_finalize",
+        "catalog_sync_revision",
+        "reindex_catalog",
+        "catalog_search_query",
+    }
+)
+
 
 def _operation_not_found() -> AgentTestChatApiError:
     return AgentTestChatApiError(
@@ -71,10 +84,12 @@ class OperationStatusRead(BaseModel):
     summary="Получить статус асинхронной операции",
     description=(
         "Возвращает статус фоновой операции по `operation_id` (UUID). Требуется "
-        "Bearer JWT: для поиска каталога применяется доступ чтения каталога, "
+        "Bearer JWT: для загрузки, импорта, индексации и поиска каталога применяется "
+        "доступ чтения каталога (projects:read для owner/admin), "
         "для остальных операций — scope `dialogs:read`. Владелец или администратор видит "
         "операции доступных ему проектов, оператор — только доставки из "
-        "назначенных диалогов или собственные доставки завершения эскалации. "
+        "назначенных диалогов, собственные доставки завершения эскалации "
+        "и операции назначенного каталога. Платный поиск оператора доступен только автору. "
         "Ответ HTTP 200 содержит `operation_id`, `status` (`queued`, "
         "`processing`, `succeeded` или `failed`), `created_at`, `updated_at` "
         "и `error` при неудаче. Для завершённого поиска result содержит проверенные карточки "
@@ -93,16 +108,17 @@ async def get_operation_status(
         )
         if job is None:
             raise _operation_not_found()
-        if job.kind == "catalog_search_query":
+        if job.kind in CATALOG_OPERATION_KINDS:
             await require_catalog_read_access(session, principal, job.project_id)
             if (
-                principal.role == AccountRole.OPERATOR
+                job.kind == "catalog_search_query"
+                and principal.role == AccountRole.OPERATOR
                 and job.payload.get("requested_by") != principal.user_id
             ):
                 raise _operation_not_found()
         else:
             require_scopes(principal, {"dialogs:read"})
-        if job.kind == "catalog_search_query":
+        if job.kind in CATALOG_OPERATION_KINDS:
             pass
         elif can_access_project(principal.role, ProjectPermission.READ):
             await require_project_access(

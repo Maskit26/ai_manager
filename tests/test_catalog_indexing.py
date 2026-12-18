@@ -14,6 +14,7 @@ from pydantic import SecretStr
 from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from ai_seller_core.api.v1.knowledge_settings import _catalog_generation
 from ai_seller_core.core.config import Settings
 from ai_seller_core.dialog.embedding_provider import EmbeddingResult
 from ai_seller_core.dialog.provider_errors import LLMProviderAmbiguousError
@@ -411,6 +412,11 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                     await run()
                     first = await active()
                     assert first and first.status == "active" and first.indexed_products == 3
+                    async with factory() as db:
+                        displayed, owner_job = await _catalog_generation(db, project, first.id)
+                        assert (
+                            displayed.id == first.id and owner_job.kind == "catalog_sync_revision"
+                        )
                     assert provider.calls == 2
                     assert all("never-send-this" not in value for value in provider.texts)
                     async with factory() as db:
