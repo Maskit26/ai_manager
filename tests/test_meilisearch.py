@@ -52,7 +52,7 @@ async def test_scheduler_waits_for_engine_without_open_sql_transaction(monkeypat
         assert project_id == "a"
         assert not session.in_transaction
 
-    async def sql_purge(db, confirmation):
+    async def sql_purge(db, confirmation, **kwargs):
         assert db.in_transaction
         await confirmation.delete_project_documents("a")
         return 1
@@ -66,6 +66,13 @@ async def test_scheduler_waits_for_engine_without_open_sql_transaction(monkeypat
         yield SimpleNamespace(delete_project_documents=external_delete)
 
     monkeypatch.setattr(scheduler, "get_settings", lambda: configured())
+    monkeypatch.setattr(scheduler, "cleanup_project_uploads", AsyncMock())
+
+    @asynccontextmanager
+    async def guard(*args, **kwargs):
+        yield
+
+    monkeypatch.setattr(scheduler, "project_search_guard", guard)
     monkeypatch.setattr(scheduler, "database_lifespan", db_lifespan)
     monkeypatch.setattr(scheduler, "search_index_lifespan", search_lifespan)
     monkeypatch.setattr(scheduler, "SessionFactory", lambda: session)

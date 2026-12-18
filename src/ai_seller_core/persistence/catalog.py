@@ -177,6 +177,7 @@ async def apply_staged_catalog(session, record, project):
     params = {"project": project.id, "import": record.id, "source": source.id}
     await session.execute(text(effective_rows_sql()), params)
     await session.execute(text("CREATE UNIQUE INDEX ON catalog_finalize_rows(external_id)"))
+    await session.execute(text("ANALYZE catalog_finalize_rows"))
     # Resolve all parent identifiers only after new product UUIDs have been allocated.
     await session.execute(
         text("""UPDATE catalog_finalize_rows r SET parent_product_id=
@@ -201,6 +202,7 @@ async def apply_staged_catalog(session, record, project):
     )
     await session.execute(text("CREATE UNIQUE INDEX ON catalog_finalize_graph(id)"))
     await session.execute(text("CREATE INDEX ON catalog_finalize_graph(parent_product_id)"))
+    await session.execute(text("ANALYZE catalog_finalize_graph"))
     if await session.scalar(
         text("""WITH RECURSIVE reachable AS (
         SELECT id,0 depth FROM catalog_finalize_graph WHERE parent_product_id IS NULL
@@ -508,10 +510,14 @@ async def request_catalog_reindex(session, *, principal, project_id, expected_re
     revision = current.revision if current else 0
     if revision != expected_revision:
         raise DialogSettingsRevisionConflictError(revision)
-    if current is None or current.embedding_model_id is None:
-        raise uploads.CatalogUploadError(422, "embedding_model_required")
-    model = await require_embedding_model(
-        session, current.embedding_model_id, current.embedding_model_version
+    model = (
+        (
+            await require_embedding_model(
+                session, current.embedding_model_id, current.embedding_model_version
+            )
+        )
+        if current is not None and current.embedding_model_id is not None
+        else None
     )
     await check_access(
         session, account_id=project.account_id, action="catalog_import", project_id=project_id
@@ -548,8 +554,8 @@ async def request_catalog_reindex(session, *, principal, project_id, expected_re
         session.add(settings)
     generation = CatalogGeneration(
         project_id=project_id,
-        model_id=model.model_id,
-        model_version=model.version,
+        model_id=model.model_id if model else None,
+        model_version=model.version if model else None,
         target_revision=settings.catalog_revision or 1,
         total_products=count,
         indexed_products=0,
@@ -577,6 +583,11 @@ async def request_catalog_reindex(session, *, principal, project_id, expected_re
 
 def catalog_reindex_read(generation, job):
     return {
+        "search_checked_at": generation.search_checked_at.isoformat()
+        if generation.search_checked_at
+        else None,
+        "search_integrity_status": generation.search_integrity_status or "unknown",
+        "search_integrity_error": generation.search_integrity_error,
         "id": generation.id,
         "job_id": job.id,
         "model_id": generation.model_id,

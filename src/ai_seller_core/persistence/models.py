@@ -139,6 +139,9 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogUploadSession as CatalogUploadSession,
 )
+from ai_seller_core.persistence.catalog_pipeline_models import (
+    KnowledgeIndexOperation as KnowledgeIndexOperation,
+)
 from ai_seller_core.persistence.safe_json import (
     PrivacyRedactedJSONB,
     RedactedJSONB,

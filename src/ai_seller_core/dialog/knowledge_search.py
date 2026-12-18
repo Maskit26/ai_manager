@@ -61,6 +61,12 @@ def build_knowledge_search_executor(
             )
             if generation is None or generation.status != "active":
                 return {"chunks": []}
+            if getattr(generation, "search_integrity_status", None) in {"mismatch", "unavailable"}:
+                return {
+                    "chunks": [],
+                    "outcome": "unavailable",
+                    "error_code": "knowledge_index_unhealthy",
+                }
             generation_id = generation.id
             model_id = generation.model_id
             model_version = generation.model_version

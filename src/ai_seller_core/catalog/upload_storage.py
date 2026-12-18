@@ -10,7 +10,7 @@ import time
 import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from openpyxl import load_workbook
 
@@ -164,6 +164,23 @@ class LocalCatalogStorage:
         path = self.path(prefix + "/assembled").parent
         if path.exists():
             await disk_io(shutil.rmtree, path)
+
+    async def delete_project(self, project_id: str):
+        """Erase the private UUID namespace, including upload directories missing from SQL."""
+        project = self.root / UUID(project_id).hex
+        if project.is_symlink() or not project.resolve().is_relative_to(self.root):
+            raise UploadStorageError("unsafe_storage_path")
+        if not project.exists():
+            return
+        for upload in project.iterdir():
+            if (
+                upload.is_symlink()
+                or not upload.is_dir()
+                or not re.fullmatch(r"[0-9a-f]{32}", upload.name)
+            ):
+                raise UploadStorageError("unsafe_storage_path")
+            await self.delete_tree(f"{project.name}/{upload.name}")
+        await disk_io(project.rmdir)
 
     async def cleanup_orphans(self, active_prefixes: set[str], older_than: datetime):
         def cleanup():

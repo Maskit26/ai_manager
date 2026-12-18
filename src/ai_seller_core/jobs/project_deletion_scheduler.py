@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from pathlib import Path
 
+from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence.base import SessionFactory, database_lifespan
 from ai_seller_core.persistence.billing_service import reconcile_expired_reservations
@@ -19,9 +21,15 @@ from ai_seller_core.persistence.retention import (
 from ai_seller_core.persistence.search_index import (
     ConfirmedProjectCleanup,
     SearchIndexCleanupError,
+    SearchIndexOperationError,
 )
+from ai_seller_core.persistence.search_lifecycle import project_search_guard
 
 logger = logging.getLogger(__name__)
+
+
+async def cleanup_project_uploads(settings, project_id):
+    await LocalCatalogStorage(Path(settings.catalog_upload_storage_root)).delete_project(project_id)
 
 
 async def run_once() -> tuple[int, tuple[int, int, int]]:
@@ -47,19 +55,34 @@ async def run_maintenance(session_factory, settings, search_index):
         if search_index is not None:
             async with session.begin():
                 candidates = await projects_due_for_search_cleanup(session)
-            confirmed = set()
             for project_id in candidates:
                 try:
-                    # No open SQL transaction while the external engine processes tasks.
-                    await search_index.delete_project_documents(project_id)
-                    confirmed.add(project_id)
-                except SearchIndexCleanupError:
-                    logger.warning("Search cleanup unconfirmed; project purge deferred")
-            async with session.begin():
-                purged_projects = await purge_due_project_deletions(
-                    session,
-                    ConfirmedProjectCleanup(confirmed),
-                )
+                    async with project_search_guard(session_factory, project_id, cleanup=True):
+                        # Recheck after the barrier; external I/O keeps no SQL transaction open.
+                        async with session.begin():
+                            if project_id not in await projects_due_for_search_cleanup(session):
+                                continue
+                        confirm_writes = getattr(search_index, "confirm_project_writes", None)
+                        if confirm_writes is not None:
+                            await confirm_writes(session_factory, project_id)
+                        await search_index.delete_project_documents(project_id)
+                        await cleanup_project_uploads(settings, project_id)
+                        async with session.begin():
+                            purged_projects += await purge_due_project_deletions(
+                                session,
+                                ConfirmedProjectCleanup({project_id}),
+                                project_ids={project_id},
+                            )
+                except (
+                    SearchIndexCleanupError,
+                    SearchIndexOperationError,
+                    UploadStorageError,
+                    OSError,
+                ) as error:
+                    logger.warning(
+                        "Search cleanup unconfirmed; project purge deferred",
+                        extra={"project_id": project_id, "error_code": type(error).__name__},
+                    )
         # Billing/temporary-data maintenance does not require a working search engine.
         async with session.begin():
             expired_reservations = await reconcile_expired_reservations(session)

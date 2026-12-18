@@ -463,6 +463,8 @@ async def search_products(
         raise CatalogUploadError(503, "search_unavailable")
     if generation is None:
         raise CatalogUploadError(409, "catalog_generation_unavailable")
+    if generation.search_integrity_status in {"mismatch", "unavailable"}:
+        raise CatalogUploadError(503, "catalog_index_unhealthy")
     if mode != "keyword":
         if not generation.model_id or not generation.dimension:
             raise CatalogUploadError(409, "catalog_embeddings_not_configured")

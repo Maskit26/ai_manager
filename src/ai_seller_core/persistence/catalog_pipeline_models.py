@@ -51,6 +51,11 @@ def owned(table: str, *constraints):
 
 class CatalogGeneration(ProjectRow, Base):
     __tablename__ = "catalog_generations"
+    search_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    search_integrity_status: Mapped[str] = mapped_column(
+        String(20), default="unknown", server_default="unknown"
+    )
+    search_integrity_error: Mapped[str | None] = mapped_column(String(100))
     __table_args__ = owned(
         __tablename__,
         ForeignKeyConstraint(
@@ -339,6 +344,38 @@ class CatalogIndexOperation(ProjectRow, Base):
         DateTime(timezone=True), server_default=func.now()
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class KnowledgeIndexOperation(ProjectRow, Base):
+    """Durable receipt of a KB write; unknown submission blocks project purge."""
+
+    __tablename__ = "knowledge_index_operations"
+    __table_args__ = owned(
+        __tablename__,
+        UniqueConstraint("project_id", "operation_key", name="uq_knowledge_index_operation"),
+        ForeignKeyConstraint(
+            ["project_id", "generation_id"],
+            ["knowledge_generations.project_id", "knowledge_generations.id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "status IN ('submitting','enqueued','succeeded','failed','ambiguous')",
+            name="ck_knowledge_index_operation_status",
+        ),
+        CheckConstraint("task_uid IS NULL OR task_uid >= 0", name="ck_knowledge_index_task"),
+        CheckConstraint("request_hash ~ '^[0-9a-f]{64}$'", name="ck_knowledge_index_hash"),
+        CheckConstraint(
+            "status NOT IN ('enqueued','succeeded') OR task_uid IS NOT NULL",
+            name="ck_knowledge_index_receipt",
+        ),
+        Index("ix_knowledge_index_project_status", "project_id", "status"),
+    )
+    generation_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    operation_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    index_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    task_uid: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class CatalogEmbeddingCache(ProjectRow, Base):

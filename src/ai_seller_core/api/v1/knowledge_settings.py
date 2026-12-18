@@ -55,7 +55,22 @@ class KnowledgeSettingsUpdate(BaseModel):
     embedding_model_version: int | None = Field(default=None, ge=1)
 
 
-class KnowledgeGenerationRead(BaseModel):
+class SearchIntegrityRead(BaseModel):
+    search_checked_at: datetime | None = None
+    search_integrity_status: Literal["unknown", "ok", "mismatch", "unavailable"] = "unknown"
+    search_integrity_error: str | None = None
+
+
+def _integrity(generation):
+    return {
+        "search_checked_at": getattr(generation, "search_checked_at", None),
+        "search_integrity_status": getattr(generation, "search_integrity_status", None)
+        or "unknown",
+        "search_integrity_error": getattr(generation, "search_integrity_error", None),
+    }
+
+
+class KnowledgeGenerationRead(SearchIntegrityRead):
     model_config = ConfigDict(extra="forbid")
 
     id: UUID
@@ -65,7 +80,7 @@ class KnowledgeGenerationRead(BaseModel):
     status: str
 
 
-class CatalogGenerationStateRead(BaseModel):
+class CatalogGenerationStateRead(SearchIntegrityRead):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
     id: UUID
     model_id: str | None
@@ -93,7 +108,7 @@ class KnowledgeSettingsRead(BaseModel):
     catalog_active_generation: CatalogGenerationStateRead | None = None
 
 
-class KnowledgeReindexRead(BaseModel):
+class KnowledgeReindexRead(SearchIntegrityRead):
     model_config = ConfigDict(extra="forbid")
 
     id: UUID
@@ -132,6 +147,7 @@ def _read_model(
         active_generation_id=(record.active_generation_id if record is not None else None),
         active_generation=(
             KnowledgeGenerationRead(
+                **_integrity(generation),
                 id=generation.id,
                 model_id=generation.model_id,
                 model_version=generation.model_version,
@@ -324,6 +340,7 @@ def _reindex_read(
     job_id: str,
 ) -> KnowledgeReindexRead:
     return KnowledgeReindexRead(
+        **_integrity(generation),
         id=generation.id,
         job_id=job_id,
         model_id=generation.model_id,
@@ -640,10 +657,11 @@ async def estimate_reindex(
     "/projects/{project_id}/catalog/reindex",
     response_model=CatalogReindexRead,
     status_code=202,
-    summary="Запросить перестройку каталога выбранной embedding-моделью",
+    summary="Запросить перестройку поиска каталога",
     description=(
         "Создаёт независимое поколение и durable задание каталога. Требует If-Match "
         "общей настройки и Idempotency-Key. Действующий индекс не переключается. "
+        "При отсутствии выбранной embedding-модели строит бесплатный keyword-индекс. "
         "Фоновый исполнитель строит новое поколение, проверяет полноту и только затем "
         "атомарно переключает активное поколение каталога."
     ),

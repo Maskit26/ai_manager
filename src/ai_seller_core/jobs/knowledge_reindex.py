@@ -68,6 +68,15 @@ def build_knowledge_reindex_handler(
 
         async with session_factory() as session:
             async with session.begin():
+                if (
+                    await session.scalar(
+                        select(Project.status)
+                        .where(Project.id == project_id)
+                        .with_for_update(key_share=True)
+                    )
+                    != "active"
+                ):
+                    return
                 generation = await session.scalar(
                     select(KnowledgeGeneration)
                     .where(
@@ -205,6 +214,18 @@ def build_knowledge_reindex_handler(
 
             operation_id = f"knowledge-reindex:{generation_id}:{batch_index}"
             try:
+
+                async def guard(session):
+                    if (
+                        await session.scalar(
+                            select(Project.status)
+                            .where(Project.id == project_id)
+                            .with_for_update(key_share=True)
+                        )
+                        != "active"
+                    ):
+                        raise KnowledgeReindexError("project_not_active")
+
                 billed = await run_billed_embedding_call(
                     session_factory,
                     provider=provider,
@@ -214,6 +235,7 @@ def build_knowledge_reindex_handler(
                     model_id=model_id,
                     price_version=None,
                     texts=[content for _, _, content in batch],
+                    before_reserve=guard,
                 )
                 vectors = billed.response.vectors
                 batch_dimension = _validate_vectors(vectors, len(batch))
@@ -263,9 +285,20 @@ def build_knowledge_reindex_handler(
                     documents=points,
                     model_id=model_id,
                     model_version=model_version,
+                    session_factory=session_factory,
+                    operation_id=operation_id,
                 )
                 async with session_factory() as session:
                     async with session.begin():
+                        if (
+                            await session.scalar(
+                                select(Project.status)
+                                .where(Project.id == project_id)
+                                .with_for_update(key_share=True)
+                            )
+                            != "active"
+                        ):
+                            return
                         generation = await session.scalar(
                             select(KnowledgeGeneration)
                             .where(
@@ -474,9 +507,13 @@ async def _activate_generation(
     cleanup = False
     async with session_factory() as session:
         async with session.begin():
-            await session.scalar(
-                select(Project.id).where(Project.id == project_id).with_for_update()
-            )
+            if (
+                await session.scalar(
+                    select(Project.status).where(Project.id == project_id).with_for_update()
+                )
+                != "active"
+            ):
+                return
             generation = await session.scalar(
                 select(KnowledgeGeneration)
                 .where(

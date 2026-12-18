@@ -65,6 +65,8 @@ class ProjectSearchIndex(ProjectSearchCleanup, Protocol):
         model_id: str,
         model_version: int,
         documents: list[dict[str, object]],
+        session_factory=None,
+        operation_id=None,
     ) -> None: ...
 
     async def delete_knowledge_generation(

@@ -1,6 +1,7 @@
 """Catalog execution against disposable server SQL schemas and real search indexes."""
 
 import asyncio
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -741,6 +742,28 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                     await run()
                     assert (await active()).total_products == 0
                     assert (await active(other)).id == other_id
+                    async with factory() as db:
+                        billed = (
+                            await db.execute(
+                                select(
+                                    func.count(UsageRecord.id),
+                                    func.coalesce(func.sum(UsageRecord.input_tokens), 0),
+                                    func.coalesce(func.sum(UsageRecord.dancoin_cost), 0),
+                                ).where(UsageRecord.metric == "embedding_calls")
+                            )
+                        ).one()
+                    print(
+                        "CATALOG_ACCEPTANCE "
+                        + json.dumps(
+                            {
+                                "phase": "billed_fixture",
+                                "provider": "deterministic",
+                                "usage_records": billed[0],
+                                "prompt_tokens": int(billed[1]),
+                                "cost_dancoin": str(billed[2]),
+                            }
+                        )
+                    )
                     # A project without a selected model gets keyword-only data, no paid calls.
                     keyword_project, keyword_source = str(uuid4()), str(uuid4())
                     calls = provider.calls
@@ -801,6 +824,34 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                     assert (await active(keyword_project)).indexed_products == 1
                     assert provider.calls == calls
                     # Purge deletes paid cache across all generations, retaining billing facts.
+                    from ai_seller_core.persistence.access_policy import AccountRole, Principal
+                    from ai_seller_core.persistence.catalog import request_catalog_reindex
+
+                    async with factory() as db, db.begin():
+                        rebuild = await request_catalog_reindex(
+                            db,
+                            principal=Principal(
+                                "index-test",
+                                account,
+                                AccountRole.OWNER,
+                                frozenset({"projects:read", "projects:write"}),
+                            ),
+                            project_id=keyword_project,
+                            expected_revision=0,
+                        )
+                        assert rebuild["model_id"] is None and rebuild["model_version"] is None
+                    rebuild_worker = Worker(
+                        queue="catalog_reindex",
+                        handlers=handlers,
+                        settings=cfg,
+                        session_factory=factory,
+                        worker_id="keyword-rebuild",
+                    )
+                    claimed = await rebuild_worker._claim()
+                    assert claimed and claimed.id == rebuild["job_id"]
+                    await rebuild_worker._execute(claimed)
+                    assert (await active(keyword_project)).id == rebuild["id"]
+                    assert provider.calls == calls
                     from ai_seller_core.persistence.project_deletion import _delete_project_rows
 
                     await index.delete_project_documents(project)

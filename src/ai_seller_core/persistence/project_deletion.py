@@ -79,6 +79,12 @@ async def restore_project(
     system_actor: str | None = None,
 ) -> bool:
     now = now or datetime.now(UTC)
+    from ai_seller_core.persistence.search_lifecycle import project_search_lock
+
+    if not await session.scalar(
+        text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": project_search_lock(project_id)}
+    ):
+        return False
     retention_days = get_settings().project_deletion_retention_days
     project = await session.scalar(
         select(Project).where(Project.id == project_id).with_for_update()
@@ -120,6 +126,7 @@ async def purge_due_project_deletions(
     search_index: ProjectSearchCleanup | None,
     *,
     now: datetime | None = None,
+    project_ids: set[str] | None = None,
 ) -> int:
     now = now or datetime.now(UTC)
     retention_days = get_settings().project_deletion_retention_days
@@ -134,6 +141,11 @@ async def purge_due_project_deletions(
             .where(
                 ProjectDeletionRequest.status == "pending",
                 ProjectDeletionRequest.requested_at <= cutoff,
+                *(
+                    [ProjectDeletionRequest.project_id.in_(project_ids)]
+                    if project_ids is not None
+                    else []
+                ),
             )
             .order_by(ProjectDeletionRequest.requested_at)
             .with_for_update(skip_locked=True)
@@ -172,7 +184,9 @@ async def purge_due_project_deletions(
 
 
 async def projects_due_for_search_cleanup(
-    session: AsyncSession, *, now: datetime | None = None,
+    session: AsyncSession,
+    *,
+    now: datetime | None = None,
 ) -> list[str]:
     """Read candidates in a short transaction, before waiting for external deletion."""
     now = now or datetime.now(UTC)
@@ -180,17 +194,19 @@ async def projects_due_for_search_cleanup(
     if retention_days is None:
         raise RuntimeError("Project deletion retention is required")
     cutoff = now - timedelta(days=retention_days)
-    candidates = (await session.scalars(
-        select(ProjectDeletionRequest.project_id)
-        .join(Project, Project.id == ProjectDeletionRequest.project_id)
-        .where(
-            ProjectDeletionRequest.status == "pending",
-            ProjectDeletionRequest.requested_at <= cutoff,
-            Project.status == "archived",
+    candidates = (
+        await session.scalars(
+            select(ProjectDeletionRequest.project_id)
+            .join(Project, Project.id == ProjectDeletionRequest.project_id)
+            .where(
+                ProjectDeletionRequest.status == "pending",
+                ProjectDeletionRequest.requested_at <= cutoff,
+                Project.status == "archived",
+            )
+            .order_by(ProjectDeletionRequest.requested_at)
+            .limit(100)
         )
-        .order_by(ProjectDeletionRequest.requested_at)
-        .limit(100)
-    )).all()
+    ).all()
     result = []
     for project_id in candidates:
         if await _retention_elapsed(session, project_id, cutoff):
@@ -223,6 +239,7 @@ async def _retention_elapsed(
         ("catalog_upload_parts", "project_id", ("updated_at",)),
         ("catalog_import_staging", "project_id", ("updated_at",)),
         ("catalog_index_operations", "project_id", ("updated_at",)),
+        ("knowledge_index_operations", "project_id", ("created_at",)),
         ("catalog_embedding_cache", "project_id", ("updated_at",)),
         ("channels", "project_id", ("created_at", "updated_at")),
         ("chat_messages", "project_id", ("created_at",)),
@@ -293,6 +310,7 @@ async def _delete_project_rows(session: AsyncSession, project_id: str) -> None:
         "catalog_settings",
         "catalog_search_rate_limits",
         "catalog_index_operations",
+        "knowledge_index_operations",
         "catalog_embedding_cache",
         "lead_items",
         "leads",

@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -45,7 +46,9 @@ def test_catalog_step1_server_migration_constraints_and_purge():
             max_overflow=0,
             connect_args={"server_settings": {"search_path": schema}},
         )
-        config = Config("alembic.ini")
+        root = Path(__file__).resolve().parents[1]
+        config = Config(str(root / "alembic.ini"))
+        config.set_main_option("script_location", str(root / "migrations"))
 
         def revision(connection, target, downgrade=False):
             config.attributes["connection"] = connection
@@ -76,6 +79,9 @@ def test_catalog_step1_server_migration_constraints_and_purge():
                 ]:
                     await connection.execute(text(sql))
                 await connection.run_sync(revision, NEW_HEAD)
+                # The historical migration is applied first; current ORM/purge
+                # checks require all subsequent schema additions as well.
+                await connection.run_sync(revision, "head")
 
             async with AsyncSession(engine, expire_on_commit=False) as session:
 

@@ -15,6 +15,7 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogUploadPart,
     CatalogUploadSession,
 )
+from ai_seller_core.persistence.models import Project
 
 
 def build_catalog_upload_handlers(*, session_factory, settings):
@@ -23,6 +24,15 @@ def build_catalog_upload_handlers(*, session_factory, settings):
     async def verify(payload):
         async with session_factory() as session:
             async with session.begin():
+                if (
+                    await session.scalar(
+                        select(Project.status)
+                        .where(Project.id == payload["project_id"])
+                        .with_for_update(key_share=True)
+                    )
+                    != "active"
+                ):
+                    return
                 record = await service.get_import(
                     session, payload["project_id"], payload["import_id"], lock=True
                 )
@@ -85,6 +95,15 @@ def build_catalog_upload_handlers(*, session_factory, settings):
     async def preview(payload):
         async with session_factory() as session:
             async with session.begin():
+                if (
+                    await session.scalar(
+                        select(Project.status)
+                        .where(Project.id == payload["project_id"])
+                        .with_for_update(key_share=True)
+                    )
+                    != "active"
+                ):
+                    return
                 record = await service.get_import(
                     session, payload["project_id"], payload["import_id"], lock=True
                 )

@@ -232,6 +232,13 @@ AS jsonb)
 
 
 async def validate_relations(session, record):
+    # Without a mapped parent field every staged row is a root. The merged patch
+    # graph is still checked at finalization; avoid a large recursive anti-join here.
+    if not any(
+        "parent_external_id" in item.get("columns", {})
+        for item in record.mapping_snapshot.get("files", [])
+    ):
+        return
     await reject_rows(
         session,
         record.project_id,
@@ -244,55 +251,49 @@ async def validate_relations(session, record):
     retained = """EXISTS (SELECT 1 FROM products p WHERE p.project_id=s.project_id
         AND p.source_id=:source AND p.external_id=s.normalized->>'parent_external_id'
 AND p.status='active')"""
+    # Project-local temporary graph supplies real statistics and indexes. A
+    # correlated anti-join against a recursive CTE can otherwise be quadratic.
     await session.execute(
         text(
-            """
-        WITH RECURSIVE reachable AS (
-          SELECT s.external_id, 0 depth FROM catalog_import_staging s
-          WHERE s.project_id=:project AND s.import_id=:import AND s.status='valid'
-          AND ((s.normalized->>'parent_external_id') IS NULL OR
-              (:patch AND """
+            """CREATE TEMP TABLE catalog_validation_graph ON COMMIT DROP AS
+        SELECT s.external_id, s.normalized->>'parent_external_id' parent_external_id,
+          (:patch AND """
             + retained
             + """ AND NOT EXISTS (
-                SELECT 1 FROM catalog_import_staging t WHERE t.project_id=s.project_id
-                  AND t.import_id=s.import_id AND
-t.external_id=s.normalized->>'parent_external_id')))
-          UNION ALL
-          SELECT child.external_id, parent.depth + 1 FROM catalog_import_staging child
-JOIN reachable parent
-            ON child.normalized->>'parent_external_id'=parent.external_id
-          WHERE child.project_id=:project AND child.import_id=:import AND
-child.status='valid' AND parent.depth < 64
-        ), changed AS (
-          UPDATE catalog_import_staging s SET status='rejected'
-          WHERE s.project_id=:project AND s.import_id=:import AND s.status='valid'
-            AND NOT EXISTS (SELECT 1 FROM reachable r WHERE r.external_id=s.external_id)
-          RETURNING s.*
-        )
-        INSERT INTO catalog_import_errors (id,project_id,import_id,upload_id,row_number,
-source_row_number,sheet_name,field_name,error_code,error_message,category,details)
-        SELECT
-gen_random_uuid()::text,project_id,import_id,upload_id,row_number,source_row_number,
-sheet_name,'parent_external_id','invalid_parent_chain',:message,'completeness-critical',
-          CAST(:details AS jsonb) FROM changed
-        ON CONFLICT (project_id,import_id,row_number) DO NOTHING
-        """
+            SELECT 1 FROM catalog_import_staging t WHERE t.project_id=s.project_id
+            AND t.import_id=s.import_id AND t.external_id=s.normalized->>'parent_external_id'
+          )) retained_root
+        FROM catalog_import_staging s WHERE s.project_id=:project AND s.import_id=:import
+          AND s.status='valid' AND s.external_id IS NOT NULL"""
         ),
         {
             "project": record.project_id,
             "import": record.id,
             "source": record.source_id,
             "patch": record.mode == "patch",
-            "message": "Недопустимая родительская цепочка (глубина до 64).",
-            "details": json.dumps(
-                [
-                    {
-                        "field": "parent_external_id",
-                        "code": "invalid_parent_chain",
-                        "message": "Недопустимая родительская цепочка (глубина до 64).",
-                        "severity": "error",
-                    }
-                ]
-            ),
         },
+    )
+    await session.execute(text("CREATE UNIQUE INDEX ON catalog_validation_graph(external_id)"))
+    await session.execute(text("CREATE INDEX ON catalog_validation_graph(parent_external_id)"))
+    await session.execute(text("ANALYZE catalog_validation_graph"))
+    await session.execute(
+        text("""CREATE TEMP TABLE catalog_validation_reachable ON COMMIT DROP AS
+        WITH RECURSIVE reachable AS (
+          SELECT external_id, 0 depth FROM catalog_validation_graph
+          WHERE parent_external_id IS NULL OR retained_root
+          UNION ALL
+          SELECT child.external_id, parent.depth+1 FROM catalog_validation_graph child
+          JOIN reachable parent ON child.parent_external_id=parent.external_id WHERE parent.depth<64
+        ) SELECT DISTINCT external_id FROM reachable""")
+    )
+    await session.execute(text("CREATE UNIQUE INDEX ON catalog_validation_reachable(external_id)"))
+    await session.execute(text("ANALYZE catalog_validation_reachable"))
+    await reject_rows(
+        session,
+        record.project_id,
+        record.id,
+        "NOT EXISTS (SELECT 1 FROM catalog_validation_reachable r "
+        "WHERE r.external_id=s.external_id)",
+        "invalid_parent_chain",
+        "parent_external_id",
     )

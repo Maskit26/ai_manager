@@ -527,6 +527,11 @@ class KbChunk(Base):
 
 
 class KnowledgeGeneration(Base):
+    search_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    search_integrity_status: Mapped[str] = mapped_column(
+        String(20), default="unknown", server_default="unknown"
+    )
+    search_integrity_error: Mapped[str | None] = mapped_column(String(100))
     __tablename__ = "knowledge_generations"
     __table_args__ = (
         UniqueConstraint(

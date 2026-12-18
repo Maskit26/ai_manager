@@ -96,19 +96,36 @@ def project_document(product, generation, vector, spaces=()):
     return doc
 
 
-def document_batches(documents, *, byte_limit=MAX_BATCH_BYTES, count_limit=1000):
-    batch, size = [], 2
-    for doc in documents:
+class DocumentBatchBuffer:
+    def __init__(self, *, byte_limit=MAX_BATCH_BYTES, count_limit=1000):
+        self.byte_limit, self.count_limit = byte_limit, count_limit
+        self.batch, self.size = [], 2
+
+    def append(self, doc):
         length = len(canonical(doc))
-        if length + 2 > byte_limit:
+        if length + 2 > self.byte_limit:
             raise CatalogIndexingError("index_document_too_large")
-        if batch and (len(batch) >= count_limit or size + length + 1 > byte_limit):
-            yield batch
-            batch, size = [], 2
-        size += length + bool(batch)
-        batch.append(doc)
-    if batch:
-        yield batch
+        ready = None
+        if self.batch and (
+            len(self.batch) >= self.count_limit or self.size + length + 1 > self.byte_limit
+        ):
+            ready = self.finish()
+        self.size += length + bool(self.batch)
+        self.batch.append(doc)
+        return ready
+
+    def finish(self):
+        batch, self.batch, self.size = self.batch, [], 2
+        return batch
+
+
+def document_batches(documents, *, byte_limit=MAX_BATCH_BYTES, count_limit=1000):
+    buffer = DocumentBatchBuffer(byte_limit=byte_limit, count_limit=count_limit)
+    for doc in documents:
+        if ready := buffer.append(doc):
+            yield ready
+    if ready := buffer.finish():
+        yield ready
 
 
 async def fence(session, project_id):
@@ -361,6 +378,27 @@ def build_catalog_indexing_handlers(*, session_factory, embedding_provider_facto
                 )
                 await drain_operations(session_factory, search_index, project_id, generation_id)
                 last_id = ""
+                buffer = DocumentBatchBuffer()
+
+                async def publish_batch(
+                    batch, generation_snapshot=generation, revision_snapshot=revision
+                ):
+                    # Search transport batches are independent of paid embedding pages.
+                    await prepare_operation(
+                        session_factory,
+                        search_index,
+                        generation_snapshot,
+                        "upsert",
+                        {"documents": batch},
+                        f"upsert:{revision_snapshot}:{context.attempt}:{digest(batch)}",
+                    )
+                    await drain_operations(session_factory, search_index, project_id, generation_id)
+                    async with session_factory() as session, session.begin():
+                        current = await state(session, project_id, generation_id)
+                        current.indexed_products = min(
+                            current.total_products, current.indexed_products + len(batch)
+                        )
+
                 while True:
                     async with session_factory() as session, session.begin():
                         generation = await state(session, project_id, generation_id)
@@ -395,25 +433,12 @@ def build_catalog_indexing_handlers(*, session_factory, embedding_provider_facto
                         project_document(p, generation, v, spaces)
                         for p, v in zip(products, vectors, strict=True)
                     ]
-                    for batch in document_batches(docs):
-                        # Attempts have distinct writes: a retry cleanup must be followed by
-                        # a fresh replay, even when a prior attempt's receipt was succeeded.
-                        await prepare_operation(
-                            session_factory,
-                            search_index,
-                            generation,
-                            "upsert",
-                            {"documents": batch},
-                            f"upsert:{revision}:{context.attempt}:{digest(batch)}",
-                        )
-                    await drain_operations(session_factory, search_index, project_id, generation_id)
-                    async with session_factory() as session, session.begin():
-                        generation = await state(session, project_id, generation_id)
-                        generation.indexed_products = min(
-                            generation.total_products,
-                            generation.indexed_products + len(products),
-                        )
+                    for doc in docs:
+                        if batch := buffer.append(doc):
+                            await publish_batch(batch)
                     last_id = products[-1].id
+                if batch := buffer.finish():
+                    await publish_batch(batch)
                 expected = await expected_fingerprint(
                     session_factory,
                     project_id,

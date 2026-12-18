@@ -406,6 +406,8 @@ class MeilisearchIndex:
         model_id: str,
         model_version: int,
         documents: list[dict[str, object]],
+        session_factory=None,
+        operation_id=None,
     ) -> None:
         _scope(project_id, generation_id)
         if not documents or len(documents) > 1000:
@@ -449,6 +451,11 @@ class MeilisearchIndex:
             document["_vectors"][space] = selected
         if len(json.dumps(output).encode()) > MAX_BATCH_BYTES:
             raise ValueError("Serialized vector slots exceed knowledge batch limit")
+        if session_factory is not None:
+            await self._tracked_knowledge_upsert(
+                session_factory, project_id, generation_id, operation_id, output
+            )
+            return
         await self._wait(
             await self._request(
                 "POST",
@@ -456,6 +463,7 @@ class MeilisearchIndex:
                 body=output,
             )
         )
+
 
     async def search_knowledge_documents(
         self,
@@ -535,6 +543,15 @@ class MeilisearchIndex:
             await self._delete(index, scope)
 
     async def submit_catalog_operation(self, session_factory, *, project_id, operation_id):
+        from ai_seller_core.persistence.search_lifecycle import project_search_guard
+
+        async with project_search_guard(session_factory, project_id):
+            return await self._submit_catalog_operation(
+                session_factory, project_id=project_id, operation_id=operation_id
+            )
+
+
+    async def _submit_catalog_operation(self, session_factory, *, project_id, operation_id):
         """Persist submitting before I/O, then the receipt; never resend an ambiguous write.
 
         Projection, revision/generation orchestration and reconciliation belong to step 7.
@@ -613,8 +630,10 @@ class MeilisearchIndex:
             uid = self.task_uid(await self._request(method, path, body=body))
         except SearchSubmissionAmbiguousError:
             error = "submission_unconfirmed"
-        except SearchIndexOperationError:
+        except SearchRequestRejectedError:
             error = "submission_rejected"
+        except SearchIndexOperationError:
+            error = "submission_unconfirmed"
         async with session_factory() as session, session.begin():
             operation = await session.scalar(
                 select(CatalogIndexOperation)
@@ -650,6 +669,7 @@ class MeilisearchIndex:
             if operation.status == "failed":
                 operation.completed_at = datetime.now(UTC)
         return uid
+
 
     async def catalog_vector_spaces(self):
         spaces = await self._request("GET", f"indexes/{self.products}/settings/embedders")
@@ -801,6 +821,142 @@ class MeilisearchIndex:
             else:
                 operation.available_at = datetime.now(UTC) + timedelta(seconds=delay)
             return operation.status
+
+
+    async def _tracked_knowledge_upsert(self, factory, project_id, generation_id, key, documents):
+        from sqlalchemy import select
+
+        from ai_seller_core.persistence.catalog_pipeline_models import KnowledgeIndexOperation
+        from ai_seller_core.persistence.search_lifecycle import project_search_guard
+
+        digest = hashlib.sha256(
+            json.dumps(
+                documents,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode()
+        ).hexdigest()
+        if not isinstance(key, str) or not 1 <= len(key) <= 200:
+            raise ValueError("A durable knowledge write identity is required")
+        async with project_search_guard(factory, project_id):
+            async with factory() as session, session.begin():
+                operation = await session.scalar(
+                    select(KnowledgeIndexOperation)
+                    .where(
+                        KnowledgeIndexOperation.project_id == project_id,
+                        KnowledgeIndexOperation.operation_key == key,
+                    )
+                    .with_for_update()
+                )
+                if operation is None:
+                    operation = KnowledgeIndexOperation(
+                        project_id=project_id,
+                        generation_id=generation_id,
+                        operation_key=key,
+                        index_name=self.knowledge,
+                        request_hash=digest,
+                        status="submitting",
+                    )
+                    session.add(operation)
+                    await session.flush()
+                    fresh = True
+                else:
+                    fresh = False
+                    if operation.request_hash != digest or operation.generation_id != generation_id:
+                        raise SearchIndexOperationError("Knowledge search receipt identity changed")
+                uid, operation_id = operation.task_uid, operation.id
+                if not fresh and uid is None:
+                    raise SearchIndexOperationError(
+                        "Knowledge search submission requires reconciliation"
+                    )
+            if fresh:
+                try:
+                    uid = self.task_uid(
+                        await self._request(
+                            "POST", f"indexes/{self.knowledge}/documents", body=documents
+                        )
+                    )
+                except BaseException as error:
+                    async with factory() as session, session.begin():
+                        operation = await session.get(KnowledgeIndexOperation, operation_id)
+                        operation.status = (
+                            "failed"
+                            if isinstance(error, SearchRequestRejectedError)
+                            else "ambiguous"
+                        )
+                    raise
+                async with factory() as session, session.begin():
+                    operation = await session.get(KnowledgeIndexOperation, operation_id)
+                    operation.task_uid, operation.status = uid, "enqueued"
+            await self.wait_task(uid, index_uid=self.knowledge)
+            async with factory() as session, session.begin():
+                operation = await session.get(KnowledgeIndexOperation, operation_id)
+                operation.status = "succeeded"
+
+
+    async def confirm_project_writes(self, factory, project_id):
+        """Called under the exclusive purge barrier; never cancel another tenant's tasks."""
+        from sqlalchemy import select
+
+        from ai_seller_core.persistence.catalog_pipeline_models import (
+            CatalogIndexOperation,
+            KnowledgeIndexOperation,
+        )
+
+        async with factory() as session:
+            operations = list(
+                (
+                    await session.scalars(
+                        select(CatalogIndexOperation).where(
+                            CatalogIndexOperation.project_id == project_id,
+                            CatalogIndexOperation.status.not_in(["pending", "succeeded"]),
+                        )
+                    )
+                ).all()
+            )
+            operations += list(
+                (
+                    await session.scalars(
+                        select(KnowledgeIndexOperation).where(
+                            KnowledgeIndexOperation.project_id == project_id,
+                            KnowledgeIndexOperation.status != "succeeded",
+                        )
+                    )
+                ).all()
+            )
+        for operation in operations:
+            if operation.task_uid is None:
+                if operation.status == "failed":
+                    continue
+                raise SearchIndexCleanupError("A search submission has no confirmed receipt")
+            if operation.index_name not in (self.products, self.knowledge):
+                raise SearchIndexCleanupError("A search receipt references an unconfigured index")
+            try:
+                task = await self.poll_task(operation.task_uid, index_uid=operation.index_name)
+                if task.status not in {"succeeded", "failed", "canceled"}:
+                    raise SearchIndexCleanupError("A project search write is still pending")
+            except SearchIndexOperationError as error:
+                raise SearchIndexCleanupError("A project search receipt is unconfirmed") from error
+
+
+    async def scoped_document_count(self, *, project_id, generation_id, knowledge=False):
+        index = self.knowledge if knowledge else self.products
+        data = await self._request(
+            "POST",
+            f"indexes/{index}/documents/fetch",
+            body={
+                "filter": _scope(project_id, generation_id, "kb_chunk" if knowledge else "product"),
+                "fields": ["id"],
+                "limit": 0,
+            },
+        )
+        total = data.get("total")
+        if type(total) is not int or total < 0 or data.get("results") != []:
+            raise SearchIndexOperationError("Invalid scoped document count")
+        return total
+
 
 
 @asynccontextmanager

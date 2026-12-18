@@ -184,6 +184,8 @@ PATCH частичный: пропуск сохраняет поле, null от�
 
 ## 7. Ошибки и повтор запросов
 
+Шаг 10 добавляет к поколениям search_checked_at/search_integrity_status/search_integrity_error. Показывать mismatch/unavailable как проблему поисковой копии; 503 catalog_index_unhealthy не означает отсутствие товара. Перестройка по прежним API требует отдельного действия пользователя; при пустом выборе модели каталог можно восстановить в keyword-only режиме без embedding. Подробности — [CATALOG_OPERATIONS](CATALOG_OPERATIONS.md).
+
 Python возвращает `{error:{code,message,request_id,details}}`; BFF сохраняет HTTP status, JSON и request_id, не превращает ошибки в HTTP 200 и не показывает stack trace. Текст message — для отображения, логика UI опирается на code/status. Валидация полей содержит details с field/reason. Прокси может вернуть HTML/пустой ответ (например, nginx 413): BFF нормализует его как собственную транспортную ошибку, не выдавая за JSON Python.
 
 | HTTP | Реакция компонента |

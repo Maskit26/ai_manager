@@ -33,11 +33,13 @@ BACKGROUND_QUEUES = (
 async def _run_maintenance(stop_event, *, settings, session_factory, search_index):
     from ai_seller_core.jobs.catalog_upload_cleanup import run_maintenance as uploads
     from ai_seller_core.jobs.project_deletion_scheduler import run_maintenance as platform
+    from ai_seller_core.jobs.search_reconciliation import run_maintenance as search_checks
 
     while not stop_event.is_set():
         for name, run in (
             ("catalog_uploads", lambda: uploads(session_factory, settings)),
             ("platform", lambda: platform(session_factory, settings, search_index)),
+            ("search_integrity", lambda: search_checks(session_factory, search_index)),
         ):
             if stop_event.is_set():
                 break

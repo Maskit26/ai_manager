@@ -2,7 +2,9 @@
 
 import asyncio
 import hashlib
+import json
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -14,7 +16,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.security import SecurityScopes
 from httpx import ASGITransport, AsyncClient
 from openpyxl import Workbook
-from sqlalchemy import insert, text, update
+from pydantic import SecretStr
+from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_seller_core.api.auth import get_current_principal
@@ -22,6 +25,7 @@ from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router
 from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
 from ai_seller_core.core.config import Settings
+from ai_seller_core.jobs.catalog_indexing import build_catalog_indexing_handlers
 from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
 from ai_seller_core.jobs.worker import Worker
 from ai_seller_core.main import JsonBodyLimitMiddleware
@@ -29,17 +33,32 @@ from ai_seller_core.persistence.access_policy import AccountRole, Principal, mis
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.catalog_pipeline_models import CatalogUploadSession
 from ai_seller_core.persistence.catalog_upload_service import cleanup_catalog_uploads, prefix
+from ai_seller_core.persistence.meilisearch import (
+    INDEX_ACTIONS,
+    SEARCH_ACTIONS,
+    search_index_lifespan,
+)
 from ai_seller_core.persistence.models import (
     Account,
     AccountMembership,
     BackgroundJob,
     CatalogImport,
+    Product,
     Project,
     ProjectOperator,
     Subscription,
     TariffPlan,
     User,
 )
+
+
+def peak_rss_kib():
+    try:
+        import resource
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    except ImportError:
+        return None
 
 
 def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
@@ -263,7 +282,9 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 )
                 assert source.status_code == 200, source.text
                 revision = source.json()["revision"]
-                body = b"id;name\n" + (b"00001;" + b"x" * 170 + b"\n") * 101000
+                body = b"id;name\n" + b"".join(
+                    f"p{i:06d};".encode() + b"x" * 170 + b"\n" for i in range(101000)
+                )
                 assert 17 * 1024**2 <= len(body) < 18 * 1024**2
 
                 async def draft(payload=body, key="import", declared_hash=None, fmt="csv"):
@@ -404,6 +425,91 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 sample = await client.get(path + "/preview")
                 assert sample.json()["ready"], sample.text
                 assert len(sample.json()["files"][0]["sheets"][0]["sample_rows"]) == 5
+
+                async def validate_large(import_path, rows, columns, *, publish=False):
+                    started = time.perf_counter()
+                    state = await client.get(import_path)
+                    mapped = await client.patch(
+                        import_path + "/mapping",
+                        json={
+                            "source_revision": revision,
+                            "mapping": {
+                                "files": [
+                                    {
+                                        "file_key": "main",
+                                        "sheets": ["Products"] if publish else [],
+                                        "columns": columns,
+                                    }
+                                ]
+                            },
+                        },
+                        headers={
+                            "If-Match": state.headers["etag"],
+                            "Idempotency-Key": str(uuid4()),
+                        },
+                    )
+                    assert mapped.status_code == 200, mapped.text
+                    requested = await client.post(
+                        import_path + "/start",
+                        json={},
+                        headers={
+                            "If-Match": mapped.headers["etag"],
+                            "Idempotency-Key": str(uuid4()),
+                        },
+                    )
+                    assert requested.status_code == 202, requested.text
+                    parser = Worker(
+                        queue="catalog_import",
+                        settings=cfg,
+                        session_factory=factory,
+                        handlers=build_catalog_upload_handlers(
+                            session_factory=factory, settings=cfg
+                        ),
+                    )
+                    claimed = await parser._claim()
+                    assert claimed and claimed.id == requested.json()["operation_id"]
+                    await parser._execute(claimed)
+                    state = await client.get(import_path)
+                    assert state.json()["status"] == "validated", state.text
+                    assert state.json()["progress"]["processed"] == rows, state.text
+                    assert state.json()["error_count"] == 0
+                    parse_seconds = time.perf_counter() - started
+                    if publish:
+                        requested = await client.post(
+                            import_path + "/finalize",
+                            json={},
+                            headers={
+                                "If-Match": state.headers["etag"],
+                                "Idempotency-Key": str(uuid4()),
+                            },
+                        )
+                        assert requested.status_code == 202, requested.text
+                        claimed = await parser._claim()
+                        assert claimed and claimed.id == requested.json()["operation_id"]
+                        await parser._execute(claimed)
+                        state = await client.get(import_path)
+                        assert state.json()["status"] == "completed", state.text
+                    storage_bytes = sum(
+                        p.stat().st_size
+                        for p in Path(cfg.catalog_upload_storage_root).rglob("*")
+                        if p.is_file()
+                    )
+                    print(
+                        "CATALOG_ACCEPTANCE "
+                        + json.dumps(
+                            {
+                                "format": "xlsx" if publish else "csv",
+                                "rows": rows,
+                                "file_bytes": len(xlsx) if publish else len(body),
+                                "parse_seconds": round(parse_seconds, 3),
+                                "parse_finalize_seconds": round(time.perf_counter() - started, 3),
+                                "test_process_peak_rss_kib": peak_rss_kib(),
+                                "private_storage_bytes": storage_bytes,
+                            }
+                        )
+                    )
+
+                await validate_large(path, 101000, {"external_id": 1, "name": 2})
                 state = await client.get(path)
                 cancelled = await client.post(
                     path + "/cancel",
@@ -512,9 +618,9 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 # Exercise XLSX through the same HTTP and durable worker path, not just storage.
                 workbook = Workbook(write_only=True)
                 sheet = workbook.create_sheet("Products")
-                sheet.append(["id", "name"])
+                sheet.append(["id", "name", "description"])
                 for number in range(23000):
-                    sheet.append([str(number), os.urandom(720).hex()])
+                    sheet.append([str(number), "Product " + str(number), os.urandom(720).hex()])
                 xlsx_path = tmp_path / "real-large.xlsx"
                 workbook.save(xlsx_path)
                 xlsx = xlsx_path.read_bytes()
@@ -564,6 +670,123 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 await run_job(result.json()["operation_id"])
                 sample = (await client.get(xpath + "/preview")).json()
                 assert sample["ready"] and sample["files"][0]["sheets"][0]["name"] == "Products"
+                await validate_large(
+                    xpath, 23000, {"external_id": 1, "name": 2, "description": 3}, publish=True
+                )
+                # Large-file PostgreSQL publication proceeds into the real indexing adapter.
+                credentials = os.environ.get("MEILISEARCH_TEST_MASTER_KEY_FILE")
+                if credentials:
+                    raw = Path(credentials).read_text()
+                    master = next(
+                        line.split("=", 1)[1].strip().strip("\"'")
+                        for line in raw.splitlines()
+                        if line.startswith("MEILI_MASTER_KEY=")
+                    )
+                    suffix = uuid4().hex
+                    index_cfg = cfg.model_copy(
+                        update={
+                            "meilisearch_index_products": "test_products_" + suffix,
+                            "meilisearch_index_kb_chunks": "test_knowledge_" + suffix,
+                        }
+                    )
+                    async with search_index_lifespan(
+                        index_cfg, admin_key=SecretStr(master)
+                    ) as admin:
+                        keys = []
+                        try:
+                            await admin.provision()
+                            for role, actions in (
+                                ("read", SEARCH_ACTIONS),
+                                ("write", INDEX_ACTIONS),
+                            ):
+                                keys.append(
+                                    await admin._request(
+                                        "POST",
+                                        "keys",
+                                        body={
+                                            "name": "temporary-acceptance-" + role + suffix,
+                                            "actions": actions,
+                                            "indexes": [admin.products, admin.knowledge],
+                                            "expiresAt": None,
+                                        },
+                                        admin=True,
+                                    )
+                                )
+                            configured = index_cfg.model_copy(
+                                update={
+                                    "meilisearch_search_api_key": SecretStr(keys[0]["key"]),
+                                    "meilisearch_api_key": SecretStr(keys[1]["key"]),
+                                }
+                            )
+                            async with search_index_lifespan(configured) as index:
+                                started = time.perf_counter()
+                                sync = Worker(
+                                    queue="catalog_sync",
+                                    settings=configured,
+                                    session_factory=factory,
+                                    handlers=build_catalog_indexing_handlers(
+                                        session_factory=factory,
+                                        embedding_provider_factory=None,
+                                        search_index=index,
+                                    ),
+                                )
+                                claimed = await sync._claim()
+                                assert claimed is not None
+                                await sync._execute(claimed)
+                                state = await client.get(xpath)
+                                assert (
+                                    state.status_code == 200
+                                    and state.json()["indexing"]["status"] == "ready"
+                                ), state.text
+                                assert (
+                                    await index.scoped_document_count(
+                                        project_id=project,
+                                        generation_id=state.json()["indexing"]["generation_id"],
+                                    )
+                                    == 23000
+                                )
+                                async with factory() as db:
+                                    assert (
+                                        await db.scalar(
+                                            select(func.count())
+                                            .select_from(Product)
+                                            .where(Product.project_id == project)
+                                        )
+                                        == 23000
+                                    )
+                                    database_bytes = await db.scalar(
+                                        text(
+                                            "SELECT coalesce(sum(pg_total_relation_size("
+                                            "format('%I.%I',schemaname,tablename)::regclass)),0) "
+                                            "FROM pg_tables WHERE schemaname=current_schema()"
+                                        )
+                                    )
+                                print(
+                                    "CATALOG_ACCEPTANCE "
+                                    + json.dumps(
+                                        {
+                                            "phase": "meilisearch_keyword",
+                                            "rows": 23000,
+                                            "seconds": round(time.perf_counter() - started, 3),
+                                            "embedding_calls": 0,
+                                            "embedding_cost_dancoin": "0",
+                                            "test_process_peak_rss_kib": peak_rss_kib(),
+                                            "temporary_schema_bytes": int(database_bytes),
+                                        }
+                                    )
+                                )
+                        finally:
+                            for name in (admin.products, admin.knowledge):
+                                await admin._wait(
+                                    await admin._request("DELETE", f"indexes/{name}", admin=True),
+                                    admin=True,
+                                )
+                            for key in keys:
+                                response = await admin.client.delete(
+                                    "keys/" + key["uid"],
+                                    headers={"Authorization": "Bearer " + master},
+                                )
+                                assert response.status_code in {204, 404}
 
                 # Multiple files share one manifest and cannot make the import ready partially.
                 book = Workbook(write_only=True)
