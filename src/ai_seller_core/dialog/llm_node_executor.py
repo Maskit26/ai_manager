@@ -227,6 +227,38 @@ class ProviderLLMNodeExecutor:
             agent_prompt=agent_prompt,
             agent_tone=agent_tone,
         )
+        available_tool_names = [
+            str(tool["function"]["name"])
+            for tool in available_tools
+            if isinstance(tool.get("function"), dict) and "name" in tool["function"]
+        ]
+        if available_tool_names:
+            system_prompt += (
+                "\n\nTools connected for this turn: "
+                + ", ".join(available_tool_names)
+                + ". These are callable backend functions supplied with this request. "
+                "When asked about your capabilities, describe these available tools "
+                "by their customer-facing purpose in the user's language, without "
+                "disclosing internal function names, schemas, or implementation details. "
+                "For example, explain that you can find products or consult reference "
+                "materials when the corresponding function is available. Do not claim "
+                "that you cannot see or use the provided tools. "
+                "Use the relevant tool when the request needs catalog or knowledge data. "
+                "Availability does not guarantee data exists or a call will succeed. "
+                "Only claim a lookup succeeded after receiving a successful tool result; "
+                "never invent products, prices, stock, or document contents."
+            )
+        logging.getLogger(__name__).debug(
+            "LLM node tools prepared",
+            extra={
+                "scenario_id": scenario_id,
+                "node_id": node.id,
+                "model_id": model_id,
+                "correlation_id": correlation_id,
+                "tool_names": available_tool_names,
+                "available_tool_count": len(available_tools),
+            },
+        )
         if tools_unavailable:
             system_prompt += (
                 "\n\nTools are not available in this runtime. If the user's request "

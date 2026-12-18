@@ -775,6 +775,64 @@ async def test_llm_node_without_executor_hands_off_safely() -> None:
     assert result.outbound_texts == ()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "allowed_names", [[], ["search_products", "get_product", "knowledge.search"]]
+)
+async def test_connected_search_tools_capabilities_and_diagnostics(allowed_names, caplog):
+    import logging
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
+
+    tools = build_knowledge_search_executor(
+        session_factory=async_sessionmaker(),
+        embedding_provider_factory=lambda _: None,
+        search_index=None,
+    )
+    node = next(node for node in _snapshot_model().nodes if node.id == "collect")
+    node = node.model_copy(update={"allowed_tools": allowed_names})
+
+    class Provider:
+        async def generate(self, *, messages, tools):
+            assert {tool["function"]["name"] for tool in tools} == set(allowed_names)
+            prompt = messages[0]["content"]
+            assert ("Tools connected for this turn:" in prompt) == bool(allowed_names)
+            assert "Tools are not available in this runtime" not in prompt
+            if allowed_names:
+                assert "without disclosing internal function names" in prompt
+                assert "Only claim a lookup succeeded" in prompt
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "I can help find products.",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    with caplog.at_level(logging.DEBUG, logger="ai_seller_core.dialog.llm_node_executor"):
+        await ProviderLLMNodeExecutor(Provider(), tools=tools).execute(
+            node=node,
+            scenario_id="recommend",
+            project_id="project",
+            session_id="session",
+            correlation_id="tools-correlation",
+            message="customer-private-message",
+            history=(),
+            variables={},
+            project_currency="RUB",
+        )
+    record = next(r for r in caplog.records if r.message == "LLM node tools prepared")
+    assert set(record.tool_names) == set(allowed_names)
+    assert record.available_tool_count == len(allowed_names)
+    assert record.correlation_id == "tools-correlation"
+    assert "customer-private-message" not in caplog.text
+
+
 class _Provider:
     def __init__(self, text: str) -> None:
         self.text = text
