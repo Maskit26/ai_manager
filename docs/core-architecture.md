@@ -81,17 +81,17 @@ API проверяет подписанный JWT, срок действия, is
 | Inbox / Event Router | Дедупликация, durable фиксация принятого события, маршрутизация типизированного события |
 | `worker-dialog` / Dialog Runtime | Последовательная обработка диалога, политика, вызовы разрешённых tools и LLM, формирование ответа |
 | Tool Registry / Executor | Публикация разрешённых функций, JSON Schema и серверная валидация/исполнение |
-| Catalog Service / `worker-catalog` | Импорт CSV/XLSX, mapping, проверки полноты, upsert в PostgreSQL |
-| Knowledge Service / `worker-indexing` | Извлечение текста из PDF/DOCX/TXT, разбиение, embeddings и обновление Meilisearch |
+| Catalog Service / `worker-background` | Импорт CSV/XLSX, mapping, проверки полноты, upsert в PostgreSQL |
+| Knowledge Service / `worker-background` | Извлечение текста из PDF/DOCX/TXT, разбиение, embeddings и обновление Meilisearch |
 | LLM Provider Adapter | Вызов единственного выбранного провайдера через внутренний интерфейс, таймауты, классификация ошибок и учёт |
 | Response Composer | Сбор текста и карточек только из проверенных результатов; валидация ответа по MAX capabilities |
 | `worker-delivery` / Outbox | Повторная проверка актуальности ответа и асинхронная доставка в MAX |
 | Lead & Customer | Профиль покупателя, согласие и внутренние заявки |
-| `scheduler` | Восстановление lease, повторные задачи, SLA и проверки health MAX |
+| Периодическое обслуживание внутри `worker-background` | Очистка, retention и reconciliation; другие scheduler-функции добавляются в тот же процесс |
 | Realtime Publisher | Публикация сохранённых сообщений/статусов операторскому интерфейсу или фронту |
 | Audit & Telemetry | Структурированные логи, метрики, события и аудит административных действий |
 
-Профили `api`, `worker-dialog`, `worker-delivery`, `worker-catalog`, `worker-indexing` и `scheduler` запускаются как процессы одного backend-приложения под `systemd`. Они могут быть объединены для ранней разработки, но не должны превращаться в отдельные микросервисы MVP.
+Под `systemd` запускаются четыре процесса приложения: `api`, `worker-dialog`, `worker-delivery`, `worker-background`. Последний объединяет фоновые очереди каталога и БЗ и периодическое обслуживание. Отдельных services/timer под операции каталога нет. Все процессы используют один код приложения и одну модель данных.
 
 ## 4. Сквозная обработка входящего сообщения
 

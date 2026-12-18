@@ -1,4 +1,4 @@
-"""Catalog pipeline state. Execution and public routes are added in later plan steps."""
+"""Project-scoped catalog import, generation and indexing state."""
 
 from datetime import datetime
 from uuid import uuid4
@@ -98,6 +98,7 @@ class CatalogGeneration(ProjectRow, Base):
     embedding_space: Mapped[str | None] = mapped_column(String(100))
     text_preparation_version: Mapped[int] = mapped_column(Integer, server_default="1", default=1)
     target_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    executor_job_id: Mapped[str | None] = mapped_column(String(36))
     status: Mapped[str] = mapped_column(String(20), server_default="building", default="building")
     total_products: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
     indexed_products: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
@@ -322,3 +323,47 @@ class CatalogIndexOperation(ProjectRow, Base):
         DateTime(timezone=True), server_default=func.now()
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class CatalogEmbeddingCache(ProjectRow, Base):
+    """Durable paid-result cache; calling without a vector is never blindly retried."""
+
+    __tablename__ = "catalog_embedding_cache"
+    __table_args__ = owned(
+        __tablename__,
+        UniqueConstraint("project_id", "cache_key", name="uq_catalog_embedding_cache_key"),
+        ForeignKeyConstraint(
+            ["project_id", "product_id"],
+            ["products.project_id", "products.id"],
+            name="fk_catalog_embedding_product",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["model_id", "model_version"],
+            ["llm_models.model_id", "llm_models.version"],
+            name="fk_catalog_embedding_model",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "status IN ('pending','calling','ready','invalid')", name="ck_catalog_embedding_status"
+        ),
+        CheckConstraint(
+            "dimension > 0 AND model_version > 0 AND text_preparation_version > 0",
+            name="ck_catalog_embedding_identity",
+        ),
+        CheckConstraint(
+            "(status = 'ready') = (vector IS NOT NULL)",
+            name="ck_catalog_embedding_result",
+        ),
+        Index("ix_catalog_embedding_operation", "project_id", "operation_id"),
+    )
+    product_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    cache_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    search_text_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    model_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    text_preparation_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    operation_id: Mapped[str | None] = mapped_column(String(200))
+    vector: Mapped[list[float] | None] = mapped_column(JSONB(none_as_null=True))

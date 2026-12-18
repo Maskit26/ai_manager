@@ -68,6 +68,9 @@ def test_catalog_finalization_end_to_end(tmp_path, caplog, quota):
         )
         factory = async_sessionmaker(engine, expire_on_commit=False)
         migration = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        migration.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+        )
 
         def upgrade(connection):
             migration.attributes["connection"] = connection

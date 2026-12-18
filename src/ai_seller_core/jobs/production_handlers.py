@@ -12,6 +12,7 @@ from ai_seller_core.jobs.agent_test_chat_handler import (
     build_agent_test_chat_control_handler,
     build_agent_test_chat_handler,
 )
+from ai_seller_core.jobs.catalog_indexing import build_catalog_indexing_handlers
 from ai_seller_core.jobs.delivery import ChannelSenderRegistry, build_outbox_delivery_handler
 from ai_seller_core.jobs.development_handlers import (
     ApiEventDecoder,
@@ -75,6 +76,11 @@ def build_production_handlers(
         )
 
     return {
+        **build_catalog_indexing_handlers(
+            session_factory=session_factory,
+            embedding_provider_factory=embedding_provider_factory,
+            search_index=knowledge_search_index,
+        ),
         "process_inbound_event": build_inbound_event_handler(
             worker_id=worker_id,
             decoder=ApiEventDecoder(),

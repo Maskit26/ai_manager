@@ -219,7 +219,7 @@ flowchart LR
     Operator["Оператор / кабинет"] --> API["Core API: создать импорт"]
     API --> Storage["Закрытый каталог файлов на сервере"]
     API --> PG[("PostgreSQL: catalog_import + background_job")]
-    PG --> Worker["worker-catalog"]
+    PG --> Worker["worker-background: каталог"]
     Worker --> Parse["CSV / XLSX parser"]
     Parse --> Mapping["Mapping полей + нормализация"]
     Mapping --> Validation{"Валидация строки"}
@@ -236,7 +236,7 @@ flowchart LR
     NextRow -->|"нет"| Complete{"Полный проход и критерии полноты<br/>успешно выполнены?"}
     Complete -->|"нет / ошибки влияют на полноту"| Keep["Не деактивировать отсутствующие товары"]
     Complete -->|"да"| Deactivate["Деактивировать отсутствующие товары"]
-    IndexJob --> Indexer["worker-indexing"]
+    IndexJob --> Indexer["worker-background: индексация"]
     Indexer --> Embed["Embedding provider"]
     Embed --> Meilisearch[("Meilisearch: производный индекс")]
     Error --> Report["Статус и отчёт импорта"]
@@ -333,9 +333,7 @@ flowchart TD
 | `api` | API фронта, webhook ingress MAX, управление и чтение истории |
 | `worker-dialog` | `inbound_dialog`: входящие MAX events, **жизненный цикл сессии** (open_or_resume_session / close_session / commit_turn), Dialog Runtime, LLM и tools |
 | `worker-delivery` | `outbound_delivery`: ответы MAX через Outbox |
-| `worker-catalog` | `catalog_import`: импорт CSV/XLSX и отчёты |
-| `worker-indexing` | `indexing`: embeddings и индексация/удаление Meilisearch vectors |
-| `scheduler` | Повторы, SLA, lease recovery и health MAX |
+| `worker-background` | `catalog_upload`, `catalog_import`, `catalog_sync`, `catalog_reindex`, `knowledge_reindex`; периодическая очистка и обслуживание в том же процессе |
 | PostgreSQL | Бизнес-данные, история, Inbox, durable jobs, Outbox и аудит |
 | Meilisearch | Векторные индексы; источник данных — PostgreSQL/документы |
 | Закрытый каталог файлов на сервере | Исходные файлы импорта и документы в MVP-1 |

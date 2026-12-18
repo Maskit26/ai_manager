@@ -116,6 +116,9 @@ from ai_seller_core.persistence.catalog_models import (
     ProjectKnowledgeSettings as ProjectKnowledgeSettings,
 )
 from ai_seller_core.persistence.catalog_pipeline_models import (
+    CatalogEmbeddingCache as CatalogEmbeddingCache,
+)
+from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogGeneration as CatalogGeneration,
 )
 from ai_seller_core.persistence.catalog_pipeline_models import (

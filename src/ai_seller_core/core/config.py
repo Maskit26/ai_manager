@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     public_api_base_url: AnyHttpUrl | None = None
     job_poll_interval_seconds: float = 1.0
     job_lease_seconds: int = 60
+    background_worker_concurrency: int = Field(default=2, ge=1, le=4)
+    background_maintenance_interval_seconds: int = Field(default=600, ge=10, le=86400)
     project_deletion_retention_days: int | None = Field(default=30, ge=1)
     activity_retention_days: int | None = Field(default=30, ge=1)
     catalog_upload_storage_root: str = ".runtime/catalog_uploads"

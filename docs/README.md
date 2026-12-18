@@ -213,9 +213,7 @@ docs/
 | `api` | REST API и быстрый durable webhook ingress |
 | `worker-dialog` | `inbound_dialog`, Dialog Runtime, tools и постановка ответа в Outbox |
 | `worker-delivery` | `outbound_delivery`, повторяемая отправка MAX |
-| `worker-catalog` | Импорт и проверка полноты каталога |
-| `worker-indexing` | Embeddings, индексация и удаление векторов |
-| `scheduler` | SLA, повторные задачи, восстановление lease, health checks, **billing jobs (гранты, списания, инвойсы, grace period)** |
+| `worker-background` | Общий ограниченный pool: импорт каталога, БЗ, индексация, очистка и периодическое обслуживание. Новые scheduler/billing jobs подключаются здесь без отдельных служб |
 
 PostgreSQL является источником истины для бизнес-данных, Inbox, Outbox и фоновых задач. Redis в MVP-1 не обязателен и может использоваться только как ускоритель пробуждения/координации; потеря Redis не должна терять задания. Meilisearch содержит восстанавливаемые поисковые индексы, а не авторитетные цены и остатки.
 

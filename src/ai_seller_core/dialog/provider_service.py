@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -300,6 +300,8 @@ async def run_billed_embedding_call(
     texts: list[str],
     period_start: datetime | None = None,
     period_end: datetime | None = None,
+    persist_response: Callable[[AsyncSession, EmbeddingResult], Awaitable[None]] | None = None,
+    before_reserve: Callable[[AsyncSession], Awaitable[None]] | None = None,
 ) -> LLMHandoffResult[EmbeddingResult]:
     if provider.model_id != model_id:
         raise ProviderConfigurationError(
@@ -336,6 +338,8 @@ async def run_billed_embedding_call(
         period_start=period_start,
         period_end=period_end,
         usage_metric="embedding_calls",
+        persist_response=persist_response,
+        before_reserve=before_reserve,
     )
 
 

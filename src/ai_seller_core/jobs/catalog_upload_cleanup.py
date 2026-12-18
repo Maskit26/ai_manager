@@ -17,17 +17,22 @@ from ai_seller_core.persistence.catalog_upload_service import cleanup_catalog_up
 
 async def run_once():
     settings = get_settings()
-    storage = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
     async with database_lifespan(settings):
-        factory = get_session_factory()
-        count = await cleanup_catalog_uploads(factory, settings, storage)
-        async with factory() as session, session.begin():
-            uploads = (await session.scalars(select(CatalogUploadSession))).all()
-            active = {prefix(upload) for upload in uploads}
-        await storage.cleanup_orphans(
-            active, datetime.now(UTC) - timedelta(seconds=settings.catalog_upload_ttl_seconds)
-        )
+        return await run_maintenance(get_session_factory(), settings)
+
+
+async def run_maintenance(factory, settings):
+    """Use the background process's existing DB lifespan; no extra process or timer."""
+    storage = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
+    count = await cleanup_catalog_uploads(factory, settings, storage)
+    async with factory() as session, session.begin():
+        uploads = (await session.scalars(select(CatalogUploadSession))).all()
+        active = {prefix(upload) for upload in uploads}
+    await storage.cleanup_orphans(
+        active, datetime.now(UTC) - timedelta(seconds=settings.catalog_upload_ttl_seconds)
+    )
     logging.getLogger(__name__).info("Catalog uploads expired", extra={"upload_imports": count})
+    return count
 
 
 def main():

@@ -71,10 +71,14 @@ async def run_llm_handoff[ResponseT](
     period_start: datetime | None = None,
     period_end: datetime | None = None,
     usage_metric: str = "llm_calls",
+    persist_response: Callable[[AsyncSession, ResponseT], Awaitable[None]] | None = None,
+    before_reserve: Callable[[AsyncSession], Awaitable[None]] | None = None,
 ) -> LLMHandoffResult[ResponseT]:
     """Reserve funds, call the provider outside a transaction, and settle usage."""
     async with session_factory() as db:
         async with db.begin():
+            if before_reserve is not None:
+                await before_reserve(db)
             if account_id is None:
                 project = await db.get(Project, project_id)
                 if project is None:
@@ -154,6 +158,8 @@ async def run_llm_handoff[ResponseT](
                 period_end=period_end,
                 metric=usage_metric,
             )
+            if persist_response is not None:
+                await persist_response(db, provider_result.response)
 
     return LLMHandoffResult(
         response=provider_result.response,

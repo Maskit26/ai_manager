@@ -2,6 +2,7 @@ import asyncio
 import logging
 import socket
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -42,8 +43,17 @@ class Worker:
         worker_id: str | None = None,
         settings: Settings | None = None,
         session_factory: Callable[[], AsyncSession] | None = None,
+        queues: tuple[str, ...] | None = None,
     ) -> None:
         self.queue = queue
+        self.queues = queues if queues is not None else (queue,)
+        if (
+            not self.queues
+            or any(not q for q in self.queues)
+            or len(set(self.queues)) != len(self.queues)
+        ):
+            raise ValueError("Worker queues must be nonempty and unique")
+        self._queue_index = 0
         self.handlers = dict(handlers)
         self.worker_id = worker_id or f"{socket.gethostname()}-{queue}"
         self.settings = settings or get_settings()
@@ -85,11 +95,15 @@ class Worker:
         async with self.session_factory() as session, session.begin():
             job = await claim_job(
                 session,
-                queue=self.queue,
+                queue=(self.queues[self._queue_index :] + self.queues[: self._queue_index])
+                if len(self.queues) > 1
+                else self.queues[0],
                 worker_id=self.worker_id,
                 lease_seconds=self.settings.job_lease_seconds,
             )
             if job is not None:
+                if len(self.queues) > 1:
+                    self._queue_index = (self.queues.index(job.queue) + 1) % len(self.queues)
                 await self._record_test_chat_operation_event(
                     session,
                     job,
@@ -128,6 +142,7 @@ class Worker:
 
     async def _execute(self, job: BackgroundJob) -> None:
         handler = self.handlers.get(job.kind)
+        task = None
         try:
             if job.payload.get("project_id") != job.project_id:
                 raise ValueError("Job payload project_id does not match the job project_id")
@@ -152,6 +167,10 @@ class Worker:
                         raise RuntimeError(f"Worker lost lease for job {job.id}") from None
             await task
         except asyncio.CancelledError:
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             raise
         except Exception as error:
             logger.exception(
@@ -233,6 +252,34 @@ class Worker:
                         now=now,
                     )
                 job.status = "dead_letter"
+                if job.kind in {"catalog_sync_revision", "reindex_catalog"}:
+                    from ai_seller_core.jobs.catalog_indexing import import_status, schedule_catchup
+                    from ai_seller_core.persistence.catalog_pipeline_models import CatalogGeneration
+
+                    generations = (
+                        await session.scalars(
+                            select(CatalogGeneration)
+                            .where(
+                                CatalogGeneration.project_id == job.project_id,
+                                CatalogGeneration.executor_job_id == job.id,
+                                CatalogGeneration.status == "building",
+                            )
+                            .with_for_update()
+                        )
+                    ).all()
+                    for generation in generations:
+                        generation.status = "failed"
+                        generation.error_code = "indexing_attempts_exhausted"
+                        generation.completed_at = now
+                        await import_status(
+                            session,
+                            job.project_id,
+                            generation.target_revision,
+                            generation.id,
+                            "failed",
+                            generation.error_code,
+                        )
+                        await schedule_catchup(session, generation)
                 await self._record_test_chat_operation_event(
                     session,
                     job,
@@ -264,10 +311,8 @@ class Worker:
                                     select(ChatMessage)
                                     .where(
                                         ChatMessage.project_id == job.project_id,
-                                        ChatMessage.session_id
-                                        == outbox_message.session_id,
-                                        ChatMessage.id
-                                        == outbox_message.chat_message_id,
+                                        ChatMessage.session_id == outbox_message.session_id,
+                                        ChatMessage.id == outbox_message.chat_message_id,
                                     )
                                     .with_for_update()
                                 )
@@ -373,9 +418,7 @@ class Worker:
             session,
             project_id=dialog.project_id,
         )
-        dialog_settings = DialogSettingsV1.model_validate(
-            dialog_settings_record.settings
-        )
+        dialog_settings = DialogSettingsV1.model_validate(dialog_settings_record.settings)
         await handoff_dialog_to_operator(
             session,
             account_id=project.account_id,
@@ -387,9 +430,7 @@ class Worker:
             operator_accept_timeout_seconds=(
                 dialog_settings.operator.handoff.accept_timeout_seconds
             ),
-            operator_search_window_minutes=(
-                dialog_settings.operator.handoff.search_window_minutes
-            ),
+            operator_search_window_minutes=(dialog_settings.operator.handoff.search_window_minutes),
             after_missed_action=dialog_settings.operator.handoff.after_missed_action,
             correlation_id=event.correlation_id,
         )

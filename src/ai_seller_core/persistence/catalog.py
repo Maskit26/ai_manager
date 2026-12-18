@@ -364,10 +364,10 @@ async def apply_staged_catalog(session, record, project):
 
 
 async def lock_catalog_sync_revision(session, *, project_id, operation_id):
-    """Fence for the future Meilisearch executor. Hold this transaction through submission.
+    """Short SQL fence for catalog intent selection, never held over remote submission.
 
     Reconcile the whole current source, not a stale change list. A stale revision must never
-    submit a remote write. Ambiguous submissions/task ordering are handled by step 6.
+    start a new generation. Its isolated scope protects subsequent writes and task ordering.
     """
     project = await session.scalar(
         select(Project).where(Project.id == project_id).with_for_update(key_share=True)
@@ -571,6 +571,7 @@ async def request_catalog_reindex(session, *, principal, project_id, expected_re
         idempotency_key=f"catalog-reindex:{generation.id}",
         correlation_id=generation.id,
     )
+    generation.executor_job_id = job.id
     return catalog_reindex_read(generation, job)
 
 
@@ -590,5 +591,5 @@ def catalog_reindex_read(generation, job):
         "created_at": generation.created_at.isoformat(),
         "completed_at": generation.completed_at.isoformat() if generation.completed_at else None,
         "job_status": job.status,
-        "execution_available": False,
+        "execution_available": True,
     }

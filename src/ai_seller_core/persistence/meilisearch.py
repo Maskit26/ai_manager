@@ -651,6 +651,37 @@ class MeilisearchIndex:
                 operation.completed_at = datetime.now(UTC)
         return uid
 
+    async def catalog_vector_spaces(self):
+        spaces = await self._request("GET", f"indexes/{self.products}/settings/embedders")
+        return {name for name, config in spaces.items() if config.get("source") == "userProvided"}
+
+    async def catalog_fingerprint(self, *, project_id, generation_id):
+        """Exhaustive documents API, independent of the ranked search window."""
+        count, checksum, offset = 0, 0, 0
+        while True:
+            data = await self._request(
+                "POST", f"indexes/{self.products}/documents/fetch",
+                body={"filter": _scope(project_id, generation_id, "product"),
+                      "fields": ["id", "projection_hash"], "offset": offset, "limit": 500},
+            )
+            documents = data.get("results")
+            if not isinstance(documents, list):
+                raise SearchIndexOperationError("Invalid catalog verification response")
+            for doc in documents:
+                if not isinstance(doc.get("id"), str) or not isinstance(
+                    doc.get("projection_hash"), str,
+                ):
+                    raise SearchIndexOperationError("Incomplete catalog verification response")
+                encoded = json.dumps(
+                    [doc["id"], doc["projection_hash"]], sort_keys=True,
+                    separators=(",", ":"), ensure_ascii=False,
+                ).encode()
+                checksum ^= int(hashlib.sha256(encoded).hexdigest(), 16)
+                count += 1
+            offset += len(documents)
+            if len(documents) < 500:
+                return count, checksum
+
     async def poll_catalog_operation(self, session_factory, *, project_id, operation_id):
         """One short request and a separate commit. No SQL transaction is held over HTTP."""
         from sqlalchemy import select

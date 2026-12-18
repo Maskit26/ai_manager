@@ -76,6 +76,9 @@ def test_shared_agent_embedding_settings(tmp_path):
         )
         factory = async_sessionmaker(engine, expire_on_commit=False)
         migration = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        migration.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+        )
 
         def upgrade(connection):
             migration.attributes["connection"] = connection
@@ -437,7 +440,7 @@ def test_shared_agent_embedding_settings(tmp_path):
                 cat_headers = {"If-Match": '"3"', "Idempotency-Key": "catalog-rebuild"}
                 cat = await client.post(base + "/catalog/reindex", json={}, headers=cat_headers)
                 assert cat.status_code == 202, cat.text
-                assert not cat.json()["execution_available"] and cat.json()["indexed_products"] == 0
+                assert cat.json()["execution_available"] and cat.json()["indexed_products"] == 0
                 assert (
                     await client.post(base + "/catalog/reindex", json={}, headers=cat_headers)
                 ).json()["id"] == cat.json()["id"]

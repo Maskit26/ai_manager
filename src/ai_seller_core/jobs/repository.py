@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,15 +13,25 @@ from ai_seller_core.persistence.safe_json import redact_sensitive_data
 async def claim_job(
     session: AsyncSession,
     *,
-    queue: str,
+    queue: str | tuple[str, ...],
     worker_id: str,
     lease_seconds: int,
 ) -> BackgroundJob | None:
     now = datetime.now(UTC)
+    queues = (queue,) if isinstance(queue, str) else tuple(queue)
+    if not queues or any(not name for name in queues) or len(set(queues)) != len(queues):
+        raise ValueError("Job queues must be nonempty and unique")
+    queue_order = (
+        [case({name: rank for rank, name in enumerate(queues)}, value=BackgroundJob.queue)]
+        if len(queues) > 1
+        else []
+    )
     statement = (
         select(BackgroundJob)
         .where(
-            BackgroundJob.queue == queue,
+            BackgroundJob.queue.in_(queues)
+            if len(queues) > 1
+            else BackgroundJob.queue == queues[0],
             BackgroundJob.available_at <= now,
             or_(
                 BackgroundJob.status.in_(("pending", "retrying")),
@@ -29,6 +39,7 @@ async def claim_job(
             ),
         )
         .order_by(
+            *queue_order,
             BackgroundJob.available_at,
             BackgroundJob.priority.desc(),
             BackgroundJob.created_at,
@@ -77,16 +88,12 @@ async def enqueue_job(
     statement = (
         insert(BackgroundJob)
         .values(**values)
-        .on_conflict_do_nothing(
-            constraint="uq_background_jobs_project_idempotency"
-        )
+        .on_conflict_do_nothing(constraint="uq_background_jobs_project_idempotency")
         .returning(BackgroundJob.id)
     )
     job_id = (await session.execute(statement)).scalar_one_or_none()
     if job_id is not None:
-        job = await session.scalar(
-            select(BackgroundJob).where(BackgroundJob.id == job_id)
-        )
+        job = await session.scalar(select(BackgroundJob).where(BackgroundJob.id == job_id))
         if job is None:
             raise RuntimeError("Inserted background job could not be loaded")
         return job

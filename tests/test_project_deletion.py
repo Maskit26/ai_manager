@@ -1,6 +1,7 @@
 import asyncio
 import os
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -47,6 +48,7 @@ PROJECT_SCOPED_TABLES = (
     "catalog_upload_parts",
     "catalog_import_staging",
     "catalog_index_operations",
+    "catalog_embedding_cache",
     "channels",
     "chat_messages",
     "customer_identities",
@@ -135,7 +137,9 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
         try:
             async with engine.begin() as connection:
                 await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-                config = Config("alembic.ini")
+                root = Path(__file__).resolve().parents[1]
+                config = Config(str(root / "alembic.ini"))
+                config.set_main_option("script_location", str(root / "migrations"))
 
                 def upgrade(sync_connection) -> None:
                     config.attributes["connection"] = sync_connection
@@ -195,9 +199,13 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
 
                 async with session.begin():
                     await purge_expired_activity(session)
-                    assert await project_deletion.projects_due_for_search_cleanup(
-                        session, now=now + timedelta(days=29),
-                    ) == []
+                    assert (
+                        await project_deletion.projects_due_for_search_cleanup(
+                            session,
+                            now=now + timedelta(days=29),
+                        )
+                        == []
+                    )
                     assert (
                         await purge_due_project_deletions(
                             session,
@@ -240,7 +248,8 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
 
                 async with session.begin():
                     assert await project_deletion.projects_due_for_search_cleanup(
-                        session, now=now + timedelta(days=31),
+                        session,
+                        now=now + timedelta(days=31),
                     ) == [project_id]
 
                 async def delete_rows_then_fail(
@@ -380,7 +389,9 @@ def test_explicit_project_purge_can_remove_recent_immutable_domain_events() -> N
                     await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
 
                     def upgrade(sync_connection) -> None:
-                        config = Config("alembic.ini")
+                        root = Path(__file__).resolve().parents[1]
+                        config = Config(str(root / "alembic.ini"))
+                        config.set_main_option("script_location", str(root / "migrations"))
                         config.attributes["connection"] = sync_connection
                         command.upgrade(config, "head")
 
@@ -459,8 +470,7 @@ def test_explicit_project_purge_can_remove_recent_immutable_domain_events() -> N
                             async with session.begin_nested():
                                 await session.execute(
                                     text(
-                                        "DELETE FROM domain_events "
-                                        "WHERE project_id = :project_id"
+                                        "DELETE FROM domain_events WHERE project_id = :project_id"
                                     ),
                                     {"project_id": project_id},
                                 )

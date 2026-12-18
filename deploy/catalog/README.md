@@ -1,69 +1,37 @@
-# Загрузка прайсов: запуск API, worker и очистки
+# Воркер каталога, БЗ и фонового обслуживания
 
-## Разбор прайса — шаг 3
+Платформа использует четыре службы приложения: существующие API, обработку входящих сообщений и отправку ответов, а также один `ai-seller-catalog.service`. Meilisearch и PostgreSQL остаются отдельными инфраструктурными службами.
 
-После загрузки всех файлов, preview и сохранения mapping фронтенд вызывает `POST /catalog/imports/{import_id}/start` с If-Match, Idempotency-Key и `{ "confirm_empty_snapshot": false }`. Разбор выполняется в отдельной очереди `catalog_import`. Результат читается через GET import; status validated означает подготовленный staging. Затем `POST /catalog/imports/{import_id}/finalize` с `{}`, новым If-Match и Idempotency-Key запускает атомарное применение товаров в той же очереди. Ошибки доступны через `/errors` и `/errors/export`.
+Общий процесс читает `catalog_upload`, `catalog_import`, `catalog_sync`, `catalog_reindex`, `knowledge_reindex`. Очереди выбираются по кругу, внутри каждой сохраняются сроки доступности/приоритеты и PostgreSQL SKIP LOCKED. По умолчанию одновременно выполняются до двух фоновых заданий; lease, heartbeat, retry и журнал биллинга используются прежние. Входящие сообщения и доставка ответов в этот набор не входят.
 
-Шаг 4 использует этот же parser worker: новая служба не нужна. После получения кода через Git перезапустить `ai-seller-catalog-import.service` и API. Постоянная схема БД не меняется. При commit товаров создаётся durable задание в очереди `catalog_sync`; исполнитель Meilisearch подключается последующим шагом. До его реализации очередь сохраняет намерения синхронизации, indexing остаётся pending; отдельный consumer catalog_sync сейчас запускать не требуется.
+Один ai-seller-catalog обслуживает все проекты: отдельного процесса на tenant нет. В каждом задании закреплён project_id, SQL и Meilisearch ограничиваются project/generation, списание относится к аккаунту проекта. Два параллельных задания — общий лимит сервиса, а не квота каждого проекта. Чередование очередей выполняется по типам задач; отдельного планировщика долей ресурсов между tenants сейчас нет.
 
-После обновления кода и применения миграции `20270104_catalog_validation` включить parser worker:
+В том же процессе раз в 10 минут запускается существующая очистка истёкших загрузок, idempotency/test sessions, retention и reconciliation резервов. Подтверждённое удаление проекта по-прежнему требует поискового cleanup и проверки retention. Очистка загрузок не зависит от Meilisearch; ошибка обслуживания логируется и не останавливает исполнение очередей. Отдельных catalog services, cleanup timer и scheduler service не требуется.
 
-```bash
-sudo install -m 0644 deploy/catalog/ai-seller-catalog-import.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now ai-seller-catalog-import.service
-```
-
-Локально: `.venv\Scripts\ai-seller-worker.exe --queue catalog_import`. Очереди `catalog_upload` и `catalog_import` должны читать один storage root под одним пользователем. На проект допускается один pending/processing импорт; default rate — 5 новых запусков в час. Повтор с тем же Idempotency-Key возвращает исходную operation, автоматическая попытка worker не создаёт новый запуск.
-
-Пределы parser: 500 000 строк на весь manifest, пакет до 500 строк / 1 MiB raw cell текста, общий timeout 300 секунд; настройки — CATALOG_UPLOAD_ROWS/CATALOG_PARSE_* в `.env.example`. Счётчики и error report обновляются независимо от применения товаров. Временный сбой БД повторяется worker с новым fence и пересозданием staging; отмена проверяется между пакетами, затем catalog_upload worker удаляет временные файлы и staging. Обновление mapping после validated/failed требует ещё доступных ready-файлов и сбрасывает предыдущую проверку.
-
-Для пустого snapshot сервер асинхронно возвращает validation_status=requires_confirmation. Дополнительный start с confirm_empty_snapshot=true подтверждает намерение, но сам шаг 3 товаров не деактивирует. CSV export строится из согласованного снимка БД и доступен после окончания проверки.
-
-Этот каталог содержит units, а не второй экземпляр приложения. Код по-прежнему обновляется через Git. Meilisearch для загрузки/preview не требуется; индексация подключается отдельным шагом.
-
-После получения нового кода на сервере `/opt/ai_manager`:
+## Установка после получения кода через Git
 
 ```bash
+cd /opt/ai_manager
 uv sync --frozen
-```
-
-В серверном `.env` установить общий для API, worker и cleanup путь:
-
-```dotenv
-CATALOG_UPLOAD_STORAGE_ROOT=/var/lib/ai_manager/catalog_uploads
-```
-
-Для локального Windows-проекта используется `.runtime/catalog_uploads`. Корень не должен находиться в web root Битрикса, публиковаться как static или храниться в Git. Все процессы должны работать на одном файловом хранилище; перенос API/worker на разные серверы требует общего закрытого storage adapter.
-
-Пользователь существующих API и worker на сервере проверен: `ai-seller`, рабочая директория `/opt/ai_manager`. Все процессы загрузки должны сохранять этот общий UID: новые файлы закрыты правами 0600, директории — 0700. Установка новых units после обновления кода:
-
-```bash
-sudo install -d -o ai-seller -g ai-seller -m 0700 /var/lib/ai_manager/catalog_uploads
-sudo install -m 0644 deploy/catalog/ai-seller-catalog-worker.service /etc/systemd/system/
-sudo install -m 0644 deploy/catalog/ai-seller-catalog-cleanup.service /etc/systemd/system/
-sudo install -m 0644 deploy/catalog/ai-seller-catalog-cleanup.timer /etc/systemd/system/
+sudo install -m 0644 deploy/catalog/ai-seller-catalog.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now ai-seller-catalog-worker.service ai-seller-catalog-cleanup.timer
+sudo systemctl enable --now ai-seller-catalog.service
+sudo systemctl status ai-seller-catalog.service --no-pager
 ```
 
-Перезапустить API обычным способом после обновления кода и `.env`. Очередь `catalog_upload` отдельная от входящих сообщений и БЗ. В ней выполняются verify/assemble, preview и cancel. Cleanup запускается независимо каждые 10 минут; ручной запуск:
+Сначала обновляется код: старый CLI не поддерживает `--background`. При последующих обновлениях Python-кода достаточно `sudo systemctl restart ai-seller-catalog.service`; unit переустанавливается только при изменении его настроек. Код приложения и `.env` не дублируются.
+
+Если ранее вручную устанавливались раздельные службы, перед включением общего процесса отключить именно их:
 
 ```bash
-sudo systemctl start ai-seller-catalog-cleanup.service
-sudo systemctl status ai-seller-catalog-worker.service ai-seller-catalog-cleanup.timer
-sudo journalctl -u ai-seller-catalog-worker.service -n 50
+sudo systemctl disable --now ai-seller-catalog-worker.service ai-seller-catalog-import.service ai-seller-catalog-sync.service ai-seller-catalog-reindex.service ai-seller-catalog-cleanup.timer
+sudo systemctl stop ai-seller-catalog-cleanup.service
 ```
 
-Локально, из одного virtualenv и с одинаковым `.env`:
+На проверенном сервере эти старые units отсутствовали. Входящие сообщения/API/outbound отключать не требуется. Периодическое обслуживание запускается только общим worker; не добавлять параллельный cron/timer для тех же runner-функций.
 
-```powershell
-.venv\Scripts\ai-seller-worker.exe --queue catalog_upload
-.venv\Scripts\python.exe -m ai_seller_core.jobs.catalog_upload_cleanup
-```
+API и общий worker должны использовать один закрытый `CATALOG_UPLOAD_STORAGE_ROOT` и пользователя `ai-seller`. Уже настроенный путь менять не требуется. Стандарт `.runtime/catalog_uploads` относительно `/opt/ai_manager` допустим; `/var/lib/ai_manager/catalog_uploads` — альтернативный общий путь при отдельной настройке. Каталог не публикуется фронтендом и не хранится в Git. Все прежние лимиты файлов, частей, CSV/XLSX и parser сохраняются.
 
-Начальные квоты и настройки приведены в `.env.example` и GET `/catalog/limits`: файл 64 MiB, набор 256 MiB, часть 8 MiB, 32 файла, общий deadline draft/upload 24 часа. Резерв диска — 3 размера manifest, до 1 GiB на проект / 4 GiB на аккаунт. При нехватке квоты запрос отклоняется до приёма байтов. Очистка оставляет диагностические метаданные, но удаляет временные binaries и строки частей. Каталог товаров в PostgreSQL от TTL загрузки не зависит.
+Настройки с готовыми defaults: `BACKGROUND_WORKER_CONCURRENCY=2` (1–4), `BACKGROUND_MAINTENANCE_INTERVAL_SECONDS=600`. Переносить их в серверный `.env` нужно только для изменения значений.
 
-Для Битрикса: отправлять бинарные части с `application/octet-stream`, `X-Part-SHA256`, `Idempotency-Key`; обычные команды — JSON. Прокси должен пропускать запрос части до 8 MiB (например `client_max_body_size 10m` для соответствующих API paths), с timeout не меньше 120 секунд. JSON-лимит API остаётся 2 MiB. При продолжении читать accepted/missing части и не загружать уже принятые заново. После шага 3 доступен start для разбора и проверки; цена и остаток обновляются финализатором шага 4.
-
-Файлы могут содержать произвольные данные поставщика: preview редактирует секреты/ПДн, формулы не выполняются, внешние URL не запрашиваются. Векторы и платные LLM-вызовы на этом шаге не создаются.
+Локальный запуск: `.venv\Scripts\ai-seller-worker.exe --background`. Ручной `--queue <name>` сохранён для диагностики, но отдельных постоянных служб под каждую очередь нет. Новый прайс обрабатывается через прежние upload/preview/start/finalize API, затем автоматически синхронизируется с Meilisearch. Явная перестройка каталога/БЗ идёт через прежние API; зарегистрированные модельные spaces и раздельные runtime keys по-прежнему обязательны для платной индексации.

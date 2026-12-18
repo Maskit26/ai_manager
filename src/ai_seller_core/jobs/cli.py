@@ -19,6 +19,40 @@ from ai_seller_core.persistence.search_index import ProjectSearchIndex
 
 logger = logging.getLogger(__name__)
 
+# Dialog and outbound queues stay in their existing processes.
+BACKGROUND_QUEUES = (
+    "catalog_upload",
+    "catalog_import",
+    "catalog_sync",
+    "catalog_reindex",
+    "knowledge_reindex",
+)
+
+
+async def _run_maintenance(stop_event, *, settings, session_factory, search_index):
+    from ai_seller_core.jobs.catalog_upload_cleanup import run_maintenance as uploads
+    from ai_seller_core.jobs.project_deletion_scheduler import run_maintenance as platform
+
+    while not stop_event.is_set():
+        for name, run in (
+            ("catalog_uploads", lambda: uploads(session_factory, settings)),
+            ("platform", lambda: platform(session_factory, settings, search_index)),
+        ):
+            if stop_event.is_set():
+                break
+            try:
+                await run()
+            except Exception:
+                # Maintenance failures do not terminate jobs or suppress the next attempt.
+                logger.exception("Background maintenance failed", extra={"maintenance": name})
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=settings.background_maintenance_interval_seconds,
+            )
+        except TimeoutError:
+            pass
+
 
 def build_handlers(
     *,
@@ -43,12 +77,11 @@ def build_handlers(
     from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
 
     catalog_handlers = build_catalog_upload_handlers(
-        session_factory=session_factory, settings=settings,
+        session_factory=session_factory,
+        settings=settings,
     )
     billing_session_factory = (
-        session_factory
-        if settings.app_env not in {"local", "development", "test"}
-        else None
+        session_factory if settings.app_env not in {"local", "development", "test"} else None
     )
     circuit_breakers: dict[str, CircuitBreaker] = {}
     knowledge_search_executor_factory = None
@@ -78,9 +111,7 @@ def build_handlers(
                     api_key=settings.llm_api_key,
                     model_id=model_id,
                     auth_url=(
-                        str(settings.llm_auth_url)
-                        if settings.llm_auth_url is not None
-                        else None
+                        str(settings.llm_auth_url) if settings.llm_auth_url is not None else None
                     ),
                     auth_scope=settings.llm_auth_scope,
                     timeout_seconds=settings.llm_timeout_seconds,
@@ -137,11 +168,7 @@ def build_handlers(
             base_url=str(settings.llm_base_url),
             api_key=settings.llm_api_key,
             model_id=model_id,
-            auth_url=(
-                str(settings.llm_auth_url)
-                if settings.llm_auth_url is not None
-                else None
-            ),
+            auth_url=(str(settings.llm_auth_url) if settings.llm_auth_url is not None else None),
             auth_scope=settings.llm_auth_scope,
             timeout_seconds=settings.llm_timeout_seconds,
         )
@@ -171,6 +198,7 @@ def build_handlers(
         )
 
     from ai_seller_core.jobs.production_handlers import build_production_handlers
+
     return catalog_handlers | build_production_handlers(
         worker_id=worker_id,
         lease_seconds=settings.job_lease_seconds,
@@ -209,37 +237,66 @@ async def _run_worker(
     queue: str,
     worker_id: str | None,
     settings: Settings,
+    background: bool = False,
 ) -> None:
     stop_event = asyncio.Event()
 
     with _shutdown_signals(stop_event):
         async with database_lifespan(settings):
-            async with httpx.AsyncClient(
-                base_url=MAX_API_BASE_URL,
-                timeout=MAX_API_TIMEOUT_SECONDS,
-            ) as max_api_client, httpx.AsyncClient(
-                timeout=settings.llm_timeout_seconds,
-            ) as llm_api_client, search_index_lifespan(settings) as knowledge_search_index:
+            async with (
+                httpx.AsyncClient(
+                    base_url=MAX_API_BASE_URL,
+                    timeout=MAX_API_TIMEOUT_SECONDS,
+                ) as max_api_client,
+                httpx.AsyncClient(
+                    timeout=settings.llm_timeout_seconds,
+                ) as llm_api_client,
+                search_index_lifespan(settings) as knowledge_search_index,
+            ):
                 effective_worker_id = worker_id or f"{queue}-{uuid4().hex}"
-                worker = Worker(
-                    queue=queue,
-                    handlers=build_handlers(
-                        settings=settings,
-                        worker_id=effective_worker_id,
-                        max_api_client=max_api_client,
-                        llm_api_client=llm_api_client,
-                        knowledge_search_index=knowledge_search_index,
-                    ),
-                    worker_id=effective_worker_id,
-                    settings=settings,
-                    session_factory=get_session_factory(),
-                )
-                await worker.run(stop_event)
+                count = settings.background_worker_concurrency if background else 1
+                workers = []
+                for slot in range(count):
+                    identity = (
+                        f"{effective_worker_id}-{slot}" if background else effective_worker_id
+                    )
+                    workers.append(
+                        Worker(
+                            queue=queue,
+                            queues=BACKGROUND_QUEUES if background else None,
+                            handlers=build_handlers(
+                                settings=settings,
+                                worker_id=identity,
+                                max_api_client=max_api_client,
+                                llm_api_client=llm_api_client,
+                                knowledge_search_index=knowledge_search_index,
+                            ),
+                            worker_id=identity,
+                            settings=settings,
+                            session_factory=get_session_factory(),
+                        )
+                    )
+                async with asyncio.TaskGroup() as group:
+                    for worker in workers:
+                        group.create_task(worker.run(stop_event))
+                    if background:
+                        group.create_task(
+                            _run_maintenance(
+                                stop_event,
+                                settings=settings,
+                                session_factory=get_session_factory(),
+                                search_index=knowledge_search_index,
+                            )
+                        )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the AI Seller background worker.")
-    parser.add_argument("--queue", default="inbound_dialog")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--queue", default="inbound_dialog")
+    mode.add_argument(
+        "--background", action="store_true", help="Run shared background queues and maintenance"
+    )
     parser.add_argument("--worker-id")
     args = parser.parse_args()
     try:
@@ -253,9 +310,10 @@ def main() -> None:
     try:
         asyncio.run(
             _run_worker(
-                queue=args.queue,
+                queue="background" if args.background else args.queue,
                 worker_id=args.worker_id,
                 settings=settings,
+                background=args.background,
             )
         )
     except Exception:

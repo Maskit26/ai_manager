@@ -1,6 +1,6 @@
 [Unit]
-Description=AI Seller catalog parsing and validation worker
-After=network.target
+Description=AI Seller catalog, knowledge indexing and maintenance
+After=network.target meilisearch.service
 
 [Service]
 Type=simple
@@ -8,7 +8,7 @@ User=ai-seller
 Group=ai-seller
 WorkingDirectory=/opt/ai_manager
 EnvironmentFile=/opt/ai_manager/.env
-ExecStart=/opt/ai_manager/.venv/bin/ai-seller-worker --queue catalog_import
+ExecStart=/opt/ai_manager/.venv/bin/ai-seller-worker --background
 StateDirectory=ai_manager/catalog_uploads
 StateDirectoryMode=0700
 UMask=0077

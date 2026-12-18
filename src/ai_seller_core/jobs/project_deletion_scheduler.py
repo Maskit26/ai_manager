@@ -35,7 +35,16 @@ async def run_once() -> tuple[int, tuple[int, int, int]]:
     if settings.meilisearch_url is None:
         raise RuntimeError("Meilisearch must be configured before project cleanup")
     async with database_lifespan(settings), search_index_lifespan(settings) as search_index:
-        async with SessionFactory() as session:
+        return await run_maintenance(SessionFactory, settings, search_index)
+
+
+async def run_maintenance(session_factory, settings, search_index):
+    """Shared maintenance inside the existing background process and DB lifespan."""
+    if settings.project_deletion_retention_days is None or settings.activity_retention_days is None:
+        raise RuntimeError("Retention periods must be configured before running cleanup")
+    purged_projects = 0
+    async with session_factory() as session:
+        if search_index is not None:
             async with session.begin():
                 candidates = await projects_due_for_search_cleanup(session)
             confirmed = set()
@@ -47,27 +56,17 @@ async def run_once() -> tuple[int, tuple[int, int, int]]:
                 except SearchIndexCleanupError:
                     logger.warning("Search cleanup unconfirmed; project purge deferred")
             async with session.begin():
-                # Retention and archived status are checked again under SQL locks.
                 purged_projects = await purge_due_project_deletions(
-                    session, ConfirmedProjectCleanup(confirmed),
+                    session,
+                    ConfirmedProjectCleanup(confirmed),
                 )
-            async with session.begin():
-                expired_reservations = await reconcile_expired_reservations(session)
-                expired_activity = await purge_expired_activity(session)
-                expired_test_sessions = await purge_expired_test_sessions(session)
-                expired_idempotency = await purge_expired_idempotency_records(session)
-                logging.getLogger(__name__).info(
-                    "Expired API idempotency records purged: %s",
-                    expired_idempotency,
-                )
-                logging.getLogger(__name__).info(
-                    "Expired provider reservations reconciled: %s",
-                    expired_reservations,
-                )
-                logging.getLogger(__name__).info(
-                    "Expired test sessions purged: %s",
-                    expired_test_sessions,
-                )
+        # Billing/temporary-data maintenance does not require a working search engine.
+        async with session.begin():
+            expired_reservations = await reconcile_expired_reservations(session)
+            expired_activity = await purge_expired_activity(session)
+            expired_test_sessions = await purge_expired_test_sessions(session)
+            expired_idempotency = await purge_expired_idempotency_records(session)
+            logger.info("Expired API idempotency records purged: %s", expired_idempotency)
     logger.info(
         "Project deletion maintenance completed",
         extra={
