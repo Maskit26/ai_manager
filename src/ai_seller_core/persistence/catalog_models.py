@@ -1,13 +1,16 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
+    BigInteger,
     CheckConstraint,
     Computed,
     DateTime,
     ForeignKeyConstraint,
+    Float,
     Index,
     Integer,
     Numeric,
@@ -443,6 +446,8 @@ class KbDocument(Base):
             "status IN ('pending', 'processing', 'active', 'failed', 'archived')",
             name="ck_kb_documents_status",
         ),
+        CheckConstraint("format IN ('pdf', 'docx', 'txt')", name="ck_kb_documents_format"),
+        CheckConstraint("size_bytes >= 0", name="ck_kb_documents_size_nonnegative"),
         ForeignKeyConstraint(
             ["project_id"],
             ["projects.id"],
@@ -456,6 +461,15 @@ class KbDocument(Base):
     project_id: Mapped[str] = mapped_column(String(100), nullable=False)
     source_key: Mapped[str] = mapped_column(String(500), nullable=False)
     filename: Mapped[str] = mapped_column(String(500), nullable=False)
+    format: Mapped[str | None] = mapped_column(String(10))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    checksum_sha256: Mapped[str | None] = mapped_column(String(64))
+    storage_key: Mapped[str | None] = mapped_column(String(1000))
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    operation_id: Mapped[str | None] = mapped_column(String(36))
+    source_metadata: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     title: Mapped[str | None] = mapped_column(String(500))
     content: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -597,6 +611,12 @@ class ProjectKnowledgeSettings(Base):
             "revision >= 1",
             name="ck_project_knowledge_settings_revision_positive",
         ),
+        CheckConstraint("rag_mode IN ('always', 'auto', 'on_demand')", name="ck_project_knowledge_settings_rag_mode"),
+        CheckConstraint("search_type IN ('vector', 'keyword', 'hybrid')", name="ck_project_knowledge_settings_search_type"),
+        CheckConstraint("relevance_threshold >= 0 AND relevance_threshold <= 1", name="ck_project_knowledge_settings_relevance_threshold"),
+        CheckConstraint("max_chunks > 0 AND max_chunks <= 5", name="ck_project_knowledge_settings_max_chunks"),
+        CheckConstraint("max_chunk_chars > 0 AND max_chunk_chars <= 1200", name="ck_project_knowledge_settings_max_chunk_chars"),
+        CheckConstraint("token_budget > 0 AND token_budget <= 4000", name="ck_project_knowledge_settings_token_budget"),
         ForeignKeyConstraint(
             ["project_id"],
             ["projects.id"],
@@ -625,6 +645,12 @@ class ProjectKnowledgeSettings(Base):
     revision: Mapped[int] = mapped_column(Integer, primary_key=True, nullable=False)
     embedding_model_id: Mapped[str | None] = mapped_column(String(255))
     embedding_model_version: Mapped[int | None] = mapped_column(Integer)
+    rag_mode: Mapped[str] = mapped_column(String(20), nullable=False, default="auto", server_default="auto")
+    search_type: Mapped[str] = mapped_column(String(20), nullable=False, default="vector", server_default="vector")
+    relevance_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.7, server_default="0.7")
+    max_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default="5")
+    max_chunk_chars: Mapped[int] = mapped_column(Integer, nullable=False, default=1200, server_default="1200")
+    token_budget: Mapped[int] = mapped_column(Integer, nullable=False, default=4000, server_default="4000")
     active_generation_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

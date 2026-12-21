@@ -113,6 +113,10 @@ async def update_knowledge_settings(
         embedding_model_id=embedding_model_id,
         embedding_model_version=embedding_model_version,
         active_generation_id=(current.active_generation_id if current is not None else None),
+        **({name: getattr(current, name) for name in (
+            "rag_mode", "search_type", "relevance_threshold", "max_chunks",
+            "max_chunk_chars", "token_budget",
+        )} if current is not None else {}),
         created_by=principal.user_id,
     )
     session.add(record)

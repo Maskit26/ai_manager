@@ -590,6 +590,12 @@ async def _activate_generation(
                         embedding_model_id=current.embedding_model_id,
                         embedding_model_version=current.embedding_model_version,
                         active_generation_id=generation_id,
+                rag_mode=current.rag_mode,
+                search_type=current.search_type,
+                relevance_threshold=current.relevance_threshold,
+                max_chunks=current.max_chunks,
+                max_chunk_chars=current.max_chunk_chars,
+                token_budget=current.token_budget,
                         created_by=requested_by,
                     )
                 )
