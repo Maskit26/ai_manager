@@ -55,9 +55,7 @@ class OpenAICompatibleProvider:
             name = function.get("name")
             if not isinstance(name, str) or not name:
                 raise ValueError("LLM tool must have a function name")
-            alias = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-            if not alias or alias[0].isdigit():
-                alias = "tool_" + alias
+            alias = _function_alias(name)
             if alias in names and names[alias] != name:
                 raise ValueError("Function aliases must be unique")
             names[alias] = name
@@ -202,6 +200,10 @@ class OpenAICompatibleProvider:
                 request_body["function_call"] = "auto"
             else:
                 request_body["tools"] = prepared_tools
+        elif self._tool_protocol == "functions":
+            request_body["function_call"] = "none"
+        elif any(message.get("tool_calls") for message in prepared_messages):
+            request_body["tool_choice"] = "none"
         if response_format is not None:
             request_body["response_format"] = response_format
 
@@ -460,6 +462,11 @@ class OpenAICompatibleProvider:
         return payload
 
 
+def _function_alias(name: str) -> str:
+    alias = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+    return "tool_" + alias if not alias or alias[0].isdigit() else alias
+
+
 def _function_message(message: dict[str, object], aliases: dict[str, str]) -> dict[str, object]:
     result = dict(message)
     if result.get("role") == "tool":
@@ -471,7 +478,7 @@ def _function_message(message: dict[str, object], aliases: dict[str, str]) -> di
             raise ValueError("Functions protocol accepts one call per assistant message")
         function = dict(calls[0]["function"])
         name = function["name"]
-        function["name"] = aliases.get(name, name)
+        function["name"] = aliases.get(name, _function_alias(name))
         try:
             arguments = json.loads(function["arguments"])
         except json.JSONDecodeError as exc:

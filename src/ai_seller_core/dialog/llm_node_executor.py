@@ -95,6 +95,32 @@ _TOOLS_UNAVAILABLE_RESPONSE = (
 )
 
 
+def _tool_loop_fallback(
+    *,
+    scenario_id: str,
+    node_id: str,
+    correlation_id: str,
+    reason: str,
+    usages: list[LLMUsage],
+) -> LLMNodeExecution:
+    logging.getLogger(__name__).warning(
+        "LLM tool cycle stopped; returning clarification prompt",
+        extra={
+            "scenario_id": scenario_id,
+            "node_id": node_id,
+            "correlation_id": correlation_id,
+            "error_reason": reason,
+        },
+    )
+    return LLMNodeExecution(
+        response_text="Не смог обработать ваш запрос. Попробуйте задать его по-другому.",
+        stage_complete=False,
+        outcome=None,
+        extracted_values={},
+        usage=aggregate_llm_usage(usages),
+    )
+
+
 def _tools_unavailable_execution(
     *,
     scenario_id: str,
@@ -247,6 +273,10 @@ class ProviderLLMNodeExecutor:
                 "Availability does not guarantee data exists or a call will succeed. "
                 "Only claim a lookup succeeded after receiving a successful tool result; "
                 "never invent products, prices, stock, or document contents."
+                " A greeting or small talk does not require a tool. An empty, "
+                "not_found, or unavailable result is a valid result: do not repeat "
+                "the same lookup. Ask for clarification when needed. Never invent "
+                "identifiers for follow-up tool calls."
             )
         logging.getLogger(__name__).debug(
             "LLM node tools prepared",
@@ -326,17 +356,44 @@ class ProviderLLMNodeExecutor:
             )
         call_usages: list[LLMUsage] = []
         tool_call_count = 0
+        seen_calls: set[tuple[str, str]] = set()
+        finalize_next = False
+
+        def stop_tool_cycle(reason: str) -> LLMNodeExecution:
+            return _tool_loop_fallback(
+                scenario_id=scenario_id,
+                node_id=node.id,
+                correlation_id=correlation_id,
+                reason=reason,
+                usages=call_usages,
+            )
+
         for round_number in range(self._max_tool_rounds + 1):
+            finalizing = finalize_next or round_number == self._max_tool_rounds
+            request_tools = [] if finalizing else available_tools
+            if finalizing:
+                model_messages[0] = {
+                    **model_messages[0],
+                    "content": str(model_messages[0]["content"])
+                    + (
+                        "\n\nNo further tool calls are permitted for this turn. "
+                        "Return the final JSON response now, using only the tool "
+                        "results already provided. Do not invent missing data. "
+                        "If the current message is a greeting, respond to the greeting. "
+                        "If the available results cannot answer the request, ask for "
+                        "clarification with stage_complete=false and outcome=null."
+                    ),
+                }
             if self._session_factory is None:
                 if response_format is None:
                     turn = await provider.generate(
                         messages=model_messages,
-                        tools=available_tools,
+                        tools=request_tools,
                     )
                 else:
                     turn = await provider.generate(
                         messages=model_messages,
-                        tools=available_tools,
+                        tools=request_tools,
                         response_format=response_format,
                     )
                 call_usages.append(
@@ -398,7 +455,7 @@ class ProviderLLMNodeExecutor:
                     ),
                     maximum_output_tokens=maximum_output_tokens,
                     messages=model_messages,
-                    tools=available_tools,
+                    tools=request_tools,
                     response_format=response_format,
                 )
                 turn = billed.response
@@ -417,15 +474,17 @@ class ProviderLLMNodeExecutor:
                     "model_id": model_id,
                     "has_text": bool(turn.text),
                     "tool_call_count": len(turn.tool_calls),
+                    "available_tool_count": len(request_tools),
+                    "correlation_id": correlation_id,
                 },
             )
             if not turn.tool_calls:
                 break
+            if finalizing:
+                return stop_tool_cycle("tool_calls_after_finalization")
             tool_call_count += len(turn.tool_calls)
             if tool_call_count > 16:
-                raise LLMNodeExecutionError(
-                    "LLM node exceeded the tool-call limit", usage=aggregate_llm_usage(call_usages)
-                )
+                return stop_tool_cycle("tool_call_limit")
             if self._tools is None:
                 unavailable = _tools_unavailable_execution(
                     scenario_id=scenario_id,
@@ -439,11 +498,18 @@ class ProviderLLMNodeExecutor:
                     extracted_values=unavailable.extracted_values,
                     usage=aggregate_llm_usage(call_usages),
                 )
-            if round_number == self._max_tool_rounds:
-                raise LLMNodeExecutionError(
-                    "LLM node exceeded the configured tool-call round limit",
-                    usage=aggregate_llm_usage(call_usages),
-                )
+            fingerprints = [
+                (call.name, json.dumps(call.arguments, sort_keys=True, separators=(",", ":")))
+                for call in turn.tool_calls
+            ]
+            if any(key in seen_calls for key in fingerprints) or len(set(fingerprints)) != len(
+                fingerprints
+            ):
+                # Do not execute or pay for the same lookup again in this turn.
+                # The next call uses the existing billing path and remaining round budget.
+                finalize_next = True
+                continue
+            seen_calls.update(fingerprints)
             model_messages.append(
                 {
                     "role": "assistant",
@@ -484,12 +550,11 @@ class ProviderLLMNodeExecutor:
                     }
                 )
         else:
-            raise LLMNodeExecutionError(
-                "LLM node exited without a final response",
-                usage=aggregate_llm_usage(call_usages),
-            )
+            return stop_tool_cycle("tool_round_limit")
 
         if turn.text is None:
+            if finalizing:
+                return stop_tool_cycle("final_response_missing")
             raise LLMNodeExecutionError(
                 "LLM node returned no structured response",
                 usage=aggregate_llm_usage(call_usages),
@@ -501,6 +566,8 @@ class ProviderLLMNodeExecutor:
                 project_currency=project_currency,
             )
         except LLMNodeExecutionError as exc:
+            if finalizing:
+                return stop_tool_cycle("final_response_invalid")
             raise LLMNodeExecutionError(
                 str(exc),
                 usage=aggregate_llm_usage(call_usages),

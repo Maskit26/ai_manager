@@ -50,23 +50,204 @@ async def test_tool_call_budget_rejects_batch_before_execution(batches, executed
             self.round += 1
             return ModelTurn(
                 text=None,
-                tool_calls=tuple(ToolCall("lookup", {}, f"{self.round}-{i}") for i in range(count)),
+                tool_calls=tuple(
+                    ToolCall("lookup", {"key": f"{self.round}-{i}"}, f"{self.round}-{i}")
+                    for i in range(count)
+                ),
             )
 
     tools = Tools()
     executor = ProviderLLMNodeExecutor(Provider(), tools=tools)
-    with pytest.raises(LLMNodeExecutionError, match="tool-call limit"):
-        await executor.execute(
-            node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
-            scenario_id="recommend",
+    result = await executor.execute(
+        node=next(node for node in _snapshot_model().nodes if node.id == "collect"),
+        scenario_id="recommend",
+        project_id="project",
+        session_id="session",
+        message="Find products",
+        history=(),
+        variables={},
+        project_currency="RUB",
+    )
+    assert result.response_text
+    assert result.stage_complete is False
+    assert result.extracted_values == {}
+    assert tools.calls == executed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("final_result", ["text", "tool_call", "invalid_json", "empty"])
+async def test_tool_round_limit_finalizes_without_handoff_and_preserves_cursor(final_result):
+    class Tools:
+        calls = 0
+
+        def available_tools(self, **kwargs):
+            return [{"type": "function", "function": {"name": "lookup"}}]
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return {"products": [], "outcome": "not_found"}
+
+    class Provider:
+        calls = 0
+        tool_counts = []
+
+        async def generate(self, *, messages, tools):
+            self.calls += 1
+            self.tool_counts.append(len(tools))
+            if self.calls <= 2 or (self.calls == 3 and final_result == "tool_call"):
+                return ModelTurn(
+                    text=None,
+                    input_tokens=2,
+                    output_tokens=1,
+                    tool_calls=(ToolCall("lookup", {"q": self.calls}, str(self.calls)),),
+                )
+            if self.calls == 3:
+                assert tools == []
+                assert messages[-1]["role"] == "tool"
+                assert "No further tool calls" in messages[0]["content"]
+                if final_result != "text":
+                    return ModelTurn(
+                        text="not-json" if final_result == "invalid_json" else None,
+                        input_tokens=2,
+                        output_tokens=1,
+                    )
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "Hello! How can I help?",
+                        "extracted_values": {},
+                    }
+                ),
+                input_tokens=2,
+                output_tokens=1,
+            )
+
+    snapshot = _snapshot()
+    snapshot["scenario_graph"]["scenarios"][0]["nodes"][1]["allowed_tools"] = ["lookup"]
+    provider, tools = Provider(), Tools()
+    runtime = ScenarioRuntime(
+        snapshot,
+        llm_node_executor=ProviderLLMNodeExecutor(
+            provider,
+            tools=tools,
+            max_tool_rounds=2,
+        ),
+    )
+    result = await runtime.respond(
+        InboundMessage(
             project_id="project",
             session_id="session",
-            message="Find products",
-            history=(),
-            variables={},
-            project_currency="RUB",
+            text="Hello",
+            correlation_id="first",
         )
-    assert tools.calls == executed
+    )
+    assert provider.tool_counts == [1, 1, 0]
+    assert tools.calls == 2
+    assert result.outbound_texts
+    assert result.handoff_reason is None
+    assert result.stage_complete is False
+    assert (result.active_scenario_id, result.active_node_id) == ("recommend", "collect")
+    assert result.llm_usage.input_tokens == 6
+    assert result.llm_usage.output_tokens == 3
+    next_result = await runtime.respond(
+        InboundMessage(
+            project_id="project",
+            session_id="session",
+            text="Hello again",
+            correlation_id="next",
+            active_scenario_id=result.active_scenario_id,
+            active_node_id=result.active_node_id,
+        )
+    )
+    assert next_result.handoff_reason is None
+    assert next_result.outbound_texts == ("Hello! How can I help?",)
+
+
+@pytest.mark.anyio
+async def test_repeated_lookup_is_not_executed_twice_and_final_call_is_billed(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_seller_core.dialog import llm_node_executor
+
+    class Tools:
+        calls = 0
+
+        def available_tools(self, **kwargs):
+            return [{"type": "function", "function": {"name": "lookup"}}]
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            return {"chunks": []}
+
+    class Provider:
+        model_id = "test-model"
+        maximum_output_tokens = 32
+        calls = 0
+        counts = []
+
+        async def count_request(self, *, messages, tools, response_format=None):
+            self.counts.append(len(tools))
+            return 2
+
+        async def generate(self, *, messages, tools):
+            self.calls += 1
+            if self.calls <= 2:
+                return ModelTurn(
+                    text=None, tool_calls=(ToolCall("lookup", {"query": "same"}, str(self.calls)),)
+                )
+            assert tools == []
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "Please clarify",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    operations = []
+
+    async def billed_call(factory, counters, **kwargs):
+        operations.append(kwargs["operation_id"])
+        provider = kwargs["provider"]
+        await counters.get(kwargs["model_id"]).count_request(
+            messages=kwargs["messages"],
+            tools=kwargs["tools"],
+        )
+        turn = await provider.generate(messages=kwargs["messages"], tools=kwargs["tools"])
+        return SimpleNamespace(
+            response=turn,
+            usage_record=SimpleNamespace(
+                input_tokens=2,
+                output_tokens=1,
+                dancoin_cost=Decimal("0.01"),
+            ),
+        )
+
+    monkeypatch.setattr(llm_node_executor, "run_billed_llm_call", billed_call)
+    provider, tools = Provider(), Tools()
+    node = next(n for n in _snapshot_model().nodes if n.id == "collect")
+    node = node.model_copy(update={"allowed_tools": ["lookup"]})
+    result = await ProviderLLMNodeExecutor(provider, tools=tools, session_factory=object()).execute(
+        node=node,
+        scenario_id="recommend",
+        project_id="project",
+        session_id="session",
+        correlation_id="correlation",
+        message="Hello",
+        history=(),
+        variables={},
+        project_currency="RUB",
+    )
+    assert tools.calls == 1
+    assert provider.counts == [1, 1, 0]
+    assert len(set(operations)) == 3
+    assert result.response_text == "Please clarify"
+    assert result.usage.dancoin_cost == Decimal("0.03")
 
 
 def _snapshot() -> dict:

@@ -418,6 +418,54 @@ async def test_unexpected_function_protocol_is_rejected_instead_of_dropped():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("protocol", ["tools", "functions"])
+async def test_final_response_disables_tool_calls_and_preserves_history(protocol):
+    def handler(request):
+        body = json.loads(request.content)
+        assert "tools" not in body and "functions" not in body
+        if protocol == "functions":
+            assert body["function_call"] == "none"
+            assert body["messages"][-2]["function_call"]["name"] == "knowledge_search"
+            assert body["messages"][-2]["functions_state_id"] == "state-1"
+            assert body["messages"][-1]["role"] == "function"
+        else:
+            assert body["tool_choice"] == "none"
+            assert body["messages"][-2]["tool_calls"][0]["function"]["name"] == "knowledge.search"
+            assert body["messages"][-1]["role"] == "tool"
+        assert json.loads(body["messages"][-1]["content"]) == {"chunks": []}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Final answer"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url="https://gateway.example/v1",
+            api_key=SecretStr("test"),
+            model_id="any-model",
+            tool_protocol=protocol,
+        )
+        turn = await provider.generate(
+            messages=[
+                {
+                    "role": "assistant",
+                    "functions_state_id": "state-1",
+                    "tool_calls": [
+                        {"id": "call-1", "name": "knowledge.search", "arguments": {"query": "q"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call-1", "content": {"chunks": []}},
+            ],
+            tools=[],
+        )
+    assert turn.text == "Final answer"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("arguments", ["not-json", "[]"])
 async def test_function_protocol_rejects_malformed_history_before_http(arguments):
     client = httpx.AsyncClient(
