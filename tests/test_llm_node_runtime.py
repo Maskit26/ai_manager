@@ -508,6 +508,52 @@ async def test_llm_result_unknown_outcome_returns_clarification_without_handoff(
     )
     assert result.active_scenario_id == "recommend"
     assert result.active_node_id == "collect"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "stage_complete": False,
+            "outcome": "ready",
+            "response_text": "Please clarify",
+            "extracted_values": {},
+        },
+        {
+            "stage_complete": False,
+            "outcome": None,
+            "response_text": "Please clarify",
+            "extracted_values": {},
+            "unknown": True,
+        },
+        {
+            "stage_complete": True,
+            "outcome": "ready",
+            "response_text": "Done",
+            "extracted_values": {},
+        },
+        "not-json",
+    ],
+)
+async def test_invalid_llm_output_does_not_handoff_or_advance_cursor(payload):
+    provider = _Provider(payload if isinstance(payload, str) else json.dumps(payload))
+    runtime = ScenarioRuntime(_snapshot(), llm_node_executor=ProviderLLMNodeExecutor(provider))
+    result = await runtime.respond(
+        InboundMessage(
+            project_id="project",
+            session_id="session",
+            text="Find a coat",
+            correlation_id="correlation",
+            active_scenario_id="recommend",
+            active_node_id="collect",
+        )
+    )
+    assert result.outbound_texts
+    assert result.handoff_reason is None
+    assert result.stage_complete is False
+    assert result.variable_updates == ()
+    assert (result.active_scenario_id, result.active_node_id) == ("recommend", "collect")
     assert result.stage_complete is False
 
 
@@ -963,15 +1009,11 @@ async def test_llm_node_without_executor_hands_off_safely() -> None:
 async def test_connected_search_tools_capabilities_and_diagnostics(allowed_names, caplog):
     import logging
 
-    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from ai_seller_core.dialog import catalog_tools, knowledge_search
+    from ai_seller_core.dialog.tool_executor import RegisteredToolExecutor
 
-    from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
-
-    tools = build_knowledge_search_executor(
-        session_factory=async_sessionmaker(),
-        embedding_provider_factory=lambda _: None,
-        search_index=None,
-    )
+    assert catalog_tools.DEFAULT_TOOL_REGISTRY is knowledge_search.DEFAULT_TOOL_REGISTRY
+    tools = RegisteredToolExecutor(knowledge_search.DEFAULT_TOOL_REGISTRY, audit_sink=None)
     node = next(node for node in _snapshot_model().nodes if node.id == "collect")
     node = node.model_copy(update={"allowed_tools": allowed_names})
 

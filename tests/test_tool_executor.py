@@ -33,6 +33,96 @@ class _AuditSink:
 
 
 @pytest.mark.anyio
+async def test_runtime_hides_unready_tools_and_executor_rechecks_readiness():
+    ready = {"empty": False, "loaded": True}
+    executions = []
+
+    async def check(context):
+        return ready[context.project_id]
+
+    async def handler(context, arguments):
+        executions.append(arguments)
+        return {"products": []}
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="catalog.search",
+            description="Search",
+            arguments_model=_Arguments,
+            handler=handler,
+            readiness=check,
+        )
+    )
+    audit = _AuditSink()
+    executor = RegisteredToolExecutor(registry, audit_sink=audit)
+    assert (
+        await executor.prepare_tools(
+            project_id="empty",
+            session_id="session",
+            allowed_names=["catalog.search"],
+        )
+        == []
+    )
+    assert (
+        len(
+            await executor.prepare_tools(
+                project_id="loaded",
+                session_id="session",
+                allowed_names=["catalog.search"],
+            )
+        )
+        == 1
+    )
+
+    class Provider:
+        calls = 0
+
+        async def generate(self, *, messages, tools):
+            self.calls += 1
+            assert tools == []
+            assert "No data tools are available" in messages[0]["content"]
+            assert "Tools are not available in this runtime" not in messages[0]["content"]
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "What size and budget do you prefer?",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    provider = Provider()
+    node = validate_scenario_graph(_llm_tool_graph()).scenarios[0].nodes[1]
+    result = await ProviderLLMNodeExecutor(provider, tools=executor).execute(
+        node=node,
+        scenario_id="recommend",
+        project_id="empty",
+        session_id="session",
+        message="Find a warm coat",
+        history=(),
+        variables={},
+        project_currency="RUB",
+    )
+    assert result.response_text == "What size and budget do you prefer?"
+    assert provider.calls == 1
+    assert executions == []
+    assert audit.records == []
+    ready["loaded"] = False
+    result = await executor.execute(
+        project_id="loaded",
+        session_id="session",
+        allowed_names=["catalog.search"],
+        call=ToolCall("catalog.search", {"query": "coat"}, "call-1"),
+    )
+    assert result == {"outcome": "unavailable", "error_code": "tool_not_ready"}
+    assert executions == []
+    assert audit.records[0].result == result
+
+
+@pytest.mark.anyio
 async def test_registered_tool_executor_validates_executes_and_audits() -> None:
     registry = ToolRegistry()
     contexts: list[tuple[str, str]] = []
@@ -190,8 +280,7 @@ async def test_llm_node_executes_only_declared_allowed_tools() -> None:
     assert all(
         messages[0]["role"] == "system"
         and isinstance(messages[0]["content"], str)
-        and "### PLATFORM CONSTITUTION AND SECURITY (TOP PRIORITY)"
-        in messages[0]["content"]
+        and "### PLATFORM CONSTITUTION AND SECURITY (TOP PRIORITY)" in messages[0]["content"]
         for messages in provider.messages
     )
     assert provider.tool_schemas[0]["function"]["name"] == "catalog.search"

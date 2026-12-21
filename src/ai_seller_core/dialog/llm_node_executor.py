@@ -231,10 +231,18 @@ class ProviderLLMNodeExecutor:
                 raise LLMNodeExecutionError(
                     "Tool-enabled LLM node requires project and session context"
                 )
-            available_tools = self._tools.available_tools(
-                project_id=project_id,
-                allowed_names=node.allowed_tools,
-            )
+            prepare_tools = getattr(self._tools, "prepare_tools", None)
+            if callable(prepare_tools):
+                available_tools = await prepare_tools(
+                    project_id=project_id,
+                    session_id=session_id,
+                    allowed_names=node.allowed_tools,
+                )
+            else:
+                available_tools = self._tools.available_tools(
+                    project_id=project_id,
+                    allowed_names=node.allowed_tools,
+                )
         else:
             available_tools = []
         if tools_unavailable:
@@ -277,6 +285,15 @@ class ProviderLLMNodeExecutor:
                 "not_found, or unavailable result is a valid result: do not repeat "
                 "the same lookup. Ask for clarification when needed. Never invent "
                 "identifiers for follow-up tool calls."
+            )
+        elif node.allowed_tools and not tools_unavailable:
+            system_prompt += (
+                "\n\nNo data tools are available for this turn. Continue the conversation "
+                "normally without tool calls. You may help clarify preferences or explain "
+                "general product characteristics, but cannot confirm store assortment, "
+                "prices, stock, or facts from store documents. Do not invent these facts "
+                "or claim to have searched. Do not transfer to an operator merely because "
+                "the project has no searchable data."
             )
         logging.getLogger(__name__).debug(
             "LLM node tools prepared",
@@ -558,6 +575,7 @@ class ProviderLLMNodeExecutor:
             raise LLMNodeExecutionError(
                 "LLM node returned no structured response",
                 usage=aggregate_llm_usage(call_usages),
+                code="invalid_llm_output",
             )
         try:
             execution = parse_llm_node_execution(
@@ -571,7 +589,7 @@ class ProviderLLMNodeExecutor:
             raise LLMNodeExecutionError(
                 str(exc),
                 usage=aggregate_llm_usage(call_usages),
-                code=exc.code,
+                code=exc.code or "invalid_llm_output",
                 scenario_id=scenario_id,
                 node_id=node.id,
             ) from exc

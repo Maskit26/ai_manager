@@ -41,6 +41,9 @@ class _Session:
     async def scalars(self, _statement):
         return SimpleNamespace(all=lambda: self.chunks)
 
+    async def scalar(self, _statement):
+        return self.chunks[0].id if self.chunks else None
+
 
 @pytest.mark.anyio
 async def test_knowledge_search_uses_active_generation_billed_embedding_and_scoped_results(
@@ -160,7 +163,7 @@ async def test_knowledge_search_returns_empty_without_active_generation(monkeypa
         ),
         allowed_names=["knowledge.search"],
     )
-    assert result == {"chunks": []}
+    assert result == {"outcome": "unavailable", "error_code": "tool_not_ready"}
     billed.assert_not_awaited()
 
 
@@ -205,5 +208,5 @@ async def test_knowledge_search_ignores_non_active_generation(monkeypatch) -> No
         allowed_names=["knowledge.search"],
     )
 
-    assert result == {"chunks": []}
+    assert result == {"outcome": "unavailable", "error_code": "tool_not_ready"}
     billed.assert_not_awaited()

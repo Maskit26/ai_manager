@@ -43,6 +43,49 @@ def build_knowledge_search_executor(
 ) -> RegisteredToolExecutor:
     selected_registry = registry or ToolRegistry()
 
+    async def ready(context: ToolContext) -> bool:
+        if search_index is None:
+            return False
+        async with session_factory() as session, session.begin():
+            settings = await get_active_knowledge_settings(session, project_id=context.project_id)
+            if settings is None or settings.active_generation_id is None:
+                return False
+            generation = await get_active_knowledge_generation(
+                session,
+                project_id=context.project_id,
+                generation_id=settings.active_generation_id,
+            )
+            if (
+                generation is None
+                or generation.status != "active"
+                or getattr(
+                    generation,
+                    "search_integrity_status",
+                    None,
+                )
+                in {"mismatch", "unavailable"}
+            ):
+                return False
+            return (
+                await session.scalar(
+                    select(KbChunk.id)
+                    .join(
+                        KbDocument,
+                        (KbDocument.project_id == KbChunk.project_id)
+                        & (KbDocument.id == KbChunk.document_id),
+                    )
+                    .join(Project, Project.id == KbChunk.project_id)
+                    .where(
+                        KbChunk.project_id == context.project_id,
+                        KbChunk.generation_id == generation.id,
+                        KbDocument.status == "active",
+                        Project.status == "active",
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+
     async def search(context: ToolContext, arguments: dict[str, object]) -> dict[str, object]:
         if search_index is None:
             return {"chunks": [], "outcome": "unavailable", "error_code": "search_unavailable"}
@@ -154,6 +197,7 @@ def build_knowledge_search_executor(
         handler=search,
         timeout_seconds=30,
         max_result_bytes=32_768,
+        readiness=ready,
     )
     selected_registry.register(definition)
     from ai_seller_core.dialog.catalog_tools import register_catalog_tools

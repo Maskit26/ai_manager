@@ -190,9 +190,9 @@ class ScenarioRuntime:
                 config={"recursion_limit": 66},
             )
         except LLMNodeExecutionError as exc:
-            if exc.code == "unknown_outcome":
+            if exc.code in {"unknown_outcome", "invalid_llm_output"}:
                 logging.getLogger(__name__).warning(
-                    "LLM node selected an unknown outcome; returning clarification prompt",
+                    "LLM node output rejected; returning clarification prompt",
                     extra={
                         "scenario_id": scenario.id,
                         "correlation_id": message.correlation_id,
@@ -394,9 +394,7 @@ def _build_node(
                     skills=skills,
                     agent_prompt=agent_prompt,
                     agent_tone=agent_tone,
-                    history_token_limit=_history_token_limit(
-                        state.get("dialog_settings", {})
-                    ),
+                    history_token_limit=_history_token_limit(state.get("dialog_settings", {})),
                 )
             except LLMNodeExecutionError as exc:
                 failed_usages = state.get("llm_usages", ())
@@ -426,6 +424,9 @@ def _build_node(
                 raise LLMNodeExecutionError(
                     "Incomplete LLM node must not select an outcome",
                     usage=aggregate_llm_usage(llm_usages),
+                    code="invalid_llm_output",
+                    scenario_id=scenario_id,
+                    node_id=node.id,
                 )
             try:
                 updates = to_variable_updates(
@@ -437,6 +438,9 @@ def _build_node(
                 raise LLMNodeExecutionError(
                     str(exc),
                     usage=aggregate_llm_usage(llm_usages),
+                    code=exc.code or "invalid_llm_output",
+                    scenario_id=scenario_id,
+                    node_id=node.id,
                 ) from exc
             all_updates = (*state.get("variable_updates", ()), *updates)
             variables = dict(state.get("variables", {}))

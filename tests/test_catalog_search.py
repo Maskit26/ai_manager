@@ -38,6 +38,7 @@ from ai_seller_core.persistence import catalog_search
 from ai_seller_core.persistence.access_policy import AccountRole, Principal, missing_scopes
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.billing_models import UsageRecord
+from ai_seller_core.persistence.catalog_models import KbChunk, KbDocument, KnowledgeGeneration
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogGeneration,
     CatalogSearchRateLimit,
@@ -200,6 +201,7 @@ def test_catalog_search_live(tmp_path, monkeypatch):
         ]
         p1, p2, p3, variant, other_product, membership = [str(uuid4()) for _ in range(6)]
         dialog, release, channel = [str(uuid4()) for _ in range(3)]
+        empty_project = str(uuid4())
         now = datetime.now(UTC)
         keys = []
         try:
@@ -239,7 +241,11 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                             "status": "active",
                             "settings": {},
                         }
-                        for pid, aid in [(project, account), (other, account2)]
+                        for pid, aid in [
+                            (project, account),
+                            (other, account2),
+                            (empty_project, account),
+                        ]
                     ],
                 )
                 await db.execute(
@@ -474,6 +480,138 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                         price_confirmed_at=now,
                     )
                 )
+
+            # Readiness is evaluated from real PostgreSQL, independently of node declarations.
+            all_tools = ["search_products", "get_product", "knowledge.search"]
+            tool_runtime = build_knowledge_search_executor(
+                session_factory=factory,
+                embedding_provider_factory=lambda _: pytest.fail("No embedding expected"),
+                search_index=object(),
+            )
+
+            async def prepared(pid):
+                schemas = await tool_runtime.prepare_tools(
+                    project_id=pid,
+                    session_id=dialog,
+                    allowed_names=all_tools,
+                )
+                return {item["function"]["name"] for item in schemas}
+
+            assert await prepared(empty_project) == set()
+            assert await prepared(project) == {"search_products", "get_product"}
+            # PostgreSQL card/SKU tools remain available without Meilisearch.
+            no_index_runtime = build_knowledge_search_executor(
+                session_factory=factory,
+                embedding_provider_factory=lambda _: None,
+                search_index=None,
+            )
+            assert {
+                item["function"]["name"]
+                for item in await no_index_runtime.prepare_tools(
+                    project_id=project,
+                    session_id=dialog,
+                    allowed_names=all_tools,
+                )
+            } == {"search_products", "get_product"}
+
+            class PlainProvider:
+                calls = 0
+
+                async def generate(self, *, messages, tools):
+                    self.calls += 1
+                    assert tools == []
+                    assert "No data tools are available" in messages[0]["content"]
+                    return ModelTurn(
+                        text=json.dumps(
+                            {
+                                "stage_complete": False,
+                                "outcome": None,
+                                "response_text": "What size and budget do you prefer?",
+                                "extracted_values": {},
+                            }
+                        )
+                    )
+
+            plain_provider = PlainProvider()
+            plain_result = await ProviderLLMNodeExecutor(
+                plain_provider,
+                tools=tool_runtime,
+            ).execute(
+                node=LlmNode.model_validate(
+                    {
+                        "id": "consult",
+                        "type": "llm",
+                        "goal": "Help the buyer",
+                        "completion_condition": "Question answered",
+                        "outcomes": [
+                            {"id": "answered", "description": "Question answered"},
+                        ],
+                        "allowed_tools": all_tools,
+                    }
+                ),
+                scenario_id="consult",
+                project_id=empty_project,
+                session_id=dialog,
+                message="Find a warm coat",
+                history=(),
+                variables={},
+                project_currency="RUB",
+            )
+            assert plain_provider.calls == 1
+            assert plain_result.response_text == "What size and budget do you prefer?"
+
+            kb_generation, kb_document, kb_chunk = [str(uuid4()) for _ in range(3)]
+            async with factory() as db, db.begin():
+                await db.execute(
+                    insert(KnowledgeGeneration).values(
+                        id=kb_generation,
+                        project_id=empty_project,
+                        model_id="search-embed",
+                        model_version=1,
+                        dimension=2,
+                        status="active",
+                    )
+                )
+                await db.execute(
+                    insert(ProjectKnowledgeSettings).values(
+                        project_id=empty_project,
+                        revision=1,
+                        active_generation_id=kb_generation,
+                    )
+                )
+                await db.execute(
+                    insert(KbDocument).values(
+                        id=kb_document,
+                        project_id=empty_project,
+                        source_key="test",
+                        filename="test.txt",
+                        content="Store policy",
+                        status="active",
+                    )
+                )
+            assert (
+                await prepared(empty_project) == set()
+            )  # Active generation without usable chunks.
+            async with factory() as db, db.begin():
+                await db.execute(
+                    insert(KbChunk).values(
+                        id=kb_chunk,
+                        project_id=empty_project,
+                        document_id=kb_document,
+                        generation_id=kb_generation,
+                        chunk_index=0,
+                        content="Store policy",
+                    )
+                )
+            assert await prepared(empty_project) == {"knowledge.search"}
+            assert await prepared(other) == {"search_products", "get_product"}
+            async with factory() as db, db.begin():
+                await db.execute(
+                    update(KbDocument).where(KbDocument.id == kb_document).values(status="archived")
+                )
+            assert (
+                await prepared(empty_project) == set()
+            )  # Stale indexed chunks must not advertise KB.
 
             async with search_index_lifespan(cfg, admin_key=SecretStr(master)) as admin:
                 try:

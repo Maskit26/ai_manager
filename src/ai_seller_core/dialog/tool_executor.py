@@ -51,6 +51,7 @@ class ToolDefinition:
     timeout_seconds: float = 10.0
     max_result_bytes: int = 16_384
     is_available: Callable[[str], bool] = lambda project_id: True
+    readiness: Callable[[ToolContext], Awaitable[bool]] | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -242,6 +243,39 @@ class RegisteredToolExecutor:
             allowed_names=allowed_names,
         )
 
+    async def prepare_tools(
+        self,
+        *,
+        project_id: str,
+        session_id: str,
+        allowed_names: Collection[str] | None = None,
+    ) -> list[dict[str, object]]:
+        candidates = self.available_tools(project_id=project_id, allowed_names=allowed_names)
+        context = ToolContext(project_id=project_id, session_id=session_id)
+        readiness = {}
+        result = []
+        for schema in candidates:
+            definition = self._registry.get(
+                schema["function"]["name"],
+                project_id=project_id,
+                allowed_names=allowed_names,
+            )
+            check = definition.readiness
+            if check is not None:
+                key = id(check)
+                if key not in readiness:
+                    readiness[key] = (
+                        await asyncio.wait_for(
+                            check(context),
+                            timeout=definition.timeout_seconds,
+                        )
+                        is True
+                    )
+                if not readiness[key]:
+                    continue
+            result.append(schema)
+        return result
+
     async def execute(
         self,
         *,
@@ -270,17 +304,24 @@ class RegisteredToolExecutor:
                     f"Invalid arguments for tool {call.name!r}: {exc.error_count()} error(s)"
                 ) from exc
             validated_arguments = validated.model_dump(mode="json")
-            result = await asyncio.wait_for(
-                definition.handler(
-                    ToolContext(
-                        project_id=project_id,
-                        session_id=session_id,
-                        call_id=call.call_id,
-                    ),
-                    validated_arguments,
-                ),
-                timeout=definition.timeout_seconds,
+            context = ToolContext(
+                project_id=project_id, session_id=session_id, call_id=call.call_id
             )
+            ready = (
+                await asyncio.wait_for(
+                    definition.readiness(context),
+                    timeout=definition.timeout_seconds,
+                )
+                if definition.readiness is not None
+                else True
+            )
+            if ready is not True:
+                result = {"outcome": "unavailable", "error_code": "tool_not_ready"}
+            else:
+                result = await asyncio.wait_for(
+                    definition.handler(context, validated_arguments),
+                    timeout=definition.timeout_seconds,
+                )
             if not isinstance(result, dict):
                 raise ToolExecutionError(f"Tool {call.name!r} returned a non-object result")
             if _json_size(result) > definition.max_result_bytes:

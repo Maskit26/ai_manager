@@ -22,6 +22,7 @@ from ai_seller_core.dialog.tool_executor import (
 )
 from ai_seller_core.persistence import catalog_search
 from ai_seller_core.persistence.billing_service import BillingOperationError
+from ai_seller_core.persistence.catalog_models import Product
 from ai_seller_core.persistence.catalog_upload_service import CatalogUploadError
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError
 from ai_seller_core.persistence.models import AgentTestSession, DialogSession, Project
@@ -91,6 +92,26 @@ def build_catalog_tool_executor(
 
 
 def register_catalog_tools(registry, *, session_factory, embedding_provider_factory, search_index):
+    async def ready(context):
+        async with session_factory() as session:
+            try:
+                source, _, _ = await catalog_search.catalog_context(session, context.project_id)
+            except CatalogUploadError:
+                return False
+            if source is None:
+                return False
+            # SQL cards and exact SKU matching also work while Meilisearch is unavailable.
+            query = (
+                catalog_search.product_query(
+                    context.project_id,
+                    source,
+                    ProductFilters(),
+                )
+                .with_only_columns(Product.id)
+                .limit(1)
+            )
+            return await session.scalar(query) is not None
+
     async def lookup(context, arguments):
         async with session_factory() as session:
             await require_catalog_tool_session(session, context)
@@ -197,6 +218,7 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
                 handler=handler,
                 timeout_seconds=30,
                 max_result_bytes=32_768,
+                readiness=ready,
             )
         )
 
