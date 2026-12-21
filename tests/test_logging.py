@@ -33,6 +33,22 @@ def _restore_logging(
         logger.setLevel(level)
 
 
+def test_tool_diagnostics_survive_production_json_formatter():
+    from ai_seller_core.core.logging import _JsonFormatter
+
+    record = logging.LogRecord("runtime", logging.DEBUG, __file__, 0, "tools prepared", (), None)
+    record.tool_names = ["search_products", "knowledge.search"]
+    record.available_tool_count = 2
+    record.correlation_id = "correlation"
+    record.arguments = {"query": "private customer message"}
+    encoded = _JsonFormatter(()).format(record)
+    payload = json.loads(encoded)
+    assert "search_products" in payload["tool_names"]
+    assert payload["available_tool_count"] == 2
+    assert payload["correlation_id"] == "correlation"
+    assert "private customer message" not in encoded
+
+
 def test_logging_settings_are_shared_by_api_and_worker() -> None:
     root_logger = logging.getLogger()
     root_handlers = root_logger.handlers[:]

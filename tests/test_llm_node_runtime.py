@@ -833,6 +833,57 @@ async def test_connected_search_tools_capabilities_and_diagnostics(allowed_names
     assert "customer-private-message" not in caplog.text
 
 
+@pytest.mark.anyio
+async def test_executor_preserves_native_function_state_between_rounds():
+    state_id = "5961aa77-934c-40ea-9ca4-d07d4b8faf17"
+
+    class Tools:
+        def available_tools(self, **kwargs):
+            return [{"type": "function", "function": {"name": "lookup"}}]
+
+        async def execute(self, **kwargs):
+            assert kwargs["call"].name == "lookup"
+            return {"products": []}
+
+    class Provider:
+        calls = 0
+
+        async def generate(self, *, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                return ModelTurn(
+                    text="",
+                    tool_calls=(ToolCall("lookup", {}, "call-1"),),
+                    functions_state_id=state_id,
+                )
+            assert messages[-2]["functions_state_id"] == state_id
+            assert messages[-1]["tool_call_id"] == "call-1"
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "No products found",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    node = next(node for node in _snapshot_model().nodes if node.id == "collect")
+    node = node.model_copy(update={"allowed_tools": ["lookup"]})
+    result = await ProviderLLMNodeExecutor(Provider(), tools=Tools()).execute(
+        node=node,
+        scenario_id="recommend",
+        project_id="project",
+        session_id="session",
+        message="Find coats",
+        history=(),
+        variables={},
+        project_currency="RUB",
+    )
+    assert result.response_text == "No products found"
+
+
 class _Provider:
     def __init__(self, text: str) -> None:
         self.text = text

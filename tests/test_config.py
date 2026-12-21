@@ -11,6 +11,29 @@ def make_settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, database_url=DATABASE_URL, **overrides)
 
 
+def test_llm_protocol_settings_are_explicit_environment_options(monkeypatch):
+    monkeypatch.setenv("LLM_TOOL_PROTOCOL", "functions")
+    monkeypatch.setenv("LLM_STRUCTURED_OUTPUT_FORMAT", "json_schema_inline")
+    monkeypatch.setenv("LLM_TOKEN_COUNTER_PROTOCOL", "tokens_count")
+    settings = make_settings(llm_base_url="https://any-provider.example/v1")
+    assert settings.llm_tool_protocol == "functions"
+    assert settings.llm_structured_output_format == "json_schema_inline"
+    assert settings.llm_token_counter_protocol == "tokens_count"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "llm_tool_protocol",
+        "llm_structured_output_format",
+        "llm_token_counter_protocol",
+    ],
+)
+def test_llm_protocol_settings_reject_unknown_values(field):
+    with pytest.raises(ValidationError):
+        make_settings(**{field: "auto"})
+
+
 def test_response_settings_defaults_operator_handoff_policy() -> None:
     settings = ResponseSettings()
 

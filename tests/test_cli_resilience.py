@@ -9,8 +9,15 @@ from ai_seller_core.jobs import cli, production_handlers
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tool_protocol,structured_output_format,token_counter_protocol",
+    [("tools", "json_schema", "disabled"), ("functions", "json_schema_inline", "tokens_count")],
+)
 async def test_production_provider_factory_uses_resilience_per_model(
     monkeypatch: pytest.MonkeyPatch,
+    tool_protocol,
+    structured_output_format,
+    token_counter_protocol,
 ) -> None:
     captured: dict[str, object] = {}
 
@@ -32,6 +39,9 @@ async def test_production_provider_factory_uses_resilience_per_model(
         llm_auth_scope=None,
         llm_timeout_seconds=10,
         llm_max_output_tokens=256,
+        llm_tool_protocol=tool_protocol,
+        llm_structured_output_format=structured_output_format,
+        llm_token_counter_protocol=token_counter_protocol,
         job_lease_seconds=60,
     )
     max_api_client = httpx.AsyncClient()
@@ -79,6 +89,13 @@ async def test_production_provider_factory_uses_resilience_per_model(
         assert first_provider.maximum_output_tokens == 256
         assert first_provider._temporary_retries == 1
         assert first_provider._circuit_breaker is second_provider._circuit_breaker
+        for provider in (
+            first_provider._provider,
+            captured["embedding_provider_factory"]("embed-a"),
+        ):
+            assert provider._tool_protocol == tool_protocol
+            assert provider._structured_output_format == structured_output_format
+            assert provider._token_counter_protocol == token_counter_protocol
     finally:
         await max_api_client.aclose()
         await llm_api_client.aclose()
@@ -103,6 +120,7 @@ async def test_production_handlers_share_v2_factories_with_test_chat(
 
     def embedding_factory(model_id: str) -> object:
         return object()
+
     monkeypatch.setattr(
         production_handlers,
         "build_agent_test_chat_handler",

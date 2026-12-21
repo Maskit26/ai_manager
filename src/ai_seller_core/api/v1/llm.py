@@ -224,6 +224,9 @@ async def _list_configured_provider_models() -> list[dict[str, object]]:
             auth_url=str(settings.llm_auth_url) if settings.llm_auth_url is not None else None,
             auth_scope=settings.llm_auth_scope,
             timeout_seconds=settings.llm_timeout_seconds,
+            tool_protocol=settings.llm_tool_protocol,
+            structured_output_format=settings.llm_structured_output_format,
+            token_counter_protocol=settings.llm_token_counter_protocol,
         )
         try:
             return await provider.list_models()

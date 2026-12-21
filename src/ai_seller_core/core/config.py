@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     meilisearch_filterable_product_attributes: list[str] = Field(default_factory=list)
     llm_base_url: AnyHttpUrl | None = None
     llm_api_key: SecretStr | None = None
+    llm_tool_protocol: Literal["tools", "functions"] = "tools"
+    llm_structured_output_format: Literal["json_object", "json_schema", "json_schema_inline"] = (
+        "json_object"
+    )
+    llm_token_counter_protocol: Literal["disabled", "tokens_count"] = "disabled"
     llm_auth_url: AnyHttpUrl | None = None
     llm_auth_scope: str | None = None
     llm_timeout_seconds: float = Field(default=30.0, gt=0, le=120)

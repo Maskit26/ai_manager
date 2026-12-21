@@ -27,6 +27,8 @@ _CONTEXT_FIELDS = (
     "model_id",
     "has_text",
     "tool_call_count",
+    "tool_names",
+    "available_tool_count",
     "error_reason",
     "handoff_reason",
 )
@@ -139,9 +141,11 @@ def configure_logging(
         secrets = (
             settings.database_url.get_secret_value(),
             settings.meilisearch_api_key.get_secret_value()
-            if settings.meilisearch_api_key is not None else "",
+            if settings.meilisearch_api_key is not None
+            else "",
             settings.meilisearch_search_api_key.get_secret_value()
-            if settings.meilisearch_search_api_key is not None else "",
+            if settings.meilisearch_search_api_key is not None
+            else "",
             settings.secret_encryption_key.get_secret_value()
             if settings.secret_encryption_key is not None
             else "",

@@ -211,7 +211,7 @@ async def test_client_error_includes_redacted_provider_diagnostics():
 
 
 @pytest.mark.anyio
-async def test_count_request_uses_gigachat_tokens_count() -> None:
+async def test_count_request_uses_explicit_tokens_count_protocol() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         assert request.url.path == "/v1/tokens/count"
@@ -220,11 +220,8 @@ async def test_count_request_uses_gigachat_tokens_count() -> None:
         assert [json.loads(item) for item in payload["input"]] == [
             {"role": "user", "content": "Привет"},
             {
-                "type": "function",
-                "function": {
-                    "name": "lookup",
-                    "parameters": {"type": "object", "properties": {}},
-                },
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {}},
             },
             {"type": "json_object"},
         ]
@@ -242,7 +239,9 @@ async def test_count_request_uses_gigachat_tokens_count() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     provider = OpenAICompatibleProvider(
         client=client,
-        base_url="https://gigachat.example/v1",
+        base_url="https://counter.example/v1",
+        tool_protocol="functions",
+        token_counter_protocol="tokens_count",
         api_key=SecretStr("test-secret"),
         model_id="model-a",
     )
@@ -265,7 +264,7 @@ async def test_count_request_uses_gigachat_tokens_count() -> None:
 
 
 @pytest.mark.anyio
-async def test_count_request_accepts_gigachat_tokens_count_array() -> None:
+async def test_count_request_accepts_tokens_count_array() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -279,7 +278,9 @@ async def test_count_request_accepts_gigachat_tokens_count_array() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     provider = OpenAICompatibleProvider(
         client=client,
-        base_url="https://gigachat.example/v1",
+        base_url="https://counter.example/v1",
+        tool_protocol="functions",
+        token_counter_protocol="tokens_count",
         api_key=SecretStr("test-secret"),
         model_id="model-a",
     )
@@ -304,7 +305,9 @@ async def test_count_request_reports_unexpected_json_type() -> None:
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     provider = OpenAICompatibleProvider(
         client=client,
-        base_url="https://gigachat.example/v1",
+        base_url="https://counter.example/v1",
+        tool_protocol="functions",
+        token_counter_protocol="tokens_count",
         api_key=SecretStr("test-secret"),
         model_id="model-a",
     )
@@ -320,14 +323,144 @@ async def test_count_request_reports_unexpected_json_type() -> None:
 
 
 @pytest.mark.anyio
-async def test_count_request_rejects_non_gigachat_host() -> None:
-    provider, client = _provider(lambda request: pytest.fail(f"Unexpected request: {request.url}"))
+@pytest.mark.parametrize("base_url", ["https://gateway.example/v1", "https://api.giga.chat/v1"])
+async def test_count_request_rejects_unconfigured_protocol(base_url) -> None:
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected HTTP"))
+    )
+    provider = OpenAICompatibleProvider(
+        client=client,
+        base_url=base_url,
+        api_key=SecretStr("test"),
+        model_id="any-model",
+    )
     async with client:
         with pytest.raises(
             LLMProviderCallError,
-            match="only available for GigaChat",
+            match="not configured for this connection",
         ):
             await provider.count_request(messages=[], tools=[])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("base_url", ["https://gateway.example/v1", "https://api.giga.chat/v1"])
+@pytest.mark.parametrize("protocol", ["tools", "functions"])
+async def test_tool_protocol_does_not_depend_on_hostname_or_model(base_url, protocol):
+    def handler(request):
+        body = json.loads(request.content)
+        assert ("tools" in body) == (protocol == "tools")
+        assert ("functions" in body) == (protocol == "functions")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url=base_url,
+            api_key=SecretStr("test"),
+            model_id="GigaChat-3-Lightning",
+            tool_protocol=protocol,
+        )
+        await provider.generate(messages=[], tools=[{"name": "lookup"}])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("base_url", ["https://gateway.example/v1", "https://api.giga.chat/v1"])
+@pytest.mark.parametrize("output_format", ["json_object", "json_schema", "json_schema_inline"])
+async def test_structured_output_format_is_independent_of_hostname(base_url, output_format):
+    async with httpx.AsyncClient() as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url=base_url,
+            api_key=SecretStr("test"),
+            structured_output_format=output_format,
+        )
+        schema = {"type": "object", "properties": {}}
+        response_format = provider.build_structured_output_response_format(schema)
+    if output_format == "json_object":
+        assert response_format == {"type": "json_object"}
+    elif output_format == "json_schema":
+        assert response_format == {
+            "type": "json_schema",
+            "json_schema": {"name": "scenario_result", "schema": schema, "strict": True},
+        }
+    else:
+        assert response_format == {"type": "json_schema", "schema": schema, "strict": True}
+
+
+@pytest.mark.anyio
+async def test_unexpected_function_protocol_is_rejected_instead_of_dropped():
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "function_call": {"name": "lookup", "arguments": {}},
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    provider, client = _provider(handler)
+    async with client:
+        with pytest.raises(LLMProviderAmbiguousError, match="unexpected function-call"):
+            await provider.generate(messages=[], tools=[{"name": "lookup"}])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("arguments", ["not-json", "[]"])
+async def test_function_protocol_rejects_malformed_history_before_http(arguments):
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: pytest.fail("Unexpected HTTP"))
+    )
+    async with client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url="https://gateway.example/v1",
+            api_key=SecretStr("test"),
+            tool_protocol="functions",
+            model_id="any-model",
+        )
+        with pytest.raises(LLMProviderCallError, match="Function-call history"):
+            await provider.generate(
+                messages=[
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "name": "lookup",
+                                "arguments": arguments,
+                            }
+                        ],
+                    }
+                ],
+                tools=[{"name": "lookup"}],
+            )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("settings", [{"tools": []}, {"temperature": "token=private"}])
+async def test_provider_reuses_strict_model_settings_contract(settings):
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(ValueError) as error:
+            OpenAICompatibleProvider(
+                client=client,
+                base_url="https://gateway.example/v1",
+                api_key=SecretStr("test"),
+                model_settings=settings,
+            )
+        assert "token=private" not in str(error.value)
 
 
 @pytest.mark.anyio
@@ -448,6 +581,136 @@ async def test_generate_normalizes_and_parses_tool_calls() -> None:
         input_tokens=11,
         output_tokens=3,
     )
+
+
+@pytest.mark.anyio
+async def test_function_protocol_round_trip_and_counter() -> None:
+    requests = []
+    state_id = "5961aa77-934c-40ea-9ca4-d07d4b8faf17"
+
+    def handler(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith("/tokens/count"):
+            inputs = [json.loads(value) for value in body["input"]]
+            assert inputs == [*requests[-1]["messages"], *requests[-1]["functions"]]
+            return httpx.Response(200, json={"tokens": [{"tokens": 7}] * len(inputs)})
+        requests.append(body)
+        assert "tools" not in body
+        assert body["function_call"] == "auto"
+        assert body["functions"][0]["name"] == "knowledge_search"
+        if len(requests) == 1:
+            message = {
+                "role": "assistant",
+                "content": "",
+                "functions_state_id": state_id,
+                "function_call": {"name": "knowledge_search", "arguments": {"query": "warm coat"}},
+            }
+        else:
+            assistant, result = body["messages"][-2:]
+            assert assistant == {
+                "role": "assistant",
+                "content": "",
+                "functions_state_id": state_id,
+                "function_call": {"name": "knowledge_search", "arguments": {"query": "warm coat"}},
+            }
+            assert result["role"] == "function"
+            assert "tool_call_id" not in result
+            data = json.loads(result["content"])
+            assert data["price"] == "12345.6789"
+            assert "999" not in data["description"]
+            message = {"role": "assistant", "content": "Done"}
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": message}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url="https://gateway.example/v1",
+            tool_protocol="functions",
+            token_counter_protocol="tokens_count",
+            api_key=SecretStr("test"),
+            model_id="any-model",
+        )
+        tools = [{"name": "knowledge.search", "parameters": {"type": "object"}}]
+        messages = [{"role": "user", "content": "Find warm coats"}]
+        turn = await provider.generate(messages=messages, tools=tools)
+        assert turn.tool_calls[0].name == "knowledge.search"
+        assert turn.tool_calls[0].arguments == {"query": "warm coat"}
+        assert turn.functions_state_id == state_id
+        assert turn.input_tokens == 11
+        assert turn.output_tokens == 3
+        await provider.count_request(messages=messages, tools=tools)
+        call = turn.tool_calls[0]
+        messages += [
+            {
+                "role": "assistant",
+                "functions_state_id": turn.functions_state_id,
+                "tool_calls": [
+                    {"id": call.call_id, "name": call.name, "arguments": call.arguments}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": call.call_id,
+                "content": {"price": "12345.6789", "description": "phone +7 999 123-45-67"},
+            },
+        ]
+        turn = await provider.generate(messages=messages, tools=tools)
+        assert turn.text == "Done"
+        assert turn.tool_calls == ()
+        # Count exactly the redacted native representation sent on the second round.
+        await provider.count_request(messages=messages, tools=tools)
+
+
+@pytest.mark.anyio
+async def test_native_function_alias_collision_fails_before_network():
+    def handler(request):
+        pytest.fail("Conflicting aliases must not reach the provider")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url="https://gateway.example/v1",
+            tool_protocol="functions",
+            token_counter_protocol="tokens_count",
+            api_key=SecretStr("test"),
+            model_id="any-model",
+        )
+        with pytest.raises(ValueError, match="aliases must be unique"):
+            await provider.generate(
+                messages=[],
+                tools=[{"name": "knowledge.search"}, {"name": "knowledge_search"}],
+            )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("function", [[], {"name": ""}, {"name": "lookup", "arguments": []}])
+async def test_function_protocol_rejects_malformed_function_call(function):
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "", "function_call": function}}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url="https://gateway.example/v1",
+            tool_protocol="functions",
+            token_counter_protocol="tokens_count",
+            api_key=SecretStr("test"),
+            model_id="any-model",
+        )
+        with pytest.raises(LLMProviderAmbiguousError):
+            await provider.generate(messages=[], tools=[{"name": "lookup"}])
 
 
 @pytest.mark.anyio

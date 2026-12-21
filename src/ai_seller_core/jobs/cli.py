@@ -117,6 +117,9 @@ def build_handlers(
                     ),
                     auth_scope=settings.llm_auth_scope,
                     timeout_seconds=settings.llm_timeout_seconds,
+                    tool_protocol=settings.llm_tool_protocol,
+                    structured_output_format=settings.llm_structured_output_format,
+                    token_counter_protocol=settings.llm_token_counter_protocol,
                     model_settings=generation_settings,
                     maximum_output_tokens=settings.llm_max_output_tokens,
                 )
@@ -173,6 +176,9 @@ def build_handlers(
             auth_url=(str(settings.llm_auth_url) if settings.llm_auth_url is not None else None),
             auth_scope=settings.llm_auth_scope,
             timeout_seconds=settings.llm_timeout_seconds,
+            tool_protocol=settings.llm_tool_protocol,
+            structured_output_format=settings.llm_structured_output_format,
+            token_counter_protocol=settings.llm_token_counter_protocol,
         )
 
     def knowledge_search_executor_factory():

@@ -880,6 +880,8 @@ Endpoints для leads и analytics фиксируются в соответст
 | `GET` | `/api/v1/billing/invoices` |
 | `GET` | `/api/v1/billing/usage` |
 
+Форматы внешнего LLM API задаются только серверными настройками подключения, независимо от домена и имени модели. `LLM_TOOL_PROTOCOL=tools|functions` выбирает `tools/tool_calls` либо `functions/function_call` (аргументы assistant-вызова передаются объектом, результат — с ролью `function`). `LLM_STRUCTURED_OUTPUT_FORMAT=json_object|json_schema|json_schema_inline` выбирает обычный JSON, JSON Schema в обёртке `json_schema` либо inline-поля `schema`/`strict`. `LLM_TOKEN_COUNTER_PROTOCOL=disabled|tokens_count` включает точный счётчик `POST /tokens/count`; он не определяется по поставщику. Defaults: `tools`, `json_object`, `disabled`. При отключённом счётчике оплачиваемый runtime не заменяет точный подсчёт оценкой и не отправляет запрос генерации. Эти поля не входят в tenant API, draft или release; API, основной LLM и embedding factories используют общие настройки подключения. Billing и backend-политика инструментов едины для обоих протоколов.
+
 ### LLM API
 
 LLM endpoints имеют Swagger-тег `LLM`. `GET /llm/models` возвращает активный tenant-каталог; provider discovery и синхронизация доступны только platform admin.

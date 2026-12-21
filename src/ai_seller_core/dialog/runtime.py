@@ -91,6 +91,7 @@ class ModelTurn:
     tool_calls: tuple[ToolCall, ...] = ()
     input_tokens: int | None = None
     output_tokens: int | None = None
+    functions_state_id: str | None = None
 
 
 class LLMProvider(Protocol):

@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import Mapping
 from typing import Any, Literal, overload
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 from pydantic import SecretStr
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingResult, _parse_embedding
+from ai_seller_core.dialog.model_contract import validate_model_settings
 from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
     LLMProviderCallError,
@@ -24,12 +25,61 @@ from ai_seller_core.persistence.safe_json import redact_sensitive_data
 class OpenAICompatibleProvider:
     supports_structured_output = True
 
+    def _prepare_inputs(
+        self, messages: list[dict[str, object]], tools: list[dict[str, object]]
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[str, str]]:
+        safe_messages = [
+            redact_sensitive_data(
+                message,
+                mask_personal_data=True,
+                preserve_commercial_numbers=isinstance(message, dict)
+                and message.get("role") == "tool",
+            )
+            for message in messages
+        ]
+        safe_tools = redact_sensitive_data(tools, mask_personal_data=True)
+        if not all(isinstance(message, dict) for message in safe_messages):
+            raise TypeError("LLM messages must be a list of objects")
+        if not isinstance(safe_tools, list) or not all(
+            isinstance(tool, dict) for tool in safe_tools
+        ):
+            raise TypeError("LLM tools must be a list of objects")
+        normalized_messages = [_normalize_message(message) for message in safe_messages]
+        normalized_tools = [_normalize_tool(tool) for tool in safe_tools]
+        if self._tool_protocol == "tools":
+            return normalized_messages, normalized_tools, {}
+        names = {}
+        functions = []
+        for tool in normalized_tools:
+            function = dict(tool["function"])
+            name = function.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError("LLM tool must have a function name")
+            alias = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+            if not alias or alias[0].isdigit():
+                alias = "tool_" + alias
+            if alias in names and names[alias] != name:
+                raise ValueError("Function aliases must be unique")
+            names[alias] = name
+            function["name"] = alias
+            functions.append(function)
+        aliases = {name: alias for alias, name in names.items()}
+        return (
+            [_function_message(message, aliases) for message in normalized_messages],
+            functions,
+            names,
+        )
+
     def build_structured_output_response_format(
         self, schema: dict[str, object]
     ) -> dict[str, object]:
-        host = (urlsplit(self._base_url).hostname or "").lower()
-        if host == "giga.chat" or host.endswith(".giga.chat") or "gigachat" in host:
+        if self._structured_output_format == "json_schema_inline":
             return {"type": "json_schema", "schema": schema, "strict": True}
+        if self._structured_output_format == "json_schema":
+            return {
+                "type": "json_schema",
+                "json_schema": {"name": "scenario_result", "schema": schema, "strict": True},
+            }
         return {"type": "json_object"}
 
     def __init__(
@@ -44,6 +94,11 @@ class OpenAICompatibleProvider:
         timeout_seconds: float = 30.0,
         model_settings: Mapping[str, object] | None = None,
         maximum_output_tokens: int | None = None,
+        tool_protocol: Literal["tools", "functions"] = "tools",
+        structured_output_format: Literal[
+            "json_object", "json_schema", "json_schema_inline"
+        ] = "json_object",
+        token_counter_protocol: Literal["disabled", "tokens_count"] = "disabled",
     ) -> None:
         if not base_url.startswith("https://"):
             raise ValueError("LLM base URL must use HTTPS")
@@ -57,6 +112,12 @@ class OpenAICompatibleProvider:
             raise ValueError("LLM maximum output tokens must be positive")
         if auth_url is not None and not auth_scope:
             raise ValueError("LLM auth scope is required when an auth URL is configured")
+        if tool_protocol not in {"tools", "functions"}:
+            raise ValueError("Unsupported LLM tool protocol")
+        if structured_output_format not in {"json_object", "json_schema", "json_schema_inline"}:
+            raise ValueError("Unsupported LLM structured output format")
+        if token_counter_protocol not in {"disabled", "tokens_count"}:
+            raise ValueError("Unsupported LLM token counter protocol")
 
         self._client = client
         self._base_url = base_url.rstrip("/")
@@ -65,8 +126,11 @@ class OpenAICompatibleProvider:
         self._auth_url = auth_url
         self._auth_scope = auth_scope
         self._timeout_seconds = timeout_seconds
-        self._model_settings = dict(model_settings or {})
+        self._model_settings = validate_model_settings(model_settings, capabilities={})
         self._maximum_output_tokens = maximum_output_tokens
+        self._tool_protocol = tool_protocol
+        self._structured_output_format = structured_output_format
+        self._token_counter_protocol = token_counter_protocol
         self._oauth_token: str | None = None
         self._oauth_expires_at = 0.0
         self._oauth_lock = asyncio.Lock()
@@ -123,35 +187,21 @@ class OpenAICompatibleProvider:
     ) -> ModelTurn:
         if self._model_id is None:
             raise LLMProviderCallError("LLM model ID is not configured")
-        safe_messages = [
-            redact_sensitive_data(
-                message,
-                mask_personal_data=True,
-                preserve_commercial_numbers=isinstance(message, dict)
-                and message.get("role") == "tool",
-            )
-            for message in messages
-        ]
-        safe_tools = redact_sensitive_data(tools, mask_personal_data=True)
-        if not isinstance(safe_messages, list) or not all(
-            isinstance(message, dict) for message in safe_messages
-        ):
-            raise TypeError("LLM messages must be a list of objects")
-        if not isinstance(safe_tools, list) or not all(
-            isinstance(tool, dict) for tool in safe_tools
-        ):
-            raise TypeError("LLM tools must be a list of objects")
-
         request_body: dict[str, object] = {
             "model": self._model_id,
-            "messages": [_normalize_message(message) for message in safe_messages],
             "stream": False,
         }
+        prepared_messages, prepared_tools, function_names = self._prepare_inputs(messages, tools)
+        request_body["messages"] = prepared_messages
         request_body.update(self._model_settings)
         if self._maximum_output_tokens is not None:
             request_body["max_tokens"] = self._maximum_output_tokens
-        if safe_tools:
-            request_body["tools"] = [_normalize_tool(tool) for tool in safe_tools]
+        if prepared_tools:
+            if self._tool_protocol == "functions":
+                request_body["functions"] = prepared_tools
+                request_body["function_call"] = "auto"
+            else:
+                request_body["tools"] = prepared_tools
         if response_format is not None:
             request_body["response_format"] = response_format
 
@@ -161,6 +211,8 @@ class OpenAICompatibleProvider:
             json=request_body,
         )
         payload = self._json_payload(response, "completion")
+        if self._tool_protocol == "functions":
+            payload = _function_completion(payload, function_names)
         return _parse_completion(payload)
 
     async def embed(self, *, texts: list[str]) -> EmbeddingResult:
@@ -189,29 +241,27 @@ class OpenAICompatibleProvider:
         tools: list[dict[str, object]],
         response_format: dict[str, object] | None = None,
     ) -> int:
-        host = urlsplit(self._base_url).hostname or ""
-        if not (host == "giga.chat" or host.endswith(".giga.chat") or "gigachat" in host):
-            raise LLMProviderCallError(
-                "Exact token counting is only available for GigaChat providers"
-            )
+        if self._token_counter_protocol == "disabled":
+            raise LLMProviderCallError("Exact token counting is not configured for this connection")
         if self._model_id is None:
-            raise LLMProviderCallError("A model_id is required for GigaChat token counting")
+            raise LLMProviderCallError("A model_id is required for exact token counting")
 
+        prepared_messages, prepared_tools, _ = self._prepare_inputs(messages, tools)
         inputs = [
             json.dumps(
-                _normalize_message(message),
+                message,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            for message in messages
+            for message in prepared_messages
         ]
         inputs.extend(
             json.dumps(
-                _normalize_tool(tool),
+                tool,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            for tool in tools
+            for tool in prepared_tools
         )
         if response_format is not None:
             inputs.append(
@@ -233,19 +283,17 @@ class OpenAICompatibleProvider:
         token_rows = payload if isinstance(payload, list) else payload.get("tokens")
         if not isinstance(token_rows, list) or len(token_rows) != len(inputs):
             raise LLMProviderAmbiguousError(
-                "GigaChat token count response does not match the submitted inputs"
+                "Token count response does not match the submitted inputs"
             )
 
         counts: list[int] = []
         for token_row in token_rows:
             if not isinstance(token_row, Mapping):
-                raise LLMProviderAmbiguousError(
-                    "GigaChat token count response contains an invalid entry"
-                )
+                raise LLMProviderAmbiguousError("Token count response contains an invalid entry")
             count = token_row.get("tokens")
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 raise LLMProviderAmbiguousError(
-                    "GigaChat token count response contains an invalid token count"
+                    "Token count response contains an invalid token count"
                 )
             counts.append(count)
         return sum(counts)
@@ -412,6 +460,63 @@ class OpenAICompatibleProvider:
         return payload
 
 
+def _function_message(message: dict[str, object], aliases: dict[str, str]) -> dict[str, object]:
+    result = dict(message)
+    if result.get("role") == "tool":
+        result["role"] = "function"
+        result.pop("tool_call_id", None)
+    calls = result.pop("tool_calls", None)
+    if calls is not None:
+        if len(calls) != 1:
+            raise ValueError("Functions protocol accepts one call per assistant message")
+        function = dict(calls[0]["function"])
+        name = function["name"]
+        function["name"] = aliases.get(name, name)
+        try:
+            arguments = json.loads(function["arguments"])
+        except json.JSONDecodeError as exc:
+            raise LLMProviderCallError(
+                "Function-call history contains malformed arguments"
+            ) from exc
+        if not isinstance(arguments, dict):
+            raise LLMProviderCallError("Function-call history arguments must be an object")
+        function["arguments"] = arguments
+        result["function_call"] = function
+    result.setdefault("content", "")
+    return result
+
+
+def _function_completion(payload: object, names: dict[str, str]) -> object:
+    # All protocol variants still pass through the same ToolExecutor policy.
+    if not isinstance(payload, Mapping):
+        return payload
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        return payload
+    message = choices[0].get("message")
+    if not isinstance(message, Mapping):
+        return payload
+    function = message.get("function_call")
+    if function is None:
+        return payload
+    if not isinstance(function, Mapping):
+        raise LLMProviderAmbiguousError("LLM service returned an invalid function call")
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        raise LLMProviderAmbiguousError("LLM service returned a function call without a name")
+    if message.get("tool_calls"):
+        raise LLMProviderAmbiguousError("LLM service returned conflicting function call formats")
+    adapted_message = dict(message)
+    adapted_message["tool_calls"] = [
+        {
+            "id": str(uuid4()),
+            "function": {"name": names.get(name, name), "arguments": function.get("arguments")},
+        }
+    ]
+    adapted_choice = {**choices[0], "message": adapted_message}
+    return {**payload, "choices": [adapted_choice, *choices[1:]]}
+
+
 def _normalize_message(message: dict[str, object]) -> dict[str, object]:
     role = message.get("role")
     if not isinstance(role, str):
@@ -425,7 +530,7 @@ def _normalize_message(message: dict[str, object]) -> dict[str, object]:
         else:
             normalized["content"] = _json_text(content)
 
-    for key in ("name", "tool_call_id", "function_call"):
+    for key in ("name", "tool_call_id", "function_call", "functions_state_id"):
         if key in message:
             normalized[key] = message[key]
 
@@ -502,6 +607,11 @@ def _parse_completion(payload: Any) -> ModelTurn:
         raise LLMProviderAmbiguousError("LLM service returned non-text completion content")
 
     raw_tool_calls = message.get("tool_calls", [])
+    if message.get("function_call") is not None and not raw_tool_calls:
+        raise LLMProviderAmbiguousError(
+            "LLM service returned an unexpected function-call protocol; "
+            "verify the connection configuration"
+        )
     if not isinstance(raw_tool_calls, list):
         raise LLMProviderAmbiguousError("LLM service returned invalid tool calls")
     tool_calls = tuple(_parse_tool_call(tool_call) for tool_call in raw_tool_calls)
@@ -511,11 +621,15 @@ def _parse_completion(payload: Any) -> ModelTurn:
         raise LLMProviderAmbiguousError("LLM service response did not include token usage")
     input_tokens = _token_count(usage.get("prompt_tokens"), "prompt_tokens")
     output_tokens = _token_count(usage.get("completion_tokens"), "completion_tokens")
+    state_id = message.get("functions_state_id")
+    if state_id is not None and (not isinstance(state_id, str) or not state_id):
+        raise LLMProviderAmbiguousError("LLM service returned an invalid function state ID")
     return ModelTurn(
         text=text,
         tool_calls=tool_calls,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        functions_state_id=state_id,
     )
 
 

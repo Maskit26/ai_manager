@@ -447,6 +447,11 @@ class ProviderLLMNodeExecutor:
             model_messages.append(
                 {
                     "role": "assistant",
+                    **(
+                        {"functions_state_id": turn.functions_state_id}
+                        if turn.functions_state_id is not None
+                        else {}
+                    ),
                     "tool_calls": [
                         {
                             "id": call.call_id,
