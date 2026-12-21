@@ -23,6 +23,7 @@ def test_catalog_upload_handlers_registered_in_both_profiles(tmp_path):
                     llm_api_client=client,
                 )
                 for name in (
+                    "upload_verify",
                     "catalog_upload_verify",
                     "catalog_upload_preview",
                     "catalog_upload_cancel",

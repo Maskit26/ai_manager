@@ -5,7 +5,6 @@ import hashlib
 from pydantic import Field, field_validator
 from sqlalchemy import select
 
-from ai_seller_core.catalog.schemas import ProductFilters
 from ai_seller_core.dialog.provider_errors import LLMProviderAmbiguousError, LLMProviderCallError
 from ai_seller_core.dialog.provider_service import (
     ProviderConfigurationError,
@@ -23,11 +22,12 @@ from ai_seller_core.dialog.tool_executor import (
 from ai_seller_core.persistence import catalog_search
 from ai_seller_core.persistence.billing_service import BillingOperationError
 from ai_seller_core.persistence.catalog_models import Product
-from ai_seller_core.persistence.catalog_upload_service import CatalogUploadError
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError
 from ai_seller_core.persistence.models import AgentTestSession, DialogSession, Project
+from ai_seller_core.persistence.price_service import CatalogUploadError
 from ai_seller_core.persistence.search_index import SearchIndexOperationError
 from ai_seller_core.persistence.usage_service import PricingConfigurationError
+from ai_seller_core.prices.schemas import ProductFilters
 
 
 class SearchProductsArguments(StrictToolArguments):

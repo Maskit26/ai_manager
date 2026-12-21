@@ -1,0 +1,336 @@
+"""Document intake against real PostgreSQL in a disposable schema and private disk."""
+
+import asyncio
+import hashlib
+import io
+import os
+import zipfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from alembic import command
+from alembic.config import Config
+from fastapi import FastAPI, HTTPException
+from fastapi.security import SecurityScopes
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, insert, select, text, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from ai_seller_core.api.auth import get_current_principal
+from ai_seller_core.api.error_handlers import register_exception_handlers
+from ai_seller_core.api.v1.router import router
+from ai_seller_core.core.config import Settings
+from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
+from ai_seller_core.jobs.worker import Worker
+from ai_seller_core.persistence.access_policy import AccountRole, Principal, missing_scopes
+from ai_seller_core.persistence.base import get_session
+from ai_seller_core.persistence.catalog_models import KbDocument
+from ai_seller_core.persistence.models import (
+    Account,
+    BackgroundJob,
+    Project,
+    Subscription,
+    TariffPlan,
+    User,
+)
+
+
+def test_document_intake_real_database(tmp_path):
+    async def verify():
+        cfg = Settings().model_copy(
+            update={"catalog_upload_storage_root": str(tmp_path / "private")}
+        )
+        schema = "test_knowledge_upload_" + uuid4().hex
+        engine = create_async_engine(
+            cfg.database_url.get_secret_value(),
+            connect_args={"server_settings": {"search_path": schema}},
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        account, project, other_account, other, user, plan = [str(uuid4()) for _ in range(6)]
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+
+                def upgrade(sync):
+                    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+                    config.attributes["connection"] = sync
+                    command.upgrade(config, "head")
+
+                await connection.run_sync(upgrade)
+            now = datetime.now(UTC)
+            features = {
+                "knowledge_base_enabled": True,
+                "llm_calls_enabled": True,
+                "catalog_import_enabled": True,
+                "multi_channel_enabled": False,
+            }
+            limits = {
+                "max_projects": 10,
+                "max_catalog_sources_per_project": 2,
+                "max_products_per_project": 100,
+                "max_kb_documents_per_project": 3,
+            }
+            async with factory() as db, db.begin():
+                await db.execute(
+                    insert(Account),
+                    [
+                        {"id": account, "status": "active"},
+                        {"id": other_account, "status": "active"},
+                    ],
+                )
+                await db.execute(insert(User).values(id=user))
+                await db.execute(
+                    insert(Project),
+                    [
+                        {
+                            "id": project,
+                            "account_id": account,
+                            "locale": "ru",
+                            "timezone": "UTC",
+                            "settings": {},
+                            "status": "active",
+                        },
+                        {
+                            "id": other,
+                            "account_id": other_account,
+                            "locale": "ru",
+                            "timezone": "UTC",
+                            "settings": {},
+                            "status": "active",
+                        },
+                    ],
+                )
+                await db.execute(
+                    insert(TariffPlan).values(
+                        id=plan,
+                        code=plan,
+                        version=1,
+                        name="Knowledge test",
+                        is_active=True,
+                        included_agents=1,
+                        max_agents=3,
+                        features=features,
+                        limits=limits,
+                    )
+                )
+                await db.execute(
+                    insert(Subscription).values(
+                        account_id=account,
+                        tariff_plan_id=plan,
+                        status="active",
+                        current_period_start=now - timedelta(days=1),
+                        current_period_end=now + timedelta(days=30),
+                        snapshot={
+                            "schema_version": 1,
+                            "features": features,
+                            "limits": limits,
+                            "included_agents": 1,
+                            "max_agents": 3,
+                        },
+                    )
+                )
+            principal = Principal(
+                user, account, AccountRole.OWNER, frozenset({"projects:read", "projects:write"})
+            )
+            app = FastAPI()
+            app.state.settings = cfg
+            register_exception_handlers(app)
+            app.include_router(router)
+
+            async def session_override():
+                async with factory() as db:
+                    yield db
+
+            async def auth(scopes: SecurityScopes):
+                if missing_scopes(principal, scopes.scopes):
+                    raise HTTPException(403)
+                return principal
+
+            app.dependency_overrides[get_session] = session_override
+            app.dependency_overrides[get_current_principal] = auth
+            worker = Worker(
+                queue="catalog_upload",
+                settings=cfg,
+                session_factory=factory,
+                handlers=build_catalog_upload_handlers(session_factory=factory, settings=cfg),
+            )
+            worker_lock = asyncio.Lock()
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                base = f"/api/v1/projects/{project}/knowledge/documents"
+
+                async def _upload(name="guide.txt", content=b"hello world", key="one", **kwargs):
+                    uploads = f"/api/v1/projects/{project}/uploads"
+                    created = await client.post(
+                        uploads,
+                        json={
+                            "filename": name,
+                            "size_bytes": len(content),
+                            "sha256": hashlib.sha256(content).hexdigest(),
+                            "content_type": "application/octet-stream",
+                        },
+                        headers={"If-Match": '"0"', "Idempotency-Key": "create:" + key},
+                    )
+                    if created.status_code != 201:
+                        return created
+                    state = created.json()
+                    path = uploads + "/" + state["upload_id"]
+                    state = (await client.get(path)).json()
+                    if state["status"] == "uploading":
+                        for number in range(1, state["total_parts"] + 1):
+                            chunk = content[
+                                (number - 1) * state["part_size"] : number * state["part_size"]
+                            ]
+                            part = await client.put(
+                                path + f"/parts/{number}",
+                                content=chunk,
+                                headers={
+                                    "Content-Type": "application/octet-stream",
+                                    "X-Part-SHA256": hashlib.sha256(chunk).hexdigest(),
+                                    "Idempotency-Key": f"part:{key}:{number}",
+                                },
+                            )
+                            assert part.status_code in {200, 201}, part.text
+                        current = await client.get(path)
+                        completed = await client.post(
+                            path + "/complete",
+                            json={},
+                            headers={
+                                "If-Match": current.headers["etag"],
+                                "Idempotency-Key": "complete:" + key,
+                            },
+                        )
+                        assert completed.status_code == 202, completed.text
+                    async with worker_lock:
+                        job = await worker._claim()
+                        if job is not None:
+                            await worker._execute(job)
+                    return await client.post(
+                        base,
+                        json={"upload_id": state["upload_id"], **kwargs.pop("data", {})},
+                        headers={"Idempotency-Key": key, **kwargs.pop("headers", {})},
+                        **kwargs,
+                    )
+
+                upload_lock = asyncio.Lock()
+
+                async def upload(*args, **kwargs):
+                    async with upload_lock:
+                        return await _upload(*args, **kwargs)
+
+                first, repeat = await asyncio.gather(upload(), upload())
+                assert first.status_code == repeat.status_code == 202, first.text
+                assert first.json() == repeat.json()
+                document = first.json()["document_id"]
+                assert (await upload(content=b"changed")).status_code == 409
+                card = await client.get(base + "/" + document)
+                assert card.status_code == 200 and card.headers["etag"] == '"1"'
+                assert "storage_key" not in card.json() and "content" not in card.json()
+                assert card.json()["size_bytes"] == 11
+                operation = await client.get(first.headers["location"])
+                assert operation.status_code == 200 and operation.json()["status"] == "queued"
+                assert (
+                    await client.get(f"/api/v1/projects/{other}/knowledge/documents")
+                ).status_code == 404
+                assert (
+                    await client.get(f"/api/v1/projects/{other}/knowledge/documents/{document}")
+                ).status_code == 404
+                assert (
+                    await client.post(
+                        f"/api/v1/projects/{other}/knowledge/documents",
+                        headers={"Idempotency-Key": "foreign"},
+                        json={"upload_id": document},
+                    )
+                ).status_code == 404
+                assert (await upload(name="../guide.txt", key="unsafe")).status_code == 422
+                assert (await upload(name="fake.pdf", key="fake")).status_code == 415
+                assert (await upload(content=b"\x00\xff", key="binary")).status_code == 415
+                assert (await upload(content=b"", key="empty")).status_code == 422
+                assert (await upload(content=b"x" * 50_000_001, key="large")).status_code == 413
+                pdf = await upload(name="guide.pdf", content=b"%PDF-1.7\n%%EOF", key="pdf")
+                assert pdf.status_code == 202, pdf.text
+                stream = io.BytesIO()
+                with zipfile.ZipFile(stream, "w") as archive:
+                    archive.writestr(
+                        "[Content_Types].xml",
+                        "<Types><Override "
+                        'PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-'
+                        'officedocument.wordprocessingml.document.main+xml"/></Types>',
+                    )
+                    archive.writestr("word/document.xml", "<document/>")
+                docx = await upload(name="guide.docx", content=stream.getvalue(), key="docx")
+                assert docx.status_code == 202, docx.text
+                assert (await upload(key="quota")).status_code == 409
+                replacement = await upload(
+                    key="replace",
+                    content=b"replacement",
+                    data={"replaces_document_id": document},
+                    headers={"If-Match": '"1"'},
+                )
+                assert replacement.status_code == 202 and replacement.json()["version"] == 2
+                assert (
+                    await upload(
+                        key="stale",
+                        data={"replaces_document_id": document},
+                        headers={"If-Match": '"1"'},
+                    )
+                ).status_code == 409
+                page = (await client.get(base, params={"limit": 2})).json()
+                page2 = (
+                    await client.get(base, params={"limit": 2, "cursor": page["next_cursor"]})
+                ).json()
+                assert len(page["items"]) == len(page2["items"]) == 2
+                async with factory() as db:
+                    assert await db.scalar(select(func.count()).select_from(KbDocument)) == 4
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(BackgroundJob)
+                            .where(BackgroundJob.kind == "knowledge_document_process")
+                        )
+                        == 4
+                    )
+                    rows = (await db.scalars(select(KbDocument))).all()
+                    for row in rows:
+                        assert (tmp_path / "private" / row.storage_key).is_file()
+                originals_before = len(list((tmp_path / "private").rglob("assembled")))
+                assert originals_before >= 4
+                orphan = tmp_path / "private" / UUID(project).hex / uuid4().hex
+                orphan.mkdir()
+                (orphan / "assembled").write_bytes(b"orphan")
+                old = (datetime.now(UTC) - timedelta(days=2)).timestamp()
+                os.utime(orphan, (old, old))
+                from ai_seller_core.persistence.catalog_pipeline_models import CatalogUploadSession
+                from ai_seller_core.prices.upload_storage import LocalCatalogStorage
+
+                async with factory() as db:
+                    sessions = (await db.scalars(select(CatalogUploadSession))).all()
+                active = {f"{UUID(u.project_id).hex}/{UUID(u.id).hex}" for u in sessions}
+                await LocalCatalogStorage(tmp_path / "private").cleanup_orphans(
+                    active, datetime.now(UTC) - timedelta(days=1)
+                )
+                assert not orphan.exists()
+                assert len(list((tmp_path / "private").rglob("assembled"))) == originals_before
+                # TTL reclaims unbound files but never the originals owned by documents.
+                from ai_seller_core.persistence.price_service import cleanup_uploads
+
+                async with factory() as db, db.begin():
+                    await db.execute(
+                        update(CatalogUploadSession).values(
+                            expires_at=CatalogUploadSession.created_at
+                            + text("interval '1 microsecond'")
+                        )
+                    )
+                await cleanup_uploads(factory, cfg, LocalCatalogStorage(tmp_path / "private"))
+                assert len(list((tmp_path / "private").rglob("assembled"))) == 4
+                async with factory() as db:
+                    rows = (await db.scalars(select(KbDocument))).all()
+                    assert all((tmp_path / "private" / row.storage_key).is_file() for row in rows)
+        finally:
+            async with engine.begin() as connection:
+                await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            await engine.dispose()
+
+    asyncio.run(verify())

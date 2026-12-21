@@ -4,13 +4,13 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import (
-    Boolean,
     BigInteger,
+    Boolean,
     CheckConstraint,
     Computed,
     DateTime,
-    ForeignKeyConstraint,
     Float,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Numeric,
@@ -611,12 +611,29 @@ class ProjectKnowledgeSettings(Base):
             "revision >= 1",
             name="ck_project_knowledge_settings_revision_positive",
         ),
-        CheckConstraint("rag_mode IN ('always', 'auto', 'on_demand')", name="ck_project_knowledge_settings_rag_mode"),
-        CheckConstraint("search_type IN ('vector', 'keyword', 'hybrid')", name="ck_project_knowledge_settings_search_type"),
-        CheckConstraint("relevance_threshold >= 0 AND relevance_threshold <= 1", name="ck_project_knowledge_settings_relevance_threshold"),
-        CheckConstraint("max_chunks > 0 AND max_chunks <= 5", name="ck_project_knowledge_settings_max_chunks"),
-        CheckConstraint("max_chunk_chars > 0 AND max_chunk_chars <= 1200", name="ck_project_knowledge_settings_max_chunk_chars"),
-        CheckConstraint("token_budget > 0 AND token_budget <= 4000", name="ck_project_knowledge_settings_token_budget"),
+        CheckConstraint(
+            "rag_mode IN ('always', 'auto', 'on_demand')",
+            name="ck_project_knowledge_settings_rag_mode",
+        ),
+        CheckConstraint(
+            "search_type IN ('vector', 'keyword', 'hybrid')",
+            name="ck_project_knowledge_settings_search_type",
+        ),
+        CheckConstraint(
+            "relevance_threshold >= 0 AND relevance_threshold <= 1",
+            name="ck_project_knowledge_settings_relevance_threshold",
+        ),
+        CheckConstraint(
+            "max_chunks > 0 AND max_chunks <= 5", name="ck_project_knowledge_settings_max_chunks"
+        ),
+        CheckConstraint(
+            "max_chunk_chars > 0 AND max_chunk_chars <= 1200",
+            name="ck_project_knowledge_settings_max_chunk_chars",
+        ),
+        CheckConstraint(
+            "token_budget > 0 AND token_budget <= 4000",
+            name="ck_project_knowledge_settings_token_budget",
+        ),
         ForeignKeyConstraint(
             ["project_id"],
             ["projects.id"],
@@ -645,12 +662,22 @@ class ProjectKnowledgeSettings(Base):
     revision: Mapped[int] = mapped_column(Integer, primary_key=True, nullable=False)
     embedding_model_id: Mapped[str | None] = mapped_column(String(255))
     embedding_model_version: Mapped[int | None] = mapped_column(Integer)
-    rag_mode: Mapped[str] = mapped_column(String(20), nullable=False, default="auto", server_default="auto")
-    search_type: Mapped[str] = mapped_column(String(20), nullable=False, default="vector", server_default="vector")
-    relevance_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.7, server_default="0.7")
+    rag_mode: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="auto", server_default="auto"
+    )
+    search_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="vector", server_default="vector"
+    )
+    relevance_threshold: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.7, server_default="0.7"
+    )
     max_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default="5")
-    max_chunk_chars: Mapped[int] = mapped_column(Integer, nullable=False, default=1200, server_default="1200")
-    token_budget: Mapped[int] = mapped_column(Integer, nullable=False, default=4000, server_default="4000")
+    max_chunk_chars: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1200, server_default="1200"
+    )
+    token_budget: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4000, server_default="4000"
+    )
     active_generation_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

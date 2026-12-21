@@ -1,14 +1,13 @@
-"""Transactional catalog commands; binary files never enter JSON or the model context."""
+"""Transactional price list commands; binary files never enter JSON or the model context."""
 
 import math
 import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select, text
 
-from ai_seller_core.catalog.schemas import ImportCreate, SourceUpdate, UploadCreate
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage
 from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.access_policy import ProjectPermission
 from ai_seller_core.persistence.authorization_service import (
@@ -23,6 +22,8 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
 )
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.models import Account, Project
+from ai_seller_core.prices.schemas import ImportCreate, SourceUpdate, UploadCreate
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
 EDITABLE = {"draft", "uploading", "ready"}
 
@@ -264,23 +265,13 @@ async def create_import(session, project, body: ImportCreate, settings):
     if any(f.format != source.kind for f in body.files):
         raise CatalogUploadError(422, "source_format_mismatch")
     await session.scalar(select(Account).where(Account.id == project.account_id).with_for_update())
-    # Reserve room for parts, assembly and one concurrent temporary part before receiving bytes.
-    for column, identity, quota in (
-        ("ci.project_id", project.id, settings.catalog_upload_project_bytes),
-        ("p.account_id", project.account_id, settings.catalog_upload_account_bytes),
-    ):
-        used = await session.scalar(
-            text(
-                "SELECT coalesce(sum((f->>'size_bytes')::bigint),0) FROM catalog_imports ci "
-                "JOIN projects p ON p.id=ci.project_id "
-                "CROSS JOIN LATERAL jsonb_array_elements(ci.manifest) f "
-                f"WHERE {column}=:identity "
-                "AND coalesce((ci.statistics->>'storage_released')::boolean,false)=false"
-            ),
-            {"identity": identity},
-        )
-        if (int(used) + total) * 3 > quota:
-            raise CatalogUploadError(413, "storage_quota_exceeded")
+
+    project_used = await reserved_bytes(session, project_id=project.id)
+    account_used = await reserved_bytes(session, account_id=project.account_id)
+    if (project_used + total) * 3 > settings.catalog_upload_project_bytes or (
+        account_used + total
+    ) * 3 > settings.catalog_upload_account_bytes:
+        raise CatalogUploadError(413, "storage_quota_exceeded")
     record = CatalogImport(
         project_id=project.id,
         source_id=source.id,
@@ -375,6 +366,8 @@ async def upload_read(session, upload):
     return {
         "upload_id": upload.id,
         "import_id": upload.import_id,
+        "purpose": upload.purpose,
+        "error_code": upload.metadata_json.get("error_code"),
         "file_key": upload.file_key,
         "filename": upload.filename,
         "format": upload.format,
@@ -503,3 +496,130 @@ async def cleanup_catalog_uploads(session_factory, settings, storage: LocalCatal
                 record.revision += 1
                 count += 1
     return count
+
+
+async def reserved_bytes(session, *, project_id=None, account_id=None):
+    scope = "project_id" if project_id is not None else "account_id"
+    identity = project_id if project_id is not None else account_id
+    # Catalog manifests reserve space even before a session is created. Do not count
+    # their sessions twice; standalone/attached files reserve directly on the session.
+    return await session.scalar(
+        text(
+            "SELECT (SELECT coalesce(sum((f->>'size_bytes')::bigint),0) "
+            "FROM catalog_imports ci JOIN projects p ON p.id=ci.project_id "
+            "CROSS JOIN LATERAL jsonb_array_elements(ci.manifest) f "
+            f"WHERE p.{scope if scope == 'account_id' else 'id'}=:identity "
+            "AND coalesce((ci.statistics->>'storage_released')::boolean,false)=false) "
+            "+ (SELECT coalesce(sum(u.expected_size),0) FROM catalog_upload_sessions u "
+            "JOIN projects p ON p.id=u.project_id "
+            f"WHERE p.{scope if scope == 'account_id' else 'id'}=:identity "
+            "AND u.import_id IS NULL AND u.status NOT IN ('expired','cancelled'))"
+        ),
+        {"identity": identity},
+    )
+
+
+async def create_file_upload(session, project, body, settings, expected):
+    if body.purpose == "catalog":
+        record = await get_import(session, project.id, body.import_id, lock=True)
+        match_revision(record, expected)
+        return await create_upload(
+            session,
+            record,
+            UploadCreate(file_key=body.file_key, content_type=body.content_type),
+            settings,
+        )
+    if expected != 0:
+        raise CatalogUploadError(409, "revision_conflict")
+    if body.size_bytes > settings.catalog_upload_file_bytes:
+        raise CatalogUploadError(413, "file_too_large")
+    # Account lock serializes reservations across projects of the same account.
+    from ai_seller_core.persistence.models import Account
+
+    await session.scalar(
+        select(Account.id).where(Account.id == project.account_id).with_for_update()
+    )
+    project_bytes = await reserved_bytes(session, project_id=project.id)
+    account_bytes = await reserved_bytes(session, account_id=project.account_id)
+    if (
+        3 * (project_bytes + body.size_bytes) > settings.catalog_upload_project_bytes
+        or 3 * (account_bytes + body.size_bytes) > settings.catalog_upload_account_bytes
+    ):
+        raise CatalogUploadError(409, "storage_quota_exceeded")
+    suffix = Path(body.filename).suffix.lstrip(".").lower()
+    upload = CatalogUploadSession(
+        project_id=project.id,
+        purpose="file",
+        import_id=None,
+        file_key=str(uuid4()),
+        filename=body.filename,
+        format=suffix if 0 < len(suffix) <= 10 else "binary",
+        content_type=body.content_type,
+        expected_size=body.size_bytes,
+        sha256=body.sha256,
+        part_size=settings.catalog_upload_part_bytes,
+        total_parts=math.ceil(body.size_bytes / settings.catalog_upload_part_bytes),
+        expires_at=datetime.now(UTC) + timedelta(seconds=settings.catalog_upload_ttl_seconds),
+    )
+    session.add(upload)
+    await session.flush()
+    return await upload_read(session, upload)
+
+
+async def editable_record(session, project_id, upload):
+    if upload.import_id is None:
+        return None
+    record = await get_import(session, project_id, upload.import_id, lock=True)
+    return record
+
+
+async def complete_file_upload(session, upload, expected):
+    if upload.import_id:
+        record = await editable_record(session, upload.project_id, upload)
+        return await complete_upload(session, record, upload, expected)
+    require_live(upload)
+    match_revision(upload, expected)
+    if upload.status != "uploading":
+        raise CatalogUploadError(409, "upload_not_uploading")
+    if upload.received_parts != upload.total_parts or upload.received_size != upload.expected_size:
+        raise CatalogUploadError(422, "missing_parts")
+    upload.status = "verifying"
+    upload.revision += 1
+    job = await enqueue_job(
+        session,
+        project_id=upload.project_id,
+        queue="catalog_upload",
+        kind="upload_verify",
+        payload={"upload_id": upload.id},
+        idempotency_key="upload_verify:" + upload.id,
+        correlation_id=upload.id,
+    )
+    return {"operation_id": job.id}
+
+
+async def cleanup_uploads(factory, settings, storage):
+    """Retain attached files; expire unbound sessions under the same writer locks."""
+    from ai_seller_core.persistence.models import Project
+
+    async with factory() as session, session.begin():
+        ids = (
+            await session.execute(
+                select(CatalogUploadSession.project_id, CatalogUploadSession.id).where(
+                    CatalogUploadSession.purpose == "file",
+                    CatalogUploadSession.expires_at <= datetime.now(UTC),
+                )
+            )
+        ).all()
+        for project_id, upload_id in ids:
+            await session.scalar(
+                select(Project.id).where(Project.id == project_id).with_for_update()
+            )
+            upload = await get_upload(session, project_id, upload_id, lock=True)
+            if upload.purpose != "file":
+                continue
+            upload.status = "expired"
+            upload.revision += 1
+            await storage.delete_tree(prefix(upload))
+            await session.execute(
+                delete(CatalogUploadPart).where(CatalogUploadPart.upload_id == upload.id)
+            )

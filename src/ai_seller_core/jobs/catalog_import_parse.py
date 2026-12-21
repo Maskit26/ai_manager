@@ -11,16 +11,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, func, insert, select, text
 from sqlalchemy.exc import DBAPIError
 
-from ai_seller_core.catalog.normalization import DATES, Cell, normalize_row
-from ai_seller_core.catalog.readers import FileRows
-from ai_seller_core.catalog.upload_storage import (
-    LocalCatalogStorage,
-    UploadStorageError,
-    disk_io,
-    safe_cell,
-)
 from ai_seller_core.jobs.context import job_execution, require_job_lease
-from ai_seller_core.persistence import catalog_upload_service as uploads
+from ai_seller_core.persistence import price_service as uploads
 from ai_seller_core.persistence.catalog_models import CatalogImportError
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogImportStaging,
@@ -33,6 +25,14 @@ from ai_seller_core.persistence.catalog_validation import (
 )
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError, check_access
 from ai_seller_core.persistence.models import Project
+from ai_seller_core.prices.normalization import DATES, Cell, normalize_row
+from ai_seller_core.prices.readers import FileRows
+from ai_seller_core.prices.upload_storage import (
+    LocalCatalogStorage,
+    UploadStorageError,
+    disk_io,
+    safe_cell,
+)
 
 
 def prepare_dates(row, columns, timezone):

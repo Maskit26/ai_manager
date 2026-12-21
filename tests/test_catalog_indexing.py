@@ -15,7 +15,7 @@ from pydantic import SecretStr
 from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_seller_core.api.v1.knowledge_settings import _catalog_generation
+from ai_seller_core.api.v1.knowledge import _catalog_generation
 from ai_seller_core.core.config import Settings
 from ai_seller_core.dialog.embedding_provider import EmbeddingResult
 from ai_seller_core.dialog.provider_errors import LLMProviderAmbiguousError
@@ -825,7 +825,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                     assert provider.calls == calls
                     # Purge deletes paid cache across all generations, retaining billing facts.
                     from ai_seller_core.persistence.access_policy import AccountRole, Principal
-                    from ai_seller_core.persistence.catalog import request_catalog_reindex
+                    from ai_seller_core.persistence.prices import request_catalog_reindex
 
                     async with factory() as db, db.begin():
                         rebuild = await request_catalog_reindex(

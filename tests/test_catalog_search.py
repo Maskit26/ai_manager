@@ -21,7 +21,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router
-from ai_seller_core.catalog.schemas import ProductFilters, ProductSearchRequest
 from ai_seller_core.core.config import Settings
 from ai_seller_core.dialog.catalog_tools import SearchProductsArguments
 from ai_seller_core.dialog.embedding_provider import EmbeddingResult
@@ -44,7 +43,6 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogSearchRateLimit,
     CatalogSettings,
 )
-from ai_seller_core.persistence.catalog_upload_service import CatalogUploadError
 from ai_seller_core.persistence.meilisearch import (
     INDEX_ACTIONS,
     SEARCH_ACTIONS,
@@ -75,6 +73,8 @@ from ai_seller_core.persistence.models import (
     ToolExecution,
     User,
 )
+from ai_seller_core.persistence.price_service import CatalogUploadError
+from ai_seller_core.prices.schemas import ProductFilters, ProductSearchRequest
 from ai_seller_core.scenarios.config import LlmNode
 
 

@@ -2,7 +2,7 @@ import re
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -56,7 +56,13 @@ class Settings(BaseSettings):
     background_maintenance_interval_seconds: int = Field(default=600, ge=10, le=86400)
     project_deletion_retention_days: int | None = Field(default=30, ge=1)
     activity_retention_days: int | None = Field(default=30, ge=1)
-    catalog_upload_storage_root: str = ".runtime/catalog_uploads"
+    catalog_upload_storage_root: str = Field(
+        default=".runtime/catalog_uploads",
+        validation_alias=AliasChoices(
+            "UPLOAD_STORAGE_ROOT", "CATALOG_UPLOAD_STORAGE_ROOT", "catalog_upload_storage_root"
+        ),
+    )
+    knowledge_storage_root: str = ".runtime/knowledge_documents"
     catalog_upload_part_bytes: int = Field(default=8 * 1024**2, ge=64 * 1024, le=8 * 1024**2)
     catalog_upload_file_bytes: int = Field(default=64 * 1024**2, ge=1)
     catalog_upload_import_bytes: int = Field(default=256 * 1024**2, ge=1)

@@ -2,25 +2,26 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Header, HTTPException, Query, Response, status
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, Security, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.dependencies import (
     DatabaseSession,
     IdempotencyKey,
     ProjectManager,
     ProjectReader,
 )
-from ai_seller_core.catalog.schemas import EmptyCommand
+from ai_seller_core.core.config import get_settings
 from ai_seller_core.jobs.repository import enqueue_job
+from ai_seller_core.persistence import knowledge_service as service
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
 from ai_seller_core.persistence.authorization_service import require_project_access
-from ai_seller_core.persistence.catalog import catalog_reindex_read, request_catalog_reindex
 from ai_seller_core.persistence.catalog_models import (
     KbDocument,
     KnowledgeGeneration,
@@ -33,7 +34,7 @@ from ai_seller_core.persistence.dialog_settings_service import (
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.knowledge_chunking import split_knowledge_text
-from ai_seller_core.persistence.knowledge_settings_service import (
+from ai_seller_core.persistence.knowledge_service import (
     EmbeddingModelUnavailableError,
     KnowledgeDocumentsRequiredError,
     embedding_domain_state,
@@ -44,8 +45,11 @@ from ai_seller_core.persistence.knowledge_settings_service import (
     update_knowledge_settings,
 )
 from ai_seller_core.persistence.models import BackgroundJob, Project
+from ai_seller_core.persistence.price_service import precondition
+from ai_seller_core.persistence.prices import catalog_reindex_read, request_catalog_reindex
+from ai_seller_core.prices.schemas import EmptyCommand
 
-router = APIRouter(tags=["projects"])
+router = APIRouter(tags=["knowledge"])
 
 
 class KnowledgeSettingsUpdate(BaseModel):
@@ -807,3 +811,138 @@ async def cancel_catalog_generation(
             job.status = "completed"
         await session.flush()
         return CatalogReindexRead.model_validate(catalog_reindex_read(generation, job))
+
+
+Reader = Annotated[Principal, Security(get_current_principal)]
+
+
+class DocumentRead(BaseModel):
+    id: UUID
+    source_key: str
+    filename: str
+    title: str | None
+    format: str | None
+    size_bytes: int | None
+    checksum_sha256: str | None
+    version: int
+    status: str
+    error_code: str | None
+    operation_id: UUID | None
+    source_metadata: dict
+    created_at: datetime
+    updated_at: datetime
+
+
+class DocumentList(BaseModel):
+    items: list[DocumentRead]
+    next_cursor: str | None
+
+
+class DocumentAccepted(BaseModel):
+    document_id: UUID
+    operation_id: UUID
+    version: int
+    status: str
+
+
+@router.get(
+    "/projects/{project_id}/knowledge/documents",
+    response_model=DocumentList,
+    summary="Получить список документов базы знаний",
+    description="Возвращает документы проекта с пагинацией и состоянием обработки.",
+)
+async def list_documents(
+    project_id: UUID,
+    principal: Reader,
+    session: DatabaseSession,
+    limit: int = Query(default=20, ge=1, le=100),
+    cursor: str | None = None,
+):
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        query = select(KbDocument).where(KbDocument.project_id == str(project_id))
+        if cursor:
+            try:
+                stamp, identifier = cursor.rsplit("|", 1)
+                created = datetime.fromisoformat(stamp)
+                if created.tzinfo is None:
+                    raise ValueError
+                identifier = str(UUID(identifier))
+            except ValueError:
+                service.fail(422, "invalid_cursor")
+            query = query.where(
+                tuple_(KbDocument.created_at, KbDocument.id) > (created, identifier)
+            )
+        rows = (
+            await session.scalars(
+                query.order_by(KbDocument.created_at, KbDocument.id).limit(limit + 1)
+            )
+        ).all()
+        page = rows[:limit]
+        return {
+            "items": [service.read_document(r) for r in page],
+            "next_cursor": (
+                f"{page[-1].created_at.isoformat()}|{page[-1].id}" if len(rows) > limit else None
+            ),
+        }
+
+
+@router.get(
+    "/projects/{project_id}/knowledge/documents/{document_id}",
+    response_model=DocumentRead,
+    summary="Получить состояние документа базы знаний",
+    description="Возвращает метаданные и ETag версии без оригинала и закрытого storage key.",
+)
+async def get_document(
+    project_id: UUID,
+    document_id: UUID,
+    response: Response,
+    principal: Reader,
+    session: DatabaseSession,
+):
+    async with session.begin():
+        await service.authorize(session, principal, str(project_id))
+        row = await service.get_document(session, str(project_id), str(document_id))
+        response.headers["ETag"] = f'"{row.version}"'
+        response.headers["Cache-Control"] = "no-store"
+        return service.read_document(row)
+
+
+class DocumentCreate(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    upload_id: str
+    title: str | None = None
+    replaces_document_id: str | None = None
+
+
+@router.post(
+    "/projects/{project_id}/knowledge/documents",
+    response_model=DocumentAccepted,
+    status_code=202,
+    summary="Добавить загруженный файл в базу знаний",
+    description="Принимает upload_id готового файла из общего приемника и создаёт документ БЗ.",
+)
+async def create_document(
+    project_id: UUID,
+    body: DocumentCreate,
+    request: Request,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+):
+    settings = getattr(request.app.state, "settings", None) or get_settings()
+    expected = precondition(if_match) if body.replaces_document_id else None
+    async with session.begin():
+        data = await service.attach_document(
+            session,
+            principal,
+            str(project_id),
+            body,
+            expected=expected,
+            key=idempotency_key,
+            settings=settings,
+        )
+        response.headers["Location"] = "/api/v1/operations/" + data["operation_id"]
+        return data

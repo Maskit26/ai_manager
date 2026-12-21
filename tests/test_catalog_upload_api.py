@@ -23,7 +23,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
 from ai_seller_core.core.config import Settings
 from ai_seller_core.jobs.catalog_indexing import build_catalog_indexing_handlers
 from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
@@ -32,7 +31,6 @@ from ai_seller_core.main import JsonBodyLimitMiddleware
 from ai_seller_core.persistence.access_policy import AccountRole, Principal, missing_scopes
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.catalog_pipeline_models import CatalogUploadSession
-from ai_seller_core.persistence.catalog_upload_service import cleanup_catalog_uploads, prefix
 from ai_seller_core.persistence.meilisearch import (
     INDEX_ACTIONS,
     SEARCH_ACTIONS,
@@ -50,6 +48,8 @@ from ai_seller_core.persistence.models import (
     TariffPlan,
     User,
 )
+from ai_seller_core.persistence.price_service import cleanup_catalog_uploads, prefix
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage, UploadStorageError
 
 
 def peak_rss_kib():
@@ -212,6 +212,16 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"
             ) as client:
+                uploads_base = f"/api/v1/projects/{project}/uploads"
+
+                async def create_upload_for(import_path, **kwargs):
+                    kwargs["json"] = {
+                        **kwargs["json"],
+                        "purpose": "catalog",
+                        "import_id": import_path.rsplit("/", 1)[1],
+                    }
+                    return await client.post(uploads_base, **kwargs)
+
                 settings = await client.get(base + "/settings")
                 assert settings.status_code == 200 and settings.json()["revision"] == 0
                 assert settings.headers["etag"] == '"0"'
@@ -329,14 +339,14 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                     headers={"Idempotency-Key": "oversize"},
                 )
                 assert bad.status_code == 413
-                upload_response = await client.post(
-                    path + "/uploads",
+                upload_response = await create_upload_for(
+                    path,
                     json={"file_key": "main", "content_type": "text/csv"},
                     headers={"Idempotency-Key": "upload", "If-Match": created.headers["etag"]},
                 )
                 assert upload_response.status_code == 201, upload_response.text
                 upload = upload_response.json()
-                upath = base + "/uploads/" + upload["upload_id"]
+                upath = uploads_base + "/" + upload["upload_id"]
                 assert upload["total_parts"] == 3
                 assert "storage_key" not in upload
 
@@ -385,8 +395,8 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 )
                 assert (await client.get(upath)).status_code == 200
                 assert (await client.get(foreign)).status_code == 403
-                denied = await client.post(
-                    path + "/uploads",
+                denied = await create_upload_for(
+                    path,
                     json={"file_key": "main", "content_type": "text/csv"},
                     headers={"Idempotency-Key": "upload", "If-Match": created.headers["etag"]},
                 )
@@ -523,8 +533,8 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
 
                 small = await draft(b"id;name\n1;valid\n", key="expire")
                 small_path = base + "/imports/" + small.json()["id"]
-                expires = await client.post(
-                    small_path + "/uploads",
+                expires = await create_upload_for(
+                    small_path,
                     json={"file_key": "main", "content_type": "text/csv"},
                     headers={"If-Match": small.headers["etag"], "Idempotency-Key": "expires"},
                 )
@@ -542,7 +552,7 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                         .where(CatalogImport.id == small.json()["id"])
                         .values(created_at=now - timedelta(days=3))
                     )
-                expired_path = base + "/uploads/" + expires.json()["upload_id"]
+                expired_path = uploads_base + "/" + expires.json()["upload_id"]
                 failed = await client.put(
                     expired_path + "/parts/1",
                     content=b"id;name\n1;valid\n",
@@ -585,13 +595,13 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 tiny = b"id;name\n1;valid\n"
                 badfile = await draft(tiny, key="bad-file", declared_hash="0" * 64)
                 badpath = base + "/imports/" + badfile.json()["id"]
-                badupload = await client.post(
-                    badpath + "/uploads",
+                badupload = await create_upload_for(
+                    badpath,
                     json={"file_key": "main", "content_type": "text/csv"},
                     headers={"If-Match": badfile.headers["etag"], "Idempotency-Key": "bad-upload"},
                 )
                 assert badupload.status_code == 201, badupload.text
-                upath = base + "/uploads/" + badupload.json()["upload_id"]
+                upath = uploads_base + "/" + badupload.json()["upload_id"]
                 assert (await part(1, tiny, key="bad-file-part")).status_code == 201
                 state = await client.get(upath)
                 check = await client.post(
@@ -634,8 +644,8 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 revision = source2.json()["revision"]
                 xdraft = await draft(xlsx, key="xlsx-import", fmt="xlsx")
                 xpath = base + "/imports/" + xdraft.json()["id"]
-                xu = await client.post(
-                    xpath + "/uploads",
+                xu = await create_upload_for(
+                    xpath,
                     json={
                         "file_key": "main",
                         "content_type": (
@@ -645,7 +655,7 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                     headers={"If-Match": xdraft.headers["etag"], "Idempotency-Key": "xlsx-upload"},
                 )
                 assert xu.status_code == 201, xu.text
-                upath = base + "/uploads/" + xu.json()["upload_id"]
+                upath = uploads_base + "/" + xu.json()["upload_id"]
                 for number in range(1, xu.json()["total_parts"] + 1):
                     result = await part(
                         number, xlsx[(number - 1) * size : number * size], key=f"xlsx:{number}"
@@ -815,8 +825,8 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                 mpath = base + "/imports/" + multi.json()["id"]
                 for name in ("one", "two"):
                     state = await client.get(mpath)
-                    result = await client.post(
-                        mpath + "/uploads",
+                    result = await create_upload_for(
+                        mpath,
                         json={
                             "file_key": name,
                             "content_type": (
@@ -829,7 +839,7 @@ def test_catalog_upload_api_resume_worker_and_isolation(tmp_path):
                         },
                     )
                     assert result.status_code == 201, result.text
-                    upath = base + "/uploads/" + result.json()["upload_id"]
+                    upath = uploads_base + "/" + result.json()["upload_id"]
                     result = await part(1, data, key="multi-part:" + name)
                     assert result.status_code == 201, result.text
                     state = await client.get(upath)

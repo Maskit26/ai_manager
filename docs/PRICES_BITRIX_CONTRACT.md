@@ -1,6 +1,8 @@
-# Каталог: контракт интеграции с 1С-Битрикс
+# Прайсы: контракт интеграции с 1С-Битрикс
 
 Статус: контракт реализованного Python API Части 7, шаг 9. Интерфейс и PHP-код находятся в отдельном репозитории Битрикса. Прохождение файлов через реальный PHP/nginx проверяется при интеграции, а не считается выполненным этим документом.
+
+Все пути /uploads в этом документе имеют общий префикс /api/v1/projects/{project_id}; префикс /catalog к ним не добавляется. POST /uploads принимает purpose=catalog, import_id текущего импорта, file_key и content_type. Байты любых будущих типов файлов передаются тем же общим приёмником.
 
 ## 1. Граница браузера, Битрикса и Python API
 
@@ -10,7 +12,7 @@ BFF проверяет пользовательскую сессию, CSRF дл�
 
 | Действие | Требования Python API |
 |---|---|
-| Просмотр каталога, импортов, upload и их операций | Owner/admin: `projects:read`; operator: `dialogs:read` и активное назначение в проекте |
+| Просмотр прайсов, импортов, upload и их операций | Owner/admin: `projects:read`; operator: `dialogs:read` и активное назначение в проекте |
 | Изменение источника/TTL, upload, импорт | Owner/admin: `projects:write`, действующий configuration entitlement; для импорта также catalog_import entitlement |
 | Просмотр embedding-настройки и поколений | Owner/admin: `projects:read` |
 | Смена модели, оценка и запуск reindex | Owner/admin: `projects:write`; платное исполнение дополнительно проверяет llm_call entitlement/баланс |
@@ -18,7 +20,7 @@ BFF проверяет пользовательскую сессию, CSRF дл�
 
 Оператор не получает право конфигурировать каталог. Для платных поисковых операций оператор читает только собственные задания; owner/admin читает операции доступного проекта. Для catalog upload/import/indexing polling отдельный `dialogs:read` владельцу не нужен.
 
-BFF хранит токены и межсерверные credentials на сервере. Ключи Meilisearch, URL индекса и embedding vectors не передаются браузеру. Поиск выполняется через Python API. Тексты товара/preview/ошибок отображаются как текст с экранированием, а не исполняемый HTML. URL/изображения из каталога не являются командой BFF скачивать произвольный ресурс.
+BFF хранит токены и межсерверные credentials на сервере. Ключи Meilisearch, URL индекса и embedding vectors не передаются браузеру. Поиск выполняется через Python API. Тексты товара/preview/ошибок отображаются как текст с экранированием, а не исполняемый HTML. URL/изображения из прайсов не являются командой BFF скачивать произвольный ресурс.
 
 ## 2. Загрузка экрана и ревизии
 
@@ -29,10 +31,10 @@ BFF хранит токены и межсерверные credentials на се�
 | Источник (`SourceRead.revision`) | `GET /catalog/source` | `PUT /catalog/source`; также body.source_revision при создании импорта и mapping |
 | Настройки свежести (`CatalogSettingsRead.revision`) | `GET /catalog/settings` | `PATCH /catalog/settings` |
 | Импорт (`ImportRead.revision`) | `GET /catalog/imports/{import_id}` | Создание upload-сессии, mapping, preview, start, finalize и cancel импорта |
-| Upload (`UploadRead.revision`) | `GET /catalog/uploads/{upload_id}` | `POST /catalog/uploads/{upload_id}/complete` |
+| Upload (`UploadRead.revision`) | `GET /uploads/{upload_id}` | `POST /uploads/{upload_id}/complete` |
 | Общая embedding-настройка | `GET /agent/embedding-settings` | PATCH той же настройки, estimate и `POST /catalog/reindex` |
 
-Передать ETag дословно, например `If-Match: "3"`, включая кавычки. При первой записи источника/TTL/embedding-настройки без сохранённого ресурса ревизия равна 0. `catalog_revision` — ревизия состава товаров, не If-Match команды. Ревизия настроек каталога меняется также при изменении источника/финализации: после конфликта перечитать соответствующий ресурс.
+Передать ETag дословно, например `If-Match: "3"`, включая кавычки. При первой записи источника/TTL/embedding-настройки без сохранённого ресурса ревизия равна 0. `catalog_revision` — ревизия состава товаров, не If-Match команды. Ревизия настроек прайсов меняется также при изменении источника/финализации: после конфликта перечитать соответствующий ресурс.
 
 Команды с `Idempotency-Key` получают отдельный устойчивый ключ на логическую операцию. При потере ответа повторить тот же URL, body, ключ и исходный If-Match. Новый body либо новая подтверждённая попытка после 409 требуют нового ключа. Авторизация выполняется и при replay. Не заменять ключ случайным при каждом сетевом retry.
 
@@ -46,7 +48,7 @@ BFF хранит токены и межсерверные credentials на се�
 |---|---|---|
 | Выбрать источник | `GET /source`, при изменении `PUT /source` | 200 SourceRead + ETag. Не создавать новый источник на каждую загрузку без изменения конфигурации |
 | Зафиксировать файлы | `POST /imports` | 201 ImportRead + ETag. Один manifest на все файлы логического импорта |
-| Создать загрузку файла | `POST /imports/{id}/uploads` | 201 UploadRead + ETag; использовать выданные upload_id/part_size/total_parts |
+| Создать загрузку файла | `POST /uploads` | 201 UploadRead + ETag; использовать выданные upload_id/part_size/total_parts |
 | Отправить части | `PUT /uploads/{id}/parts/{n}` | 201 PartRead; 200 при идентичном повторе |
 | Проверить целостность | `POST /uploads/{id}/complete`, `{}` | 202 operation_id; polling операции, затем GET upload до ready либо ошибки |
 | Предпросмотр | `POST /imports/{id}/preview`, `{}` | 202 operation_id; GET `/imports/{id}/preview` до ready=true либо status=failed |
@@ -82,14 +84,14 @@ p-001;Vacuum;14990.00;5
 {"mode":"patch","source_revision":1,"files":[{"file_key":"main","filename":"price.csv","format":"csv","size_bytes":53,"sha256":"8bef64799756ab134e7d8f4c1c9a617086b29b8f9c6852fa62d2ce47f131c6e0"}]}
 ```
 
-`POST /imports/{id}/uploads`, If-Match свежего import и отдельный Idempotency-Key:
+`POST /uploads`, If-Match свежего import и отдельный Idempotency-Key:
 
-<!-- dto: UploadCreate -->
+<!-- dto: UploadRequest -->
 ```json
-{"file_key":"main","content_type":"text/csv"}
+{"purpose":"catalog","import_id":"00000000-0000-4000-8000-000000000001","file_key":"main","content_type":"text/csv"}
 ```
 
-`PUT /uploads/{upload_id}/parts/1`: `Content-Type: application/octet-stream`, `Content-Length: 53`, `X-Part-SHA256` указанного CSV, Idempotency-Key. Тело — исходные 53 байта, без multipart, base64, JSON и изменения переводов строк. Для XLSX manifest.format=xlsx, а UploadCreate.content_type=`application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`; бинарные части по-прежнему application/octet-stream.
+`PUT /uploads/{upload_id}/parts/1`: `Content-Type: application/octet-stream`, `Content-Length: 53`, `X-Part-SHA256` указанного CSV, Idempotency-Key. Тело — исходные 53 байта, без multipart, base64, JSON и изменения переводов строк. Для XLSX manifest.format=xlsx, а UploadRequest.content_type=`application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`; бинарные части по-прежнему application/octet-stream.
 
 После complete и preview, `PATCH /imports/{id}/mapping`:
 
@@ -149,7 +151,7 @@ Poll `GET /api/v1/operations/{operation_id}`: queued → processing → succeede
 
 Freshness price/stock независима: source_current, expired или unknown плюс confirmed_at/source_as_of/source_valid_until/expires_at/import_id. Истёкшую цену показывать как последнюю известную с датой, не как подтверждённое предложение. source_current означает действующий загруженный прайс, а не живой складской остаток. Без TTL/valid_until прайс не истекает сам по себе. Цена/остаток перечитываются из PostgreSQL, изменение TTL/цены/остатка не требует пересчёта embeddings.
 
-Изменение TTL, `PATCH /catalog/settings`, If-Match именно каталога и Idempotency-Key:
+Изменение TTL, `PATCH /catalog/settings`, If-Match именно прайсов и Idempotency-Key:
 
 <!-- dto: CatalogSettingsUpdate -->
 ```json
@@ -160,7 +162,7 @@ PATCH частичный: пропуск сохраняет поле, null от�
 
 ## 6. Общая embedding-модель и поколения
 
-Список моделей — `GET /api/v1/llm/models?capability=embeddings`; использовать model_id + version выбранного элемента, не произвольное имя провайдера. GET/PATCH `/projects/{id}/agent/embedding-settings` — один ресурс для каталога и БЗ; `/knowledge/settings` — совместимый alias той же revision. Первоначальный выбор уже делает backend; фронт не должен молча менять его порядком элементов своего списка.
+Список моделей — `GET /api/v1/llm/models?capability=embeddings`; использовать model_id + version выбранного элемента, не произвольное имя провайдера. GET/PATCH `/projects/{id}/agent/embedding-settings` — один ресурс для прайсов и БЗ; `/knowledge/settings` — совместимый alias той же revision. Первоначальный выбор уже делает backend; фронт не должен молча менять его порядком элементов своего списка.
 
 <!-- dto: KnowledgeSettingsUpdate -->
 ```json

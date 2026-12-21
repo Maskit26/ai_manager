@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from openpyxl import Workbook
 
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage, UploadStorageError
 
 
 def test_streaming_storage_checksum_preview_and_cleanup(tmp_path):

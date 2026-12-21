@@ -19,7 +19,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage
 from ai_seller_core.core.config import Settings
 from ai_seller_core.jobs.catalog_indexing import import_status
 from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
@@ -27,7 +26,6 @@ from ai_seller_core.jobs.worker import Worker
 from ai_seller_core.main import JsonBodyLimitMiddleware
 from ai_seller_core.persistence.access_policy import AccountRole, Principal, missing_scopes
 from ai_seller_core.persistence.base import get_session
-from ai_seller_core.persistence.catalog import lock_catalog_sync_revision
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogSettings,
     CatalogUploadSession,
@@ -45,6 +43,8 @@ from ai_seller_core.persistence.models import (
     TariffPlan,
     User,
 )
+from ai_seller_core.persistence.prices import lock_catalog_sync_revision
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
 
 @pytest.mark.parametrize("quota", [500000, 0])

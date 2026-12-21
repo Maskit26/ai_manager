@@ -7,9 +7,8 @@ from uuid import uuid4
 from pydantic import ValidationError
 from sqlalchemy import delete, func, select, text
 
-from ai_seller_core.catalog.schemas import CatalogMapping
 from ai_seller_core.jobs.repository import enqueue_job
-from ai_seller_core.persistence import catalog_upload_service as uploads
+from ai_seller_core.persistence import price_service as uploads
 from ai_seller_core.persistence.catalog_models import CatalogImport, CatalogImportError
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogImportStaging,
@@ -18,6 +17,7 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
 from ai_seller_core.persistence.entitlements_service import check_access
 from ai_seller_core.persistence.models import BackgroundJob, Project
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.prices.schemas import CatalogMapping
 
 
 def parse_mapping(record):

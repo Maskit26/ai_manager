@@ -12,7 +12,6 @@ from decimal import Decimal
 from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert
 
-from ai_seller_core.catalog.schemas import ProductFilters
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence.catalog_models import CatalogSource, Product
 from ai_seller_core.persistence.catalog_pipeline_models import (
@@ -20,9 +19,10 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogSearchRateLimit,
     CatalogSettings,
 )
-from ai_seller_core.persistence.catalog_upload_service import CatalogUploadError
 from ai_seller_core.persistence.models import Project
+from ai_seller_core.persistence.price_service import CatalogUploadError
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.prices.schemas import ProductFilters
 
 
 def canonical(value):

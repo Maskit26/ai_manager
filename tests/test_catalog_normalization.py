@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import Workbook
 
-from ai_seller_core.catalog.normalization import Cell, normalize_row
-from ai_seller_core.catalog.readers import FileRows
-from ai_seller_core.catalog.report import csv_line
-from ai_seller_core.catalog.schemas import CatalogMapping, FileMapping
+from ai_seller_core.prices.normalization import Cell, normalize_row
+from ai_seller_core.prices.readers import FileRows
+from ai_seller_core.prices.report import csv_line
+from ai_seller_core.prices.schemas import CatalogMapping, FileMapping
 
 
 def normalize(values, fields, **options):

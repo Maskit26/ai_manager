@@ -1,9 +1,11 @@
 """Strict transport contracts for catalog upload and source configuration."""
 
 import re
+import unicodedata
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -258,3 +260,40 @@ class ProductSearchRequest(StrictDTO):
         if not value.strip():
             raise ValueError("Query must not be blank")
         return value.strip()
+
+
+class UploadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    purpose: str = Field(default="file", pattern=r"^(file|catalog)$")
+    import_id: str | None = None
+    file_key: str | None = None
+    filename: str | None = Field(default=None, max_length=255)
+    content_type: str = Field(max_length=150)
+    size_bytes: int | None = Field(default=None, gt=0)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.purpose == "catalog":
+            if (
+                not self.import_id
+                or not self.file_key
+                or any(value is not None for value in (self.filename, self.size_bytes, self.sha256))
+            ):
+                raise ValueError(
+                    "Catalog upload requires import_id/file_key; bytes come from manifest"
+                )
+            self.import_id = str(UUID(self.import_id))
+        elif (
+            self.import_id
+            or self.file_key
+            or not all((self.filename, self.size_bytes, self.sha256))
+        ):
+            raise ValueError("Standalone upload requires filename, size_bytes, sha256")
+        if self.filename and (
+            self.filename in {".", ".."}
+            or any(c in self.filename for c in "/\\:")
+            or any(unicodedata.category(c).startswith("C") for c in self.filename)
+        ):
+            raise ValueError("Unsafe filename")
+        return self

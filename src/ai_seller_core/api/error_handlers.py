@@ -19,7 +19,6 @@ from ai_seller_core.persistence.agent_releases import (
     AgentDraftPreconditionError,
     AgentDraftRevisionConflictError,
 )
-from ai_seller_core.persistence.catalog_upload_service import CatalogUploadError
 from ai_seller_core.persistence.dialog_settings_service import (
     DialogSettingsPreconditionError,
     DialogSettingsRevisionConflictError,
@@ -27,7 +26,7 @@ from ai_seller_core.persistence.dialog_settings_service import (
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError
 from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
 from ai_seller_core.persistence.identity_service import IdentityConflictError
-from ai_seller_core.persistence.knowledge_settings_service import (
+from ai_seller_core.persistence.knowledge_service import (
     KnowledgeDocumentsRequiredError,
 )
 from ai_seller_core.persistence.membership_service import MembershipError
@@ -37,6 +36,7 @@ from ai_seller_core.persistence.payment_service import (
     PaymentProviderNotConfiguredError,
     PaymentWorkflowError,
 )
+from ai_seller_core.persistence.price_service import CatalogUploadError
 from ai_seller_core.persistence.project_service import (
     ProjectRestoreConflictError,
     ProjectStateConflictError,

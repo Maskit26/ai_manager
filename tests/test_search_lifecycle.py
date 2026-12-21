@@ -14,7 +14,6 @@ from pydantic import SecretStr
 from sqlalchemy import insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker, create_async_engine
 
-from ai_seller_core.catalog.schemas import ProductFilters
 from ai_seller_core.core.config import Settings
 from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
 from ai_seller_core.dialog.runtime import ToolCall
@@ -27,7 +26,6 @@ from ai_seller_core.persistence.catalog_pipeline_models import (
     KnowledgeIndexOperation,
 )
 from ai_seller_core.persistence.catalog_search import search_products
-from ai_seller_core.persistence.catalog_upload_service import CatalogUploadError
 from ai_seller_core.persistence.meilisearch import (
     INDEX_ACTIONS,
     SEARCH_ACTIONS,
@@ -47,9 +45,11 @@ from ai_seller_core.persistence.models import (
     ProjectDeletionRequest,
     ProjectKnowledgeSettings,
 )
+from ai_seller_core.persistence.price_service import CatalogUploadError
 from ai_seller_core.persistence.project_deletion import archive_project, restore_project
 from ai_seller_core.persistence.search_index import SearchIndexOperationError
 from ai_seller_core.persistence.search_lifecycle import project_search_guard, project_search_lock
+from ai_seller_core.prices.schemas import ProductFilters
 
 
 def test_search_lifecycle_live(tmp_path, monkeypatch):

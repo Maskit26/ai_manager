@@ -20,7 +20,7 @@ from ai_seller_core.dialog.tool_executor import (
     ToolRegistry,
 )
 from ai_seller_core.persistence.catalog_models import KbChunk, KbDocument, KnowledgeGeneration
-from ai_seller_core.persistence.knowledge_settings_service import (
+from ai_seller_core.persistence.knowledge_service import (
     get_active_knowledge_generation,
     get_active_knowledge_settings,
 )

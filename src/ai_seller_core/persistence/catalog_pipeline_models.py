@@ -181,7 +181,10 @@ class CatalogUploadSession(ProjectRow, Base):
             name="fk_catalog_upload_import",
             ondelete="RESTRICT",
         ),
-        CheckConstraint("format IN ('csv','xlsx')", name="ck_catalog_upload_format"),
+        CheckConstraint("length(format) > 0", name="ck_catalog_upload_format"),
+        CheckConstraint(
+            "(purpose = 'catalog') = (import_id IS NOT NULL)", name="ck_upload_purpose_import"
+        ),
         CheckConstraint(
             "status IN ('uploading','assembled','verifying','ready','failed',"
             "'expired','cancelled')",
@@ -199,7 +202,13 @@ class CatalogUploadSession(ProjectRow, Base):
         CheckConstraint("expires_at > created_at", name="ck_catalog_upload_expiry"),
         Index("ix_catalog_upload_expiry", "status", "expires_at"),
     )
-    import_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    import_id: Mapped[str | None] = mapped_column(String(36))
+    purpose: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="catalog", server_default="catalog"
+    )
+    metadata_json: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     file_key: Mapped[str] = mapped_column(String(100), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     format: Mapped[str] = mapped_column(String(10), nullable=False)

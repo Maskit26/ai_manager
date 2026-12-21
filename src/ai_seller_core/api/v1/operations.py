@@ -10,7 +10,6 @@ from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.dependencies import DatabaseSession
 from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
 from ai_seller_core.api.v1.test_chats import AgentTestChatApiError
-from ai_seller_core.catalog.responses import ProductSearchRead
 from ai_seller_core.persistence.access_policy import (
     AccountRole,
     Principal,
@@ -26,6 +25,7 @@ from ai_seller_core.persistence.authorization_service import (
 )
 from ai_seller_core.persistence.membership_service import has_active_project_operator_access
 from ai_seller_core.persistence.models import BackgroundJob, OutboxMessage
+from ai_seller_core.prices.responses import ProductSearchRead
 
 router = APIRouter(prefix="/operations", tags=["operations"], responses=COMMON_ERROR_RESPONSES)
 OperationReader = Annotated[Principal, Security(get_current_principal)]
@@ -108,7 +108,12 @@ async def get_operation_status(
         )
         if job is None:
             raise _operation_not_found()
-        if job.kind in CATALOG_OPERATION_KINDS:
+        if job.kind in {"knowledge_document_process", "upload_verify"}:
+            require_scopes(principal, {"projects:read"})
+            await require_project_access(
+                session, principal, job.project_id, permission=ProjectPermission.READ
+            )
+        elif job.kind in CATALOG_OPERATION_KINDS:
             await require_catalog_read_access(session, principal, job.project_id)
             if (
                 job.kind == "catalog_search_query"
@@ -118,7 +123,10 @@ async def get_operation_status(
                 raise _operation_not_found()
         else:
             require_scopes(principal, {"dialogs:read"})
-        if job.kind in CATALOG_OPERATION_KINDS:
+        if job.kind in CATALOG_OPERATION_KINDS or job.kind in {
+            "knowledge_document_process",
+            "upload_verify",
+        }:
             pass
         elif can_access_project(principal.role, ProjectPermission.READ):
             await require_project_access(

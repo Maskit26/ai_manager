@@ -36,7 +36,7 @@ from ai_seller_core.persistence.dialog_settings_service import get_active_dialog
 from ai_seller_core.persistence.escalation_service import (
     handoff_dialog_to_operator,
 )
-from ai_seller_core.persistence.knowledge_settings_service import (
+from ai_seller_core.persistence.knowledge_service import (
     get_active_knowledge_generation,
     get_active_knowledge_settings,
 )
@@ -143,8 +143,7 @@ def _snapshot_requires_semantic_embeddings(
             if not isinstance(conditions, list):
                 continue
             if any(
-                isinstance(condition, dict)
-                and condition.get("match_type") == "semantic"
+                isinstance(condition, dict) and condition.get("match_type") == "semantic"
                 for condition in conditions
             ):
                 return True
@@ -164,9 +163,7 @@ async def _active_knowledge_generation_model_id(
         db,
         project_id=project_id,
         generation_id=(
-            knowledge_settings.active_generation_id
-            if knowledge_settings is not None
-            else None
+            knowledge_settings.active_generation_id if knowledge_settings is not None else None
         ),
     )
     if active_generation is None or active_generation.status != "active":
@@ -287,9 +284,7 @@ def build_inbound_event_handler(
                 return
             buffered_media_items.extend(raw_media)
             sanitized_text = (
-                ""
-                if raw_media and not command.text
-                else sanitizer.sanitize(command.text)
+                "" if raw_media and not command.text else sanitizer.sanitize(command.text)
             )
             if sanitized_text is None:
                 event.normalized_event = {}
@@ -336,9 +331,7 @@ def build_inbound_event_handler(
                 db,
                 project_id=context.project_id,
             )
-            dialog_settings = DialogSettingsV1.model_validate(
-                dialog_settings_record.settings
-            )
+            dialog_settings = DialogSettingsV1.model_validate(dialog_settings_record.settings)
             if dialog_settings.outbound_splitting.interrupt_on_customer_message:
                 await db.execute(
                     update(OutboxMessage)
@@ -365,9 +358,7 @@ def build_inbound_event_handler(
                     .order_by(InboxEvent.received_at, InboxEvent.id)
                     .with_for_update()
                 )
-                buffered_messages = [
-                    (event.received_at, event.id, sanitized_text)
-                ]
+                buffered_messages = [(event.received_at, event.id, sanitized_text)]
                 sibling_ids: list[str] = []
                 for sibling_event in sibling_events:
                     sibling_media = sibling_event.normalized_event.get("media", [])
@@ -477,9 +468,7 @@ def build_inbound_event_handler(
                 now=datetime.now(UTC),
                 project_timezone=project_timezone,
             )
-            response_suppressed = (
-                automation_paused or not schedule_open or media_only_ignored
-            )
+            response_suppressed = automation_paused or not schedule_open or media_only_ignored
             effective_history_limit = dialog_settings.history.max_messages
             if history_limit is not None:
                 effective_history_limit = min(effective_history_limit, history_limit)
@@ -494,17 +483,13 @@ def build_inbound_event_handler(
             if response_suppressed:
                 response_text = DialogRuntimeResult(outbound_texts=())
             elif media_fallback_reply and not sanitized_text.strip():
-                response_text = DialogRuntimeResult(
-                    outbound_texts=(media_fallback_reply,)
-                )
+                response_text = DialogRuntimeResult(outbound_texts=(media_fallback_reply,))
             else:
                 active_embedding_model_id = None
                 if _snapshot_requires_semantic_embeddings(release_snapshot):
-                    active_embedding_model_id = (
-                        await _active_knowledge_generation_model_id(
-                            db,
-                            project_id=context.project_id,
-                        )
+                    active_embedding_model_id = await _active_knowledge_generation_model_id(
+                        db,
+                        project_id=context.project_id,
                     )
                 runtime = runtime_for_project(
                     context.project_id,
@@ -550,11 +535,7 @@ def build_inbound_event_handler(
                     result = response_text
                 else:
                     raise TypeError("Dialog runtime returned an unsupported result")
-                if (
-                    media_fallback_reply
-                    and sanitized_text.strip()
-                    and not response_suppressed
-                ):
+                if media_fallback_reply and sanitized_text.strip() and not response_suppressed:
                     result = replace(
                         result,
                         outbound_texts=(
@@ -590,9 +571,7 @@ def build_inbound_event_handler(
                     role="user",
                     content=inbound_content,
                     external_message_id=(
-                        command.external_message_id
-                        if not buffered_sibling_ids
-                        else None
+                        command.external_message_id if not buffered_sibling_ids else None
                     ),
                 )
                 outbound = tuple(
@@ -723,9 +702,9 @@ async def _load_history(
         )
     rows = (
         await db.scalars(
-            history_query
-            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
-            .limit(limit)
+            history_query.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc()).limit(
+                limit
+            )
         )
     ).all()
     history = []

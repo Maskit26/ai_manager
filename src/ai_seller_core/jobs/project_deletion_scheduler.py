@@ -2,7 +2,6 @@ import asyncio
 import logging
 from pathlib import Path
 
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.persistence.base import SessionFactory, database_lifespan
 from ai_seller_core.persistence.billing_service import reconcile_expired_reservations
@@ -24,6 +23,7 @@ from ai_seller_core.persistence.search_index import (
     SearchIndexOperationError,
 )
 from ai_seller_core.persistence.search_lifecycle import project_search_guard
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage, UploadStorageError
 
 logger = logging.getLogger(__name__)
 

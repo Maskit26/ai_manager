@@ -7,12 +7,12 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.core.logging import configure_logging
 from ai_seller_core.persistence.base import database_lifespan, get_session_factory
 from ai_seller_core.persistence.catalog_pipeline_models import CatalogUploadSession
-from ai_seller_core.persistence.catalog_upload_service import cleanup_catalog_uploads, prefix
+from ai_seller_core.persistence.price_service import cleanup_catalog_uploads, prefix
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
 
 async def run_once():
@@ -24,6 +24,12 @@ async def run_once():
 async def run_maintenance(factory, settings):
     """Use the background process's existing DB lifespan; no extra process or timer."""
     storage = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
+    from ai_seller_core.persistence.price_service import cleanup_uploads
+
+    await cleanup_uploads(factory, settings, storage)
+    from ai_seller_core.persistence.knowledge_service import cleanup_knowledge_orphans
+
+    await cleanup_knowledge_orphans(factory, settings)
     count = await cleanup_catalog_uploads(factory, settings, storage)
     async with factory() as session, session.begin():
         uploads = (await session.scalars(select(CatalogUploadSession))).all()

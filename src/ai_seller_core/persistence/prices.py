@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.jobs.context import job_execution, require_job_lease
 from ai_seller_core.jobs.repository import enqueue_job
-from ai_seller_core.persistence import catalog_upload_service as uploads
+from ai_seller_core.persistence import price_service as uploads
 from ai_seller_core.persistence.access_policy import ProjectPermission
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.catalog_models import CatalogImport, CatalogSource
@@ -493,7 +493,7 @@ async def request_catalog_reindex(session, *, principal, project_id, expected_re
     from ai_seller_core.persistence.dialog_settings_service import (
         DialogSettingsRevisionConflictError,
     )
-    from ai_seller_core.persistence.knowledge_settings_service import (
+    from ai_seller_core.persistence.knowledge_service import (
         get_active_knowledge_settings,
         require_embedding_model,
     )

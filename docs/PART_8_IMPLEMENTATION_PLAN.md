@@ -5,7 +5,7 @@
 ## Уже реализовано и используется как основа
 
 - PostgreSQL-модели `KbDocument`, `KbChunk`, `KnowledgeGeneration` и проектные настройки: `src/ai_seller_core/persistence/catalog_models.py`.
-- Общая embedding-модель агента для каталога и БЗ, revision/ETag, оценка и запуск перестройки. Поколения каталога и БЗ независимы: `persistence/knowledge_settings_service.py`, `api/v1/knowledge_settings.py`.
+- Общая embedding-модель агента для каталога и БЗ, revision/ETag, оценка и запуск перестройки. Поколения каталога и БЗ независимы: `persistence/knowledge_service.py`, `api/v1/knowledge.py`.
 - Разбиение имеющегося текста на фрагменты: `persistence/knowledge_chunking.py`. Это не извлечение текста из PDF/DOCX/TXT.
 - Фоновый reindex БЗ, оплачиваемые embeddings, staging generation, проверки размерности и атомарное переключение: `jobs/knowledge_reindex.py`.
 - Общий Meilisearch adapter, подтверждение задач, PostgreSQL-журнал `KnowledgeIndexOperation`, барьер удаления и сверка индекса: `persistence/meilisearch.py`, `persistence/search_lifecycle.py`, `jobs/search_reconciliation.py`.
@@ -74,6 +74,8 @@ PostgreSQL остаётся источником истины. Meilisearch хр�
 **Готовность:** модель и API-контракт описаны; необходимые persistence-изменения проверены миграциями в изолированной схеме. Выполненное отражено в `DATA_MODEL_DESIGN.md`.
 
 ## Шаг 2. Загрузка и управление документами
+
+Статус: выполнен; реализация переделана на единый приёмник /projects/{project_id}/uploads с докачкой. Каталог использует тот же транспорт, БЗ принимает JSON upload_id готового файла. Multipart и отдельные каталоговые upload routes удалены. Миграция 20270110_shared_uploads обобщает прежние таблицы без копирования файлов/дублирования таблиц. Миграция 20270110_shared_uploads прошла isolated upgrade/repeat/downgrade/re-upgrade и применена к серверной БД (head). Проверки БЗ через общий приёмник, TTL сохранения закреплённых оригиналов, расширенная регрессия CSV/XLSX каталога и 8 контрактных/валидационных/wiring проверок прошли. После восстановления туннеля регрессия завершена; временные схемы, включая оставшиеся после прерываний, удалены.
 
 **Новая работа.**
 

@@ -1,19 +1,34 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+import codecs
+import hashlib
+import unicodedata
+import zipfile
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
+from fastapi import HTTPException
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
+from ai_seller_core.jobs.repository import enqueue_job
+from ai_seller_core.persistence.access_policy import Principal, ProjectPermission, require_scopes
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.billing_models import LlmModel
 from ai_seller_core.persistence.catalog_models import (
+    KbDocument,
     KnowledgeGeneration,
     ProjectKnowledgeSettings,
 )
 from ai_seller_core.persistence.dialog_settings_service import (
     DialogSettingsRevisionConflictError,
 )
+from ai_seller_core.persistence.entitlements_service import check_access
+from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import AuditLog, Project
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage, disk_io
 
 
 class EmbeddingModelUnavailableError(ValueError):
@@ -113,10 +128,21 @@ async def update_knowledge_settings(
         embedding_model_id=embedding_model_id,
         embedding_model_version=embedding_model_version,
         active_generation_id=(current.active_generation_id if current is not None else None),
-        **({name: getattr(current, name) for name in (
-            "rag_mode", "search_type", "relevance_threshold", "max_chunks",
-            "max_chunk_chars", "token_budget",
-        )} if current is not None else {}),
+        **(
+            {
+                name: getattr(current, name)
+                for name in (
+                    "rag_mode",
+                    "search_type",
+                    "relevance_threshold",
+                    "max_chunks",
+                    "max_chunk_chars",
+                    "token_budget",
+                )
+            }
+            if current is not None
+            else {}
+        ),
         created_by=principal.user_id,
     )
     session.add(record)
@@ -331,3 +357,264 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
         "price_is_fixed": False,
         "items": results,
     }
+
+
+MAX_BYTES = 50_000_000
+
+BLOCK = 256 * 1024
+
+PUBLIC_FIELDS = (
+    "id",
+    "source_key",
+    "filename",
+    "title",
+    "format",
+    "size_bytes",
+    "checksum_sha256",
+    "version",
+    "status",
+    "error_code",
+    "operation_id",
+    "source_metadata",
+    "created_at",
+    "updated_at",
+)
+
+
+def fail(status, code):
+    raise HTTPException(status, detail=code)
+
+
+def read_document(row):
+    data = {name: getattr(row, name) for name in PUBLIC_FIELDS}
+    data["source_metadata"] = {
+        key: value for key, value in row.source_metadata.items() if key != "upload_id"
+    }
+    return data
+
+
+async def authorize(session, principal, project_id, *, write=False):
+    require_scopes(principal, {"projects:write" if write else "projects:read"})
+    project = await require_project_access(
+        session,
+        principal,
+        project_id,
+        permission=ProjectPermission.MANAGE if write else ProjectPermission.READ,
+    )
+    if write:
+        project = await session.scalar(
+            select(Project)
+            .where(Project.id == project_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if project.status != "active":
+            fail(409, "project_not_active")
+    return project
+
+
+async def get_document(session, project_id, document_id):
+    row = await session.scalar(
+        select(KbDocument).where(
+            KbDocument.project_id == project_id,
+            KbDocument.id == document_id,
+        )
+    )
+    if row is None:
+        fail(404, "knowledge_document_not_found")
+    return row
+
+
+def inspect_original(file, filename):
+    if (
+        not filename
+        or len(filename) > 500
+        or filename in {".", ".."}
+        or any(c in filename for c in "/\\:")
+        or any(unicodedata.category(c).startswith("C") for c in filename)
+    ):
+        fail(422, "knowledge_document_filename_invalid")
+    format = Path(filename).suffix.lower().lstrip(".")
+    if format not in {"pdf", "docx", "txt"}:
+        fail(415, "knowledge_document_format_unsupported")
+    file.seek(0)
+    digest, size = hashlib.sha256(), 0
+    head = file.read(1024)
+    file.seek(0)
+    decoder = codecs.getincrementaldecoder("utf-8-sig")() if format == "txt" else None
+    try:
+        while chunk := file.read(BLOCK):
+            size += len(chunk)
+            if size > MAX_BYTES:
+                fail(413, "knowledge_document_limit_exceeded")
+            digest.update(chunk)
+            if decoder:
+                text = decoder.decode(chunk)
+                if any(ord(c) < 32 and c not in "\n\r\t\f" for c in text):
+                    fail(415, "knowledge_document_format_unsupported")
+        if decoder:
+            decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        fail(415, "knowledge_document_format_unsupported")
+    if size == 0:
+        fail(422, "knowledge_document_empty")
+    if format == "pdf" and not head.startswith(b"%PDF-"):
+        fail(415, "knowledge_document_format_unsupported")
+    if format == "txt" and (head.startswith(b"%PDF-") or head.startswith(b"PK\x03\x04")):
+        fail(415, "knowledge_document_format_unsupported")
+    if format == "docx":
+        if not head.startswith(b"PK\x03\x04"):
+            fail(415, "knowledge_document_format_unsupported")
+        try:
+            file.seek(0)
+            with zipfile.ZipFile(file) as archive:
+                infos = archive.infolist()
+                names = {i.filename for i in infos}
+                if not {"[Content_Types].xml", "word/document.xml"} <= names:
+                    fail(415, "knowledge_document_format_unsupported")
+                if any(name.lower().endswith("vbaproject.bin") for name in names):
+                    fail(415, "knowledge_document_format_unsupported")
+                with archive.open("[Content_Types].xml") as content_types:
+                    manifest = content_types.read(65537)
+                if len(manifest) > 65536:
+                    fail(413, "knowledge_document_limit_exceeded")
+                types = ElementTree.fromstring(manifest)
+                if not any(
+                    entry.get("PartName") == "/word/document.xml"
+                    and entry.get("ContentType")
+                    == (
+                        "application/vnd.openxmlformats-officedocument."
+                        "wordprocessingml.document.main+xml"
+                    )
+                    for entry in types
+                ):
+                    fail(415, "knowledge_document_format_unsupported")
+                if len(infos) > 10000 or sum(i.file_size for i in infos) > 10_000_000:
+                    fail(413, "knowledge_document_limit_exceeded")
+                for info in infos:
+                    if (
+                        info.flag_bits & 1
+                        or info.filename.startswith("/")
+                        or ".." in info.filename.split("/")
+                    ):
+                        fail(415, "knowledge_document_format_unsupported")
+        except (zipfile.BadZipFile, ValueError, ElementTree.ParseError, DefusedXmlException):
+            fail(415, "knowledge_document_format_unsupported")
+    file.seek(0)
+    return format, size, digest.hexdigest()
+
+
+async def attach_document(session, principal, project_id, body, *, expected, key, settings):
+    from ai_seller_core.persistence import price_service as uploads
+
+    project = await authorize(session, principal, project_id, write=True)
+    entitlement = await check_access(
+        session, account_id=project.account_id, action="knowledge_base", project_id=project_id
+    )
+    try:
+        upload_id = str(UUID(body.upload_id))
+        replaces = str(UUID(body.replaces_document_id)) if body.replaces_document_id else None
+    except (ValueError, TypeError):
+        fail(422, "invalid_document_reference")
+    if body.title is not None and len(body.title) > 500:
+        fail(422, "knowledge_document_title_invalid")
+
+    async def action():
+        upload = await uploads.get_upload(session, project_id, upload_id, lock=True)
+        if upload.purpose == "knowledge":
+            fail(409, "upload_already_attached")
+        if upload.purpose != "file" or upload.status != "ready":
+            fail(409, "upload_not_ready")
+        uploads.require_live(upload)
+        if upload.expected_size > MAX_BYTES:
+            fail(413, "knowledge_document_limit_exceeded")
+        storage = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
+
+        def inspect():
+            with storage.path(upload.storage_key).open("rb") as file:
+                return inspect_original(file, upload.filename)
+
+        format, size, checksum = await disk_io(inspect)
+        if size != upload.expected_size or checksum != upload.sha256:
+            fail(422, "stored_file_corrupt")
+        source_key, version = str(uuid4()), 1
+        if replaces:
+            previous = await get_document(session, project_id, replaces)
+            latest = await session.scalar(
+                select(func.max(KbDocument.version)).where(
+                    KbDocument.project_id == project_id,
+                    KbDocument.source_key == previous.source_key,
+                )
+            )
+            if previous.version != expected or latest != expected:
+                fail(409, "revision_conflict")
+            source_key, version = previous.source_key, latest + 1
+        else:
+            count = await session.scalar(
+                select(func.count(func.distinct(KbDocument.source_key))).where(
+                    KbDocument.project_id == project_id
+                )
+            )
+            plan_limit = entitlement.limits["max_kb_documents_per_project"]
+            if count >= (min(100, plan_limit) if plan_limit is not None else 100):
+                fail(409, "knowledge_document_quota_exceeded")
+        document_id = str(uuid4())
+        row = KbDocument(
+            id=document_id,
+            project_id=project_id,
+            source_key=source_key,
+            filename=upload.filename,
+            title=body.title,
+            format=format,
+            size_bytes=size,
+            checksum_sha256=checksum,
+            storage_key=upload.storage_key,
+            version=version,
+            status="processing",
+            source_metadata={"upload_id": upload.id},
+        )
+        session.add(row)
+        job = await enqueue_job(
+            session,
+            project_id=project_id,
+            queue="knowledge_documents",
+            kind="knowledge_document_process",
+            payload={"document_id": document_id},
+            idempotency_key="knowledge_document:" + document_id,
+            correlation_id=document_id,
+        )
+        row.operation_id = job.id
+        upload.purpose = "knowledge"
+        upload.metadata_json = {"document_id": document_id}
+        upload.revision += 1
+        await session.flush()
+        return {
+            "document_id": document_id,
+            "version": version,
+            "status": "processing",
+            "operation_id": job.id,
+        }
+
+    data, _ = await execute_idempotently(
+        session,
+        scope=f"project:{project_id}",
+        operation="knowledge.document.attach",
+        key=key,
+        request_data=body.model_dump() | {"expected": expected},
+        action=action,
+    )
+    return data
+
+
+async def cleanup_knowledge_orphans(factory, settings):
+    from datetime import UTC, datetime, timedelta
+
+    storage = LocalCatalogStorage(Path(settings.knowledge_storage_root))
+    async with factory() as session, session.begin():
+        keys = (
+            await session.scalars(
+                select(KbDocument.storage_key).where(KbDocument.storage_key.is_not(None))
+            )
+        ).all()
+    active = {key.rsplit("/", 1)[0] for key in keys}
+    await storage.cleanup_orphans(active, datetime.now(UTC) - timedelta(hours=24))

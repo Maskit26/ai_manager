@@ -7,19 +7,64 @@ from pathlib import Path
 from pydantic import ValidationError
 from sqlalchemy import delete, select
 
-from ai_seller_core.catalog.schemas import CatalogMapping
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage, UploadStorageError
-from ai_seller_core.persistence import catalog_upload_service as service
+from ai_seller_core.persistence import price_service as service
 from ai_seller_core.persistence.catalog_pipeline_models import (
     CatalogImportStaging,
     CatalogUploadPart,
     CatalogUploadSession,
 )
 from ai_seller_core.persistence.models import Project
+from ai_seller_core.prices.schemas import CatalogMapping
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage, UploadStorageError
 
 
 def build_catalog_upload_handlers(*, session_factory, settings):
     store = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
+
+    async def verify_file(payload):
+        async with session_factory() as session, session.begin():
+            if (
+                await session.scalar(
+                    select(Project.status)
+                    .where(Project.id == payload["project_id"])
+                    .with_for_update(key_share=True)
+                )
+                != "active"
+            ):
+                return
+            upload = await service.get_upload(
+                session, payload["project_id"], payload["upload_id"], lock=True
+            )
+            if upload.purpose != "file" or upload.status != "verifying":
+                return
+            try:
+                service.require_live(upload)
+                parts = (
+                    await session.scalars(
+                        select(CatalogUploadPart)
+                        .where(
+                            CatalogUploadPart.project_id == upload.project_id,
+                            CatalogUploadPart.upload_id == upload.id,
+                        )
+                        .order_by(CatalogUploadPart.part_number)
+                    )
+                ).all()
+                if [part.part_number for part in parts] != list(range(1, upload.total_parts + 1)):
+                    raise UploadStorageError("missing_parts")
+                key = service.prefix(upload) + "/assembled"
+                await store.assemble(
+                    [(p.storage_key, p.size_bytes, p.sha256) for p in parts],
+                    key=key,
+                    expected_size=upload.expected_size,
+                    sha256=upload.sha256,
+                )
+                upload.storage_key = key
+                upload.status = "ready"
+                upload.completed_at = datetime.now(UTC)
+            except (UploadStorageError, service.CatalogUploadError) as exc:
+                upload.status = "failed"
+                upload.metadata_json = {"error_code": exc.code}
+            upload.revision += 1
 
     async def verify(payload):
         async with session_factory() as session:
@@ -212,9 +257,10 @@ def build_catalog_upload_handlers(*, session_factory, settings):
                 record.revision += 1
 
     from ai_seller_core.jobs.catalog_import_parse import build_catalog_import_handler
-    from ai_seller_core.persistence.catalog import build_catalog_finalization_handler
+    from ai_seller_core.persistence.prices import build_catalog_finalization_handler
 
     return {
+        "upload_verify": verify_file,
         "catalog_upload_verify": verify,
         "catalog_upload_preview": preview,
         "catalog_upload_cancel": cancel,

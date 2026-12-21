@@ -23,7 +23,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_seller_core.api.auth import get_current_principal
 from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router
-from ai_seller_core.catalog.upload_storage import LocalCatalogStorage
 from ai_seller_core.core.config import Settings
 from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
 from ai_seller_core.jobs.worker import Worker
@@ -47,6 +46,7 @@ from ai_seller_core.persistence.models import (
     TariffPlan,
     User,
 )
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
 
 def test_catalog_validation_end_to_end(tmp_path, caplog):

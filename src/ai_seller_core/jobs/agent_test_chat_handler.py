@@ -10,7 +10,7 @@ from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.llm_node_executor import LLMNodeExecutor
 from ai_seller_core.dialog.runtime import InboundMessage
 from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
-from ai_seller_core.persistence.knowledge_settings_service import (
+from ai_seller_core.persistence.knowledge_service import (
     get_active_knowledge_settings,
 )
 from ai_seller_core.persistence.models import (
@@ -26,9 +26,7 @@ SessionFactory = async_sessionmaker[AsyncSession]
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
 
-def build_agent_test_chat_control_handler(
-    *, session_factory: SessionFactory
-) -> JobHandler:
+def build_agent_test_chat_control_handler(*, session_factory: SessionFactory) -> JobHandler:
     async def process_test_chat_control(payload: dict[str, Any]) -> None:
         action = payload.get("action")
         test_session_id = payload.get("test_session_id")
@@ -75,10 +73,7 @@ def build_agent_test_chat_control_handler(
 def build_agent_test_chat_handler(
     *,
     session_factory: SessionFactory,
-    llm_node_executor_factory: Callable[
-        [dict[str, object]], LLMNodeExecutor
-    ]
-    | None = None,
+    llm_node_executor_factory: Callable[[dict[str, object]], LLMNodeExecutor] | None = None,
     embedding_provider_factory: Callable[[str], EmbeddingProvider] | None = None,
 ) -> JobHandler:
     async def process_test_chat_message(payload: dict[str, Any]) -> None:
@@ -155,8 +150,7 @@ def build_agent_test_chat_handler(
                 )
             ).all()
             history = tuple(
-                {"role": message.role, "content": message.content}
-                for message in previous_messages
+                {"role": message.role, "content": message.content} for message in previous_messages
             )
             try:
                 llm_node_executor = (
@@ -175,8 +169,7 @@ def build_agent_test_chat_handler(
                 )
                 embedding_provider = (
                     embedding_provider_factory(embedding_model_id)
-                    if embedding_provider_factory is not None
-                    and embedding_model_id is not None
+                    if embedding_provider_factory is not None and embedding_model_id is not None
                     else None
                 )
                 runtime = ScenarioRuntime(
@@ -190,9 +183,7 @@ def build_agent_test_chat_handler(
                         project_id=test_session.project_id,
                         session_id=test_session.id,
                         text=user_message.content,
-                        correlation_id=(
-                            f"test-chat:{test_session.id}:{user_message.id}"
-                        ),
+                        correlation_id=(f"test-chat:{test_session.id}:{user_message.id}"),
                         history=history,
                     )
                 )
@@ -226,19 +217,13 @@ def build_agent_test_chat_handler(
                     draft_revision=draft.revision,
                     handoff_preview_reason=result.handoff_reason,
                     input_tokens=(
-                        result.llm_usage.input_tokens
-                        if result.llm_usage is not None
-                        else None
+                        result.llm_usage.input_tokens if result.llm_usage is not None else None
                     ),
                     output_tokens=(
-                        result.llm_usage.output_tokens
-                        if result.llm_usage is not None
-                        else None
+                        result.llm_usage.output_tokens if result.llm_usage is not None else None
                     ),
                     dancoin_cost=(
-                        result.llm_usage.dancoin_cost
-                        if result.llm_usage is not None
-                        else None
+                        result.llm_usage.dancoin_cost if result.llm_usage is not None else None
                     ),
                 )
                 session.add(assistant_message)

@@ -20,10 +20,6 @@ from ai_seller_core.jobs.outbox import enqueue_outbound_message
 from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence import retention
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
-from ai_seller_core.persistence.catalog import (
-    CatalogImportFinalizationError,
-    finalize_catalog_import,
-)
 from ai_seller_core.persistence.idempotency_service import IdempotencyConflictError
 from ai_seller_core.persistence.models import (
     Account,
@@ -52,6 +48,10 @@ from ai_seller_core.persistence.models import (
     UsageCounter,
     User,
     new_id,
+)
+from ai_seller_core.persistence.prices import (
+    CatalogImportFinalizationError,
+    finalize_catalog_import,
 )
 from ai_seller_core.persistence.retention import purge_expired_activity
 

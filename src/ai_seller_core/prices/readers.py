@@ -11,8 +11,8 @@ from defusedxml.ElementTree import iterparse
 from openpyxl import load_workbook
 from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
 
-from ai_seller_core.catalog.normalization import Cell
-from ai_seller_core.catalog.upload_storage import BoundedLines, UploadStorageError
+from ai_seller_core.prices.normalization import Cell
+from ai_seller_core.prices.upload_storage import BoundedLines, UploadStorageError
 
 
 @dataclass

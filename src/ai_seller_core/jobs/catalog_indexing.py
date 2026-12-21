@@ -17,7 +17,6 @@ from ai_seller_core.dialog.provider_service import run_billed_embedding_call
 from ai_seller_core.jobs.context import job_execution, require_job_lease
 from ai_seller_core.jobs.repository import enqueue_job
 from ai_seller_core.persistence.billing_models import DancoinReservation, LlmModel
-from ai_seller_core.persistence.catalog import SEARCH_FIELDS, lock_catalog_sync_revision
 from ai_seller_core.persistence.catalog_models import (
     CatalogImport,
     CatalogSource,
@@ -37,6 +36,7 @@ from ai_seller_core.persistence.meilisearch import (
     scoped_document_id,
 )
 from ai_seller_core.persistence.models import BackgroundJob, Project
+from ai_seller_core.persistence.prices import SEARCH_FIELDS, lock_catalog_sync_revision
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 
 PAGE_SIZE = 32

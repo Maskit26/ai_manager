@@ -7,19 +7,19 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from ai_seller_core.api.v1.knowledge_settings import (
+from ai_seller_core.api.v1.knowledge import (
     EmbeddingEstimateRequest,
     KnowledgeSettingsUpdate,
 )
 from ai_seller_core.api.v1.router import router
-from ai_seller_core.catalog.schemas import (
+from ai_seller_core.prices.schemas import (
     CatalogSettingsUpdate,
     ImportCreate,
     ImportStart,
     MappingUpdate,
     ProductSearchRequest,
     SourceUpdate,
-    UploadCreate,
+    UploadRequest,
 )
 
 BASE = "/api/v1/projects/{project_id}/catalog"
@@ -40,11 +40,12 @@ def test_catalog_openapi_revisions_binary_upload_and_errors():
         ("/settings", "patch", "200"),
         ("/imports", "post", "201"),
         ("/imports/{import_id}", "get", "200"),
-        ("/imports/{import_id}/uploads", "post", "201"),
+        ("/uploads", "post", "201"),
         ("/uploads/{upload_id}", "get", "200"),
         ("/imports/{import_id}/mapping", "patch", "200"),
     ):
-        operation = spec["paths"][BASE + path][method]
+        prefix = BASE.removesuffix("/catalog") if path.startswith("/uploads") else BASE
+        operation = spec["paths"][prefix + path][method]
         assert "ETag" in operation["responses"][status]["headers"]
         for error in ("408", "410", "422", "428", "429"):
             assert operation["responses"][error]["content"]["application/json"]["schema"][
@@ -52,7 +53,9 @@ def test_catalog_openapi_revisions_binary_upload_and_errors():
             ].endswith("/ErrorResponse")
         assert re.search("[А-Яа-я]", operation["summary"])
         assert re.search("[А-Яа-я]", operation["description"])
-    upload = spec["paths"][BASE + "/uploads/{upload_id}/parts/{part_number}"]["put"]
+    upload = spec["paths"][
+        BASE.removesuffix("/catalog") + "/uploads/{upload_id}/parts/{part_number}"
+    ]["put"]
     assert set(upload["requestBody"]["content"]) == {"application/octet-stream"}
     for status in ("200", "201"):
         assert upload["responses"][status]["content"]["application/json"]["schema"][
@@ -74,7 +77,8 @@ def test_catalog_openapi_async_response_shapes_are_not_interchangeable():
         "/imports/{import_id}/finalize",
         "/search",
     ):
-        schema = spec["paths"][BASE + path]["post"]["responses"]["202"]["content"][
+        prefix = BASE.removesuffix("/catalog") if path.startswith("/uploads") else BASE
+        schema = spec["paths"][prefix + path]["post"]["responses"]["202"]["content"][
             "application/json"
         ]["schema"]
         assert schema["$ref"].endswith("/OperationRead")
@@ -91,7 +95,7 @@ def test_catalog_openapi_async_response_shapes_are_not_interchangeable():
 
 
 def test_bitrix_request_examples_validate_and_csv_checksum_matches():
-    guide = (Path(__file__).resolve().parents[1] / "docs" / "CATALOG_BITRIX_CONTRACT.md").read_text(
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "PRICES_BITRIX_CONTRACT.md").read_text(
         encoding="utf-8"
     )
     models = {
@@ -99,7 +103,7 @@ def test_bitrix_request_examples_validate_and_csv_checksum_matches():
         for model in (
             SourceUpdate,
             ImportCreate,
-            UploadCreate,
+            UploadRequest,
             MappingUpdate,
             ImportStart,
             ProductSearchRequest,

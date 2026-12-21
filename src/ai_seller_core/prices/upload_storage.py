@@ -14,8 +14,8 @@ from uuid import UUID, uuid4
 
 from openpyxl import load_workbook
 
-from ai_seller_core.catalog.xml_limits import guard_worksheet
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.prices.xml_limits import guard_worksheet
 
 BLOCK = 256 * 1024
 KEY = re.compile(r"[0-9a-f]{32}/[0-9a-f]{32}/(?:part-[1-9][0-9]*|assembled)")

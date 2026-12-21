@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from ai_seller_core.catalog.schemas import FileManifest
+from ai_seller_core.prices.schemas import FileManifest
 
 
 class ReadDTO(BaseModel):
@@ -135,7 +135,9 @@ class ImportListRead(ReadDTO):
 
 class UploadRead(ReadDTO):
     upload_id: UUID
-    import_id: UUID
+    import_id: UUID | None
+    purpose: str
+    error_code: str | None = None
     file_key: str
     filename: str
     format: str
