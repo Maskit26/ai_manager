@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.security import SecurityScopes
 from pydantic import SecretStr
 from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -823,6 +824,9 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                     assert (await active(keyword_project)).model_id is None
                     assert (await active(keyword_project)).indexed_products == 1
                     assert provider.calls == calls
+                    await _verify_knowledge_lifecycle(
+                        factory, cfg, index, admin, account, project, monkeypatch
+                    )
                     # Purge deletes paid cache across all generations, retaining billing facts.
                     from ai_seller_core.persistence.access_policy import AccountRole, Principal
                     from ai_seller_core.persistence.prices import request_catalog_reindex
@@ -909,3 +913,491 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, project, monkeypatch):
+    from ai_seller_core.jobs import knowledge_reindex as knowledge
+    from ai_seller_core.persistence.catalog_models import (
+        KbDocument,
+        KnowledgeEmbeddingCache,
+        KnowledgeGeneration,
+    )
+    from ai_seller_core.persistence.knowledge_service import (
+        get_active_knowledge_settings,
+    )
+    from ai_seller_core.persistence.models import User
+
+    actor = str(uuid4())
+    cfg = cfg.model_copy(
+        update={
+            "catalog_upload_storage_root": str(
+                Path(__file__).resolve().parents[1] / "knowledge-upload-storage"
+            )
+        }
+    )
+    from fastapi import FastAPI, HTTPException
+    from httpx import ASGITransport, AsyncClient
+
+    from ai_seller_core.api.auth import get_current_principal
+    from ai_seller_core.api.error_handlers import register_exception_handlers
+    from ai_seller_core.api.v1.router import router
+    from ai_seller_core.jobs.catalog_upload import build_catalog_upload_handlers
+    from ai_seller_core.persistence.access_policy import AccountRole, Principal, missing_scopes
+    from ai_seller_core.persistence.base import get_session
+
+    principal = Principal(
+        actor, account, AccountRole.OWNER, frozenset({"projects:read", "projects:write"})
+    )
+    app = FastAPI()
+    app.state.settings = cfg
+    register_exception_handlers(app)
+    app.include_router(router)
+
+    async def session_override():
+        async with factory() as db:
+            yield db
+
+    async def auth(scopes: SecurityScopes):
+        if missing_scopes(principal, scopes.scopes):
+            raise HTTPException(403)
+        return principal
+
+    app.dependency_overrides[get_session] = session_override
+    app.dependency_overrides[get_current_principal] = auth
+
+    async def api(method, path, **kwargs):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            return await client.request(method, path, **kwargs)
+
+    source_key = "lifecycle-guide"
+    first_document_id = None
+
+    async def uploaded_document(content, replaces=None):
+        import hashlib
+
+        data = content.encode()
+        uploads = f"/api/v1/projects/{project}/uploads"
+        key = str(uuid4())
+        created = await api(
+            "POST",
+            uploads,
+            json={
+                "filename": "guide.txt",
+                "size_bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "content_type": "application/octet-stream",
+            },
+            headers={"If-Match": '"0"', "Idempotency-Key": "create:" + key},
+        )
+        assert created.status_code == 201, created.text
+        state = created.json()
+        path = uploads + "/" + state["upload_id"]
+        for number in range(1, state["total_parts"] + 1):
+            chunk = data[(number - 1) * state["part_size"] : number * state["part_size"]]
+            part = await api(
+                "PUT",
+                path + f"/parts/{number}",
+                content=chunk,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-Part-SHA256": hashlib.sha256(chunk).hexdigest(),
+                    "Idempotency-Key": f"part:{key}:{number}",
+                },
+            )
+            assert part.status_code in {200, 201}, part.text
+        current = await api("GET", path)
+        completed = await api(
+            "POST",
+            path + "/complete",
+            json={},
+            headers={"If-Match": current.headers["etag"], "Idempotency-Key": "complete:" + key},
+        )
+        assert completed.status_code == 202, completed.text
+        upload_worker = Worker(
+            queue="catalog_upload",
+            settings=cfg,
+            session_factory=factory,
+            handlers=build_catalog_upload_handlers(session_factory=factory, settings=cfg),
+        )
+        await upload_worker._execute(await upload_worker._claim())
+        base = f"/api/v1/projects/{project}/knowledge/documents"
+        body = {"upload_id": state["upload_id"]}
+        version = 0
+        if replaces:
+            body["replaces_document_id"] = replaces
+            version = (await api("GET", base + "/" + replaces)).json()["version"]
+        attached = await api(
+            "POST",
+            base,
+            json=body,
+            headers={"If-Match": f'"{version}"', "Idempotency-Key": "attach:" + key},
+        )
+        assert attached.status_code == 202, attached.text
+        async with factory() as db, db.begin():
+            revision = (await get_active_knowledge_settings(db, project_id=project)).revision
+        premature = await api(
+            "POST",
+            f"/api/v1/projects/{project}/agent/embedding-settings/reindex/estimate",
+            json={"domains": ["knowledge"]},
+            headers={"If-Match": f'"{revision}"'},
+        )
+        assert premature.status_code == 409, premature.text
+        assert premature.json()["error"]["code"] == "knowledge_documents_processing"
+        doc_worker = Worker(
+            queue="knowledge_documents",
+            settings=cfg,
+            session_factory=factory,
+            handlers={
+                "knowledge_document_process": knowledge.build_knowledge_document_handler(
+                    session_factory=factory, settings=cfg
+                )
+            },
+        )
+        await doc_worker._execute(await doc_worker._claim())
+        card = await api("GET", base + "/" + attached.json()["document_id"])
+        assert card.json()["status"] == "active", card.text
+        return card.json()
+
+    async with factory() as db:
+        model_version = await db.scalar(
+            select(LlmModel.version).where(
+                LlmModel.model_id == "test-embed", LlmModel.is_active.is_(True)
+            )
+        )
+    await admin.provision_space(
+        model_id="test-embed", model_version=model_version, dimension=2, index=admin.knowledge
+    )
+    async with factory() as db, db.begin():
+        await db.execute(insert(User).values(id=actor))
+        current = await get_active_knowledge_settings(db, project_id=project)
+        db.add(
+            ProjectKnowledgeSettings(
+                project_id=project,
+                revision=current.revision + 1,
+                embedding_model_id="test-embed",
+                embedding_model_version=model_version,
+                created_by=actor,
+                max_chunks=3,
+                max_chunk_chars=800,
+                token_budget=3000,
+                relevance_threshold=0.8,
+            )
+        )
+        original_catalog = await db.scalar(
+            select(CatalogGeneration.id).where(
+                CatalogGeneration.project_id == project, CatalogGeneration.status == "active"
+            )
+        )
+
+    async def source(version, content):
+        if version == 2:
+            return (await uploaded_document(content, replaces=first_document_id))["id"]
+        async with factory() as db, db.begin():
+            doc = KbDocument(
+                id=str(uuid4()),
+                project_id=project,
+                source_key=source_key,
+                filename="guide.txt",
+                version=version,
+                status="active",
+                content=content,
+                source_metadata={},
+            )
+            db.add(doc)
+            await db.flush()
+            return doc.id
+
+    class Provider:
+        model_id = "test-embed"
+        calls = 0
+        on_embed = None
+        ambiguous = False
+
+        async def embed(self, *, texts):
+            self.calls += 1
+            assert engine_connections() == 0
+            if self.on_embed is not None:
+                callback, self.on_embed = self.on_embed, None
+                await callback()
+            if self.ambiguous:
+                raise LLMProviderAmbiguousError("Injected ambiguous knowledge outcome")
+            return EmbeddingResult(
+                vectors=tuple((1.0, 0.1) for _ in texts), input_tokens=len(texts) * 3
+            )
+
+    def engine_connections():
+        return factory.kw["bind"].pool.checkedout()
+
+    provider = Provider()
+    handlers = {
+        "reindex_knowledge": knowledge.build_knowledge_reindex_handler(
+            session_factory=factory,
+            embedding_provider_factory=lambda _: provider,
+            search_index=index,
+        )
+    }
+
+    operation_jobs = {}
+
+    async def request(budget="100", execute=True):
+        async with factory() as db, db.begin():
+            current = await get_active_knowledge_settings(db, project_id=project)
+            revision = current.revision
+        quote = await api(
+            "POST",
+            f"/api/v1/projects/{project}/agent/embedding-settings/reindex/estimate",
+            json={"domains": ["knowledge"]},
+            headers={"If-Match": f'"{revision}"'},
+        )
+        assert quote.status_code == 200, quote.text
+        started = await api(
+            "POST",
+            f"/api/v1/projects/{project}/knowledge/reindex",
+            json={"maximum_cost": budget, "source_revision": quote.json()["source_revision"]},
+            headers={"If-Match": f'"{revision}"', "Idempotency-Key": str(uuid4())},
+        )
+        assert started.status_code == 202, started.text
+        async with factory() as db, db.begin():
+            job = await db.get(BackgroundJob, started.json()["job_id"])
+            job.max_attempts = 10
+            generation = await db.get(KnowledgeGeneration, started.json()["id"])
+        operation_jobs[generation.id] = job.id
+        worker = Worker(
+            queue="knowledge_reindex",
+            settings=cfg,
+            session_factory=factory,
+            handlers=handlers,
+            worker_id="knowledge-lifecycle",
+        )
+        if execute:
+            claimed = await worker._claim()
+            assert claimed and claimed.id == job.id
+            await worker._execute(claimed)
+        return worker, job.id, generation.id
+
+    async def status(generation_id):
+        async with factory() as db:
+            row = await db.get(KnowledgeGeneration, generation_id)
+            value = row.status, row.error_code
+        operation = await api("GET", f"/api/v1/operations/{operation_jobs[generation_id]}")
+        assert operation.status_code == 200, operation.text
+        if value[0] in {"failed", "cancelled"}:
+            assert operation.json()["status"] == "failed", operation.text
+        elif value[0] in {"active", "retired"}:
+            assert operation.json()["status"] == "succeeded", operation.text
+        return value
+
+    async def active_knowledge():
+        async with factory() as db, db.begin():
+            return (
+                await get_active_knowledge_settings(db, project_id=project)
+            ).active_generation_id
+
+    async def reclaim(worker, job_id):
+        async with factory() as db, db.begin():
+            await db.execute(
+                update(BackgroundJob)
+                .where(BackgroundJob.id == job_id)
+                .values(
+                    lease_until=datetime.now(UTC) - timedelta(seconds=1),
+                    available_at=datetime.now(UTC),
+                )
+            )
+        claimed = await worker._claim()
+        assert claimed and claimed.id == job_id
+        await worker._execute(claimed)
+
+    uploaded = await uploaded_document(
+        "\n\n".join(f"Knowledge paragraph {i} " + "readable content " * 60 for i in range(36))
+    )
+    source_key, first_document_id = uploaded["source_key"], uploaded["id"]
+    assert provider.calls == 0  # Extraction and estimate do not authorize a paid call.
+    original_billed = knowledge.run_billed_embedding_call
+    interrupted = False
+
+    async def stop_after_settlement(*args, **kwargs):
+        nonlocal interrupted
+        result = await original_billed(*args, **kwargs)
+        if not interrupted:
+            interrupted = True
+            raise asyncio.CancelledError()
+        return result
+
+    monkeypatch.setattr(knowledge, "run_billed_embedding_call", stop_after_settlement)
+    worker, job_id, first = await request(execute=False)
+    with pytest.raises(asyncio.CancelledError):
+        await worker._execute(await worker._claim())
+    async with factory() as db:
+        manifest = (await db.get(KnowledgeGeneration, first)).manifest
+        assert manifest["sources"][0]["version"] == 1
+        assert (
+            await db.scalar(
+                select(func.count())
+                .select_from(KnowledgeEmbeddingCache)
+                .where(
+                    KnowledgeEmbeddingCache.project_id == project,
+                    KnowledgeEmbeddingCache.status == "ready",
+                )
+            )
+            > 0
+        )
+    async with factory() as db, db.begin():
+        current = await get_active_knowledge_settings(db, project_id=project)
+        db.add(
+            ProjectKnowledgeSettings(
+                project_id=project,
+                revision=current.revision + 1,
+                embedding_model_id=current.embedding_model_id,
+                embedding_model_version=current.embedding_model_version,
+                active_generation_id=current.active_generation_id,
+                created_by=actor,
+                max_chunks=4,
+                max_chunk_chars=900,
+                token_budget=3500,
+                relevance_threshold=0.8,
+            )
+        )
+    monkeypatch.setattr(knowledge, "run_billed_embedding_call", original_billed)
+    original_upsert = index.upsert_knowledge_documents
+    indexed_interrupt = False
+
+    async def stop_after_search_receipt(**kwargs):
+        nonlocal indexed_interrupt
+        await original_upsert(**kwargs)
+        if not indexed_interrupt:
+            indexed_interrupt = True
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(index, "upsert_knowledge_documents", stop_after_search_receipt)
+    with pytest.raises(asyncio.CancelledError):
+        await reclaim(worker, job_id)
+    paid = provider.calls
+    monkeypatch.setattr(index, "upsert_knowledge_documents", original_upsert)
+    await reclaim(worker, job_id)
+    assert provider.calls == paid
+    assert await status(first) == ("active", None)
+    assert await active_knowledge() == first
+    async with factory() as db:
+        row = await db.get(KnowledgeGeneration, first)
+        assert row.manifest == manifest and row.indexed_chunks == row.total_chunks
+        current = await get_active_knowledge_settings(db, project_id=project)
+        assert (current.max_chunks, current.max_chunk_chars, current.token_budget) == (4, 900, 3500)
+        used = await db.scalar(
+            select(func.count())
+            .select_from(UsageRecord)
+            .where(
+                UsageRecord.project_id == project,
+                UsageRecord.idempotency_key.startswith("knowledge-reindex:"),
+            )
+        )
+        assert used == len(manifest["embedding_batches"])
+    _, _, reused = await request(budget="0")
+    assert await status(reused) == ("active", None) and provider.calls == paid
+
+    original_write = index.upsert_knowledge_documents
+
+    async def unavailable_search(**kwargs):
+        raise RuntimeError("Injected terminal knowledge transport failure")
+
+    monkeypatch.setattr(index, "upsert_knowledge_documents", unavailable_search)
+    failed_worker, failed_job, terminal = await request(budget="0", execute=False)
+    async with factory() as db, db.begin():
+        row = await db.get(BackgroundJob, failed_job)
+        row.max_attempts = 1
+    await failed_worker._execute(await failed_worker._claim())
+    assert await status(terminal) == ("failed", "knowledge_indexing_attempts_exhausted")
+    assert await active_knowledge() == reused and provider.calls == paid
+    monkeypatch.setattr(index, "upsert_knowledge_documents", original_write)
+
+    original_fingerprint = index.knowledge_fingerprint
+
+    async def archive_after_verification(**kwargs):
+        result = await original_fingerprint(**kwargs)
+        async with factory() as db, db.begin():
+            await db.execute(
+                update(KbDocument).where(KbDocument.project_id == project).values(status="archived")
+            )
+        return result
+
+    monkeypatch.setattr(index, "knowledge_fingerprint", archive_after_verification)
+    _, _, late_archive = await request(budget="0")
+    assert (await status(late_archive))[0] == "failed" and await active_knowledge() == reused
+    monkeypatch.setattr(index, "knowledge_fingerprint", original_fingerprint)
+    async with factory() as db, db.begin():
+        await db.execute(
+            update(KbDocument).where(KbDocument.project_id == project).values(status="active")
+        )
+
+    async def wrong_fingerprint(**kwargs):
+        count, checksum = await original_fingerprint(**kwargs)
+        return count + 1, checksum
+
+    monkeypatch.setattr(index, "knowledge_fingerprint", wrong_fingerprint)
+    _, _, incomplete = await request(budget="0")
+    assert await status(incomplete) == ("failed", "index_completeness_mismatch")
+    assert await active_knowledge() == reused and provider.calls == paid
+    monkeypatch.setattr(index, "knowledge_fingerprint", original_fingerprint)
+
+    await source(2, "Unique source version two with enough text for a fresh embedding.")
+
+    async def replace_during_embedding():
+        await source(3, "Concurrent replacement version three.")
+
+    provider.on_embed = replace_during_embedding
+    _, _, stale = await request()
+    assert await status(stale) == ("failed", "knowledge_source_changed")
+    assert await active_knowledge() == reused
+
+    async def archive_during_embedding():
+        async with factory() as db, db.begin():
+            await db.execute(
+                update(KbDocument).where(KbDocument.project_id == project).values(status="archived")
+            )
+
+    provider.on_embed = archive_during_embedding
+    _, _, archived = await request()
+    assert await status(archived) == ("failed", "knowledge_source_changed")
+    assert await active_knowledge() == reused
+
+    await source(4, "Cancellation source text four.")
+    _, _, cancelled = await request(execute=False)
+
+    async def cancel_during_embedding():
+        async with factory() as db, db.begin():
+            row = await db.get(KnowledgeGeneration, cancelled)
+            row.cancel_requested = True
+
+    provider.on_embed = cancel_during_embedding
+    cancel_worker = Worker(
+        queue="knowledge_reindex",
+        settings=cfg,
+        session_factory=factory,
+        handlers=handlers,
+        worker_id="knowledge-cancel",
+    )
+    await cancel_worker._execute(await cancel_worker._claim())
+    assert (await status(cancelled))[0] == "cancelled" and await active_knowledge() == reused
+
+    await source(5, "Budget constrained new source five.")
+    paid = provider.calls
+    _, _, limited = await request(budget="0")
+    assert await status(limited) == ("failed", "knowledge_budget_exceeded")
+    assert provider.calls == paid
+
+    provider.ambiguous = True
+    _, _, ambiguous = await request()
+    paid = provider.calls
+    assert await status(ambiguous) == ("failed", "embedding_outcome_unknown")
+    _, _, duplicate = await request()
+    assert await status(duplicate) == ("failed", "embedding_outcome_unknown")
+    assert provider.calls == paid and await active_knowledge() == reused
+    async with factory() as db:
+        assert (
+            await db.scalar(
+                select(CatalogGeneration.id).where(
+                    CatalogGeneration.project_id == project, CatalogGeneration.status == "active"
+                )
+            )
+            == original_catalog
+        )
+    print("PASS: knowledge snapshots, resume, receipts, cache, sources, cancel, budget, ambiguity")

@@ -435,7 +435,11 @@ def test_shared_agent_embedding_settings(tmp_path):
                     assert "embedding_model_id" not in draft.config.get("model_settings", {})
 
                 kb_headers = {"If-Match": '"3"', "Idempotency-Key": "kb-rebuild"}
-                kb = await client.post(base + "/knowledge/reindex", headers=kb_headers)
+                kb = await client.post(
+                    base + "/knowledge/reindex",
+                    headers=kb_headers,
+                    json=await _knowledge_confirmation(factory, base + "/knowledge/reindex"),
+                )
                 assert kb.status_code == 202, kb.text
                 cat_headers = {"If-Match": '"3"', "Idempotency-Key": "catalog-rebuild"}
                 cat = await client.post(base + "/catalog/reindex", json={}, headers=cat_headers)
@@ -444,9 +448,13 @@ def test_shared_agent_embedding_settings(tmp_path):
                 assert (
                     await client.post(base + "/catalog/reindex", json={}, headers=cat_headers)
                 ).json()["id"] == cat.json()["id"]
-                assert (await client.post(base + "/knowledge/reindex", headers=kb_headers)).json()[
-                    "id"
-                ] == kb.json()["id"]
+                assert (
+                    await client.post(
+                        base + "/knowledge/reindex",
+                        headers=kb_headers,
+                        json=await _knowledge_confirmation(factory, base + "/knowledge/reindex"),
+                    )
+                ).json()["id"] == kb.json()["id"]
                 cat_path = base + "/catalog/generations/" + cat.json()["id"]
                 assert (await client.get(cat_path)).status_code == 200
                 assert (await client.get(cat_path.replace(project, other))).status_code == 404
@@ -491,6 +499,7 @@ def test_shared_agent_embedding_settings(tmp_path):
                 next_kb = await client.post(
                     base + "/knowledge/reindex",
                     headers=kb_headers | {"Idempotency-Key": "kb-version-fence"},
+                    json=await _knowledge_confirmation(factory, base + "/knowledge/reindex"),
                 )
                 assert next_kb.status_code == 202, next_kb.text
                 next_id = next_kb.json()["id"]
@@ -586,3 +595,14 @@ def test_shared_agent_embedding_settings(tmp_path):
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+async def _knowledge_confirmation(factory, path):
+    from ai_seller_core.persistence.knowledge_service import knowledge_source_revision
+
+    project_id = str(path).split("/projects/", 1)[1].split("/", 1)[0]
+    async with factory() as session:
+        return {
+            "maximum_cost": "100",
+            "source_revision": await knowledge_source_revision(session, project_id),
+        }

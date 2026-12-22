@@ -312,6 +312,7 @@ async def _delete_project_rows(session: AsyncSession, project_id: str) -> None:
         "catalog_index_operations",
         "knowledge_index_operations",
         "catalog_embedding_cache",
+        "knowledge_embedding_cache",
         "lead_items",
         "leads",
         "chat_messages",

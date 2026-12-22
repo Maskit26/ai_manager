@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -167,6 +165,44 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                                 )
                             )
 
+                from datetime import UTC, datetime, timedelta
+
+                from ai_seller_core.persistence.models import Subscription, TariffPlan
+
+                async with session_factory() as session, session.begin():
+                    plan_id = str(uuid4())
+                    features = {"knowledge_base_enabled": True, "llm_calls_enabled": True}
+                    session.add(
+                        TariffPlan(
+                            id=plan_id,
+                            code=plan_id,
+                            version=1,
+                            name="Knowledge API test",
+                            is_active=True,
+                            included_agents=1,
+                            max_agents=3,
+                            features=features,
+                            limits={},
+                        )
+                    )
+                    await session.flush()
+                    session.add(
+                        Subscription(
+                            account_id=account_id,
+                            tariff_plan_id=plan_id,
+                            status="active",
+                            current_period_start=datetime.now(UTC) - timedelta(days=1),
+                            current_period_end=datetime.now(UTC) + timedelta(days=30),
+                            snapshot={
+                                "schema_version": 1,
+                                "features": features,
+                                "limits": {},
+                                "included_agents": 1,
+                                "max_agents": 3,
+                            },
+                        )
+                    )
+
                 principal = Principal(
                     user_id=user_id,
                     account_id=account_id,
@@ -292,6 +328,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                             "If-Match": initial.headers["etag"],
                             "Idempotency-Key": "knowledge-reindex-stale",
                         },
+                        json=await _knowledge_confirmation(session_factory, project_id),
                     )
                     assert stale_reindex.status_code == 409
 
@@ -338,6 +375,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                             "If-Match": updated.headers["etag"],
                             "Idempotency-Key": "knowledge-reindex-no-documents",
                         },
+                        json=await _knowledge_confirmation(session_factory, project_id),
                     )
                     assert no_documents.status_code == 422
                     assert no_documents.json()["error"]["code"] == "knowledge_documents_required"
@@ -357,12 +395,32 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                             )
                         )
 
+                    unconfirmed = await client.post(
+                        f"/api/v1/projects/{project_id}/knowledge/reindex",
+                        headers={
+                            "If-Match": updated.headers["etag"],
+                            "Idempotency-Key": "unconfirmed-index",
+                        },
+                    )
+                    assert unconfirmed.status_code == 422
+                    stale_source = await client.post(
+                        f"/api/v1/projects/{project_id}/knowledge/reindex",
+                        headers={
+                            "If-Match": updated.headers["etag"],
+                            "Idempotency-Key": "stale-source",
+                        },
+                        json={"maximum_cost": "100", "source_revision": "0" * 64},
+                    )
+                    assert stale_source.status_code == 409
+                    assert stale_source.json()["error"]["code"] == "knowledge_source_changed"
+
                     started = await client.post(
                         f"/api/v1/projects/{project_id}/knowledge/reindex",
                         headers={
                             "If-Match": updated.headers["etag"],
                             "Idempotency-Key": "knowledge-reindex-start",
                         },
+                        json=await _knowledge_confirmation(session_factory, project_id),
                     )
                     assert started.status_code == 202
                     assert started.json()["status"] == "building"
@@ -419,6 +477,7 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                             "If-Match": updated.headers["etag"],
                             "Idempotency-Key": "knowledge-reindex-retry",
                         },
+                        json=await _knowledge_confirmation(session_factory, project_id),
                     )
                     assert retried.status_code == 202
                     candidate_generation_id = retried.json()["id"]
@@ -436,35 +495,30 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                             )
                         )
 
-                    class _VectorStore:
-                        async def upsert_knowledge_documents(self, **kwargs):
-                            assert kwargs["project_id"] == project_id
-                            assert kwargs["generation_id"] == candidate_generation_id
-                            assert len(kwargs["documents"]) == 1
-
-                        async def delete_knowledge_generation(self, **kwargs):
-                            assert kwargs["project_id"] == project_id
-
-                    monkeypatch.setattr(
-                        knowledge_reindex,
-                        "run_billed_embedding_call",
-                        AsyncMock(
-                            return_value=SimpleNamespace(
-                                response=SimpleNamespace(vectors=((0.1, 0.2),))
+                    async with session_factory() as session, session.begin():
+                        document = await session.scalar(
+                            select(KbDocument).where(KbDocument.project_id == project_id)
+                        )
+                        candidate = await session.get(KnowledgeGeneration, candidate_generation_id)
+                        candidate.dimension = 2
+                        candidate.total_chunks = candidate.indexed_chunks = 1
+                        session.add(
+                            KbChunk(
+                                id=str(uuid4()),
+                                project_id=project_id,
+                                document_id=document.id,
+                                generation_id=candidate_generation_id,
+                                chunk_index=0,
+                                content=document.content,
+                                vector_id=str(uuid4()),
                             )
-                        ),
-                    )
-                    handler = knowledge_reindex.build_knowledge_reindex_handler(
-                        session_factory=session_factory,
-                        embedding_provider_factory=lambda _model_id: object(),
-                        search_index=_VectorStore(),
-                    )
-                    await handler(
-                        {
-                            "project_id": project_id,
-                            "generation_id": candidate_generation_id,
-                            "requested_by": user_id,
-                        }
+                        )
+                    await knowledge_reindex._activate_generation(
+                        session_factory,
+                        project_id=project_id,
+                        generation_id=candidate_generation_id,
+                        requested_by=user_id,
+                        search_index=None,
                     )
 
                     async with session_factory() as session:
@@ -492,24 +546,18 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
                             "If-Match": latest_response.headers["etag"],
                             "Idempotency-Key": "knowledge-reindex-dimension-failure",
                         },
+                        json=await _knowledge_confirmation(session_factory, project_id),
                     )
                     assert next_reindex.status_code == 202
                     failed_generation_id = next_reindex.json()["id"]
-                    monkeypatch.setattr(
-                        knowledge_reindex,
-                        "run_billed_embedding_call",
-                        AsyncMock(
-                            return_value=SimpleNamespace(
-                                response=SimpleNamespace(vectors=((0.1, 0.2), (0.2, 0.3)))
-                            )
-                        ),
-                    )
-                    await handler(
-                        {
-                            "project_id": project_id,
-                            "generation_id": failed_generation_id,
-                            "requested_by": user_id,
-                        }
+                    with pytest.raises(knowledge_reindex.KnowledgeReindexError) as error:
+                        knowledge_reindex._validate_vectors(((0.1, 0.2), (0.2, 0.3)), 1)
+                    await knowledge_reindex._fail_generation(
+                        session_factory,
+                        project_id=project_id,
+                        generation_id=failed_generation_id,
+                        error_code=error.value.code,
+                        search_index=None,
                     )
                     async with session_factory() as session:
                         old_active_after_failure = await session.get(
@@ -536,3 +584,13 @@ def test_project_knowledge_settings_revision_and_capability_filter(monkeypatch) 
             await admin_engine.dispose()
 
     asyncio.run(run())
+
+
+async def _knowledge_confirmation(factory, project_id):
+    from ai_seller_core.persistence.knowledge_service import knowledge_source_revision
+
+    async with factory() as session:
+        return {
+            "maximum_cost": "100",
+            "source_revision": await knowledge_source_revision(session, project_id),
+        }

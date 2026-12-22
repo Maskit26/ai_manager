@@ -1,38 +1,43 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
-from ai_seller_core.dialog.provider_errors import LLMProviderCallError
+from ai_seller_core.dialog.provider_errors import LLMProviderAmbiguousError, LLMProviderCallError
 from ai_seller_core.dialog.provider_service import run_billed_embedding_call
 from ai_seller_core.jobs.context import job_execution, require_job_lease
-from ai_seller_core.knowledge.chunking import prepare_chunks
 from ai_seller_core.knowledge.readers import ExtractionError, extract_document
 from ai_seller_core.persistence.billing_models import LlmModel
+from ai_seller_core.persistence.billing_service import ReservationAlreadyClaimedError
 from ai_seller_core.persistence.catalog_models import (
     KbChunk,
     KbDocument,
+    KnowledgeEmbeddingCache,
     KnowledgeGeneration,
     ProjectKnowledgeSettings,
 )
 from ai_seller_core.persistence.knowledge_service import (
     get_active_knowledge_settings,
     knowledge_chunk_budget,
+    knowledge_prepared_chunks,
+    knowledge_snapshot_documents,
+    knowledge_source_revision,
     mark_document_failed,
 )
+from ai_seller_core.persistence.llm_handoff_service import LLMOperationAlreadyCompletedError
 from ai_seller_core.persistence.models import AuditLog, Project
 from ai_seller_core.persistence.search_index import (
     ProjectSearchIndex,
     SearchIndexCleanupError,
-    SearchIndexOperationError,
 )
 from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
@@ -45,329 +50,476 @@ class KnowledgeReindexError(RuntimeError):
         self.code = code
 
 
-def build_knowledge_reindex_handler(
-    *,
-    session_factory: async_sessionmaker[AsyncSession],
-    embedding_provider_factory: Callable[[str], EmbeddingProvider] | None,
-    search_index: ProjectSearchIndex | None,
-) -> Callable[[dict[str, Any]], Any]:
-    async def handle(payload: dict[str, Any]) -> None:
-        project_id = str(payload["project_id"])
-        generation_id = str(payload["generation_id"])
+def _knowledge_digest(value):
+    return hashlib.sha256(
+        json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode()
+    ).hexdigest()
+
+
+def _knowledge_cache_key(generation, content_hash):
+    return _knowledge_digest(
+        [generation.model_id, generation.model_version, generation.dimension, 1, content_hash]
+    )
+
+
+async def _locked_knowledge_generation(session, project_id, generation_id):
+    from ai_seller_core.persistence.entitlements_service import check_access
+
+    project = await session.scalar(
+        select(Project).where(Project.id == project_id).with_for_update()
+    )
+    if project is None or project.status != "active":
+        raise KnowledgeReindexError("project_not_active")
+    context = job_execution.get()
+    if context is None:
+        raise RuntimeError("Knowledge reindex requires a trusted job lease")
+    job = await require_job_lease(session, project_id=project_id, context=context)
+    if job.kind != "reindex_knowledge" or job.payload.get("generation_id") != generation_id:
+        raise RuntimeError("Knowledge generation does not belong to this job")
+    generation = await session.scalar(
+        select(KnowledgeGeneration)
+        .where(
+            KnowledgeGeneration.project_id == project_id,
+            KnowledgeGeneration.id == generation_id,
+        )
+        .with_for_update()
+    )
+    if generation is None or generation.status != "building":
+        raise KnowledgeReindexError("knowledge_generation_not_building")
+    if generation.cancel_requested:
+        raise KnowledgeReindexError("knowledge_generation_cancelled")
+    current = await get_active_knowledge_settings(session, project_id=project_id)
+    if (
+        current is None
+        or current.embedding_model_id != generation.model_id
+        or current.embedding_model_version != generation.model_version
+    ):
+        raise KnowledgeReindexError("project_model_changed")
+    if generation.maximum_cost is None or not generation.manifest:
+        raise KnowledgeReindexError("knowledge_budget_confirmation_required")
+    if (
+        await knowledge_source_revision(session, project_id)
+        != generation.manifest["approved_source_revision"]
+    ):
+        raise KnowledgeReindexError("knowledge_source_changed")
+    await check_access(
+        session, account_id=project.account_id, project_id=project_id, action="knowledge_base"
+    )
+    return generation
+
+
+async def _freeze_knowledge_snapshot(session, generation, model):
+    if "chunk_ids" in generation.manifest:
+        return
+    if generation.indexed_chunks:
+        raise KnowledgeReindexError("knowledge_snapshot_required")
+    documents = await knowledge_snapshot_documents(session, generation.project_id)
+    chunk_ids, sources, missing = [], [], {}
+    for document in documents:
+        document_chunks = []
+        prepared = await knowledge_prepared_chunks(session, document, model)
+        sources.append(
+            {
+                "document_id": document.id,
+                "checksum": document.checksum_sha256,
+                "version": document.version,
+                "content_hash": _knowledge_digest(document.content),
+            }
+        )
+        for index, item in enumerate(prepared):
+            chunk_id = str(
+                uuid5(
+                    NAMESPACE_URL,
+                    f"knowledge:{generation.project_id}:{generation.id}:{document.id}:{index}",
+                )
+            )
+            chunk = KbChunk(
+                id=chunk_id,
+                project_id=generation.project_id,
+                document_id=document.id,
+                generation_id=generation.id,
+                chunk_index=index,
+                content=item["content"],
+                content_hash=item["content_hash"],
+                source_metadata=item["source_metadata"],
+                vector_id=chunk_id,
+            )
+            document_chunks.append(chunk)
+            chunk_ids.append(chunk.id)
+            missing.setdefault(
+                _knowledge_cache_key(generation, chunk.content_hash),
+                {"id": chunk.id, "content_hash": chunk.content_hash},
+            )
+        session.add_all(document_chunks)
+        await session.flush()
+        for chunk in document_chunks:
+            session.expunge(chunk)
+    if not chunk_ids:
+        raise KnowledgeReindexError("knowledge_documents_required")
+    cache = (
+        await session.execute(
+            select(KnowledgeEmbeddingCache.cache_key, KnowledgeEmbeddingCache.status).where(
+                KnowledgeEmbeddingCache.project_id == generation.project_id,
+                KnowledgeEmbeddingCache.cache_key.in_(missing),
+            )
+        )
+    ).all()
+    for row in cache:
+        if row.status == "ready":
+            missing.pop(row.cache_key, None)
+        elif row.status == "calling":
+            raise KnowledgeReindexError("embedding_outcome_unknown")
+        elif row.status == "invalid":
+            raise KnowledgeReindexError("embedding_result_invalid")
+    for key, chunk in missing.items():
+        await session.execute(
+            insert(KnowledgeEmbeddingCache)
+            .values(
+                id=str(uuid5(NAMESPACE_URL, f"knowledge-cache:{generation.project_id}:{key}")),
+                project_id=generation.project_id,
+                cache_key=key,
+                content_hash=chunk["content_hash"],
+                model_id=generation.model_id,
+                model_version=generation.model_version,
+                dimension=generation.dimension,
+                text_preparation_version=1,
+                status="pending",
+                operation_id="",
+                vector=None,
+            )
+            .on_conflict_do_nothing(index_elements=["project_id", "cache_key"])
+        )
+    keys = list(missing)
+    generation.manifest = {
+        **generation.manifest,
+        "sources": sources,
+        "chunk_ids": chunk_ids,
+        "embedding_batches": [
+            {
+                "operation_id": f"knowledge-reindex:{generation.id}:embedding:{i // 32}",
+                "keys": keys[i : i + 32],
+                "chunk_ids": [missing[key]["id"] for key in keys[i : i + 32]],
+            }
+            for i in range(0, len(keys), 32)
+        ],
+        "index_batches": [chunk_ids[i : i + 32] for i in range(0, len(chunk_ids), 32)],
+    }
+    generation.total_chunks = len(chunk_ids)
+    await session.flush()
+
+
+async def _knowledge_cache(session, project_id, keys):
+    rows = (
+        await session.scalars(
+            select(KnowledgeEmbeddingCache).where(
+                KnowledgeEmbeddingCache.project_id == project_id,
+                KnowledgeEmbeddingCache.cache_key.in_(keys),
+            )
+        )
+    ).all()
+    return {
+        row.cache_key: {
+            "status": row.status,
+            "vector": row.vector,
+            "operation_id": row.operation_id,
+        }
+        for row in rows
+    }
+
+
+def build_knowledge_reindex_handler(*, session_factory, embedding_provider_factory, search_index):
+    async def handle(payload):
+        project_id, generation_id = str(payload["project_id"]), str(payload["generation_id"])
         requested_by = str(payload["requested_by"])
-
-        if search_index is None:
-            await _fail_generation(
-                session_factory,
-                project_id=project_id,
-                generation_id=generation_id,
-                error_code="search_index_unavailable",
-                search_index=None,
+        try:
+            if search_index is None:
+                raise KnowledgeReindexError("search_index_unavailable")
+            async with session_factory() as session, session.begin():
+                generation = await _locked_knowledge_generation(session, project_id, generation_id)
+                model_id, model_version = generation.model_id, generation.model_version
+            await search_index.check()
+            dimension = await search_index.require_embedding_space(
+                model_id=model_id, model_version=model_version
             )
-            return
-        if embedding_provider_factory is None:
-            await _fail_generation(
-                session_factory,
-                project_id=project_id,
-                generation_id=generation_id,
-                error_code="embedding_provider_unavailable",
-                search_index=search_index,
-            )
-            return
-
-        async with session_factory() as session:
-            async with session.begin():
-                if (
-                    await session.scalar(
-                        select(Project.status)
-                        .where(Project.id == project_id)
-                        .with_for_update(key_share=True)
-                    )
-                    != "active"
-                ):
-                    return
-                generation = await session.scalar(
-                    select(KnowledgeGeneration)
-                    .where(
-                        KnowledgeGeneration.project_id == project_id,
-                        KnowledgeGeneration.id == generation_id,
-                    )
-                    .with_for_update()
-                )
-                if generation is None or generation.status != "building":
-                    return
-
-                settings = await session.scalar(
-                    select(ProjectKnowledgeSettings)
-                    .where(ProjectKnowledgeSettings.project_id == project_id)
-                    .order_by(ProjectKnowledgeSettings.revision.desc())
-                    .limit(1)
-                )
-                if (
-                    settings is None
-                    or settings.embedding_model_id != generation.model_id
-                    or settings.embedding_model_version != generation.model_version
-                ):
-                    generation.status = "failed"
-                    generation.error_code = "project_model_changed"
-                    generation.completed_at = datetime.now(UTC)
-                    return
-
+            async with session_factory() as session, session.begin():
+                generation = await _locked_knowledge_generation(session, project_id, generation_id)
+                if generation.dimension is not None and generation.dimension != dimension:
+                    raise KnowledgeReindexError("embedding_dimension_changed")
+                generation.dimension = dimension
                 model = await session.scalar(
                     select(LlmModel).where(
-                        LlmModel.model_id == generation.model_id,
-                        LlmModel.version == generation.model_version,
-                        LlmModel.is_active.is_(True),
+                        LlmModel.model_id == model_id,
+                        LlmModel.version == model_version,
                     )
                 )
                 if model is None or model.capabilities.get("embeddings") is not True:
-                    generation.status = "failed"
-                    generation.error_code = "embedding_model_unavailable"
-                    generation.completed_at = datetime.now(UTC)
-                    return
+                    raise KnowledgeReindexError("embedding_model_unavailable")
+                await _freeze_knowledge_snapshot(session, generation, model)
+                manifest = generation.manifest
+                rows = (
+                    await session.execute(
+                        select(
+                            KbChunk.id,
+                            KbChunk.document_id,
+                            KbChunk.chunk_index,
+                            KbChunk.content,
+                            KbChunk.content_hash,
+                        ).where(
+                            KbChunk.project_id == project_id,
+                            KbChunk.generation_id == generation_id,
+                        )
+                    )
+                ).all()
+                chunks = {
+                    row.id: {
+                        "id": row.id,
+                        "document_id": row.document_id,
+                        "chunk_index": row.chunk_index,
+                        "content": row.content,
+                        "content_hash": row.content_hash,
+                        "key": _knowledge_cache_key(generation, row.content_hash),
+                    }
+                    for row in rows
+                }
+                if set(chunks) != set(manifest["chunk_ids"]):
+                    raise KnowledgeReindexError("knowledge_snapshot_changed")
+                for chunk in chunks.values():
+                    if (
+                        hashlib.sha256(chunk["content"].encode()).hexdigest()
+                        != chunk["content_hash"]
+                    ):
+                        raise KnowledgeReindexError("knowledge_snapshot_changed")
+            provider = None
+            for batch in manifest["embedding_batches"]:
+                keys, operation_id = batch["keys"], batch["operation_id"]
+                async with session_factory() as session:
+                    cache = await _knowledge_cache(session, project_id, keys)
+                if len(cache) == len(keys) and all(cache[key]["status"] == "ready" for key in keys):
+                    continue
+                if any(row["status"] == "invalid" for row in cache.values()):
+                    raise KnowledgeReindexError("embedding_result_invalid")
+                if provider is None:
+                    if embedding_provider_factory is None:
+                        raise KnowledgeReindexError("embedding_provider_unavailable")
+                    provider = embedding_provider_factory(model_id)
 
-                documents = list(
-                    (
-                        await session.scalars(
-                            select(KbDocument)
+                async def guard(session, keys=tuple(keys), operation_id=operation_id):
+                    await _locked_knowledge_generation(session, project_id, generation_id)
+                    for key in sorted(keys):
+                        row = await session.scalar(
+                            select(KnowledgeEmbeddingCache)
                             .where(
-                                KbDocument.project_id == project_id,
-                                KbDocument.status == "active",
-                                KbDocument.content.is_not(None),
+                                KnowledgeEmbeddingCache.project_id == project_id,
+                                KnowledgeEmbeddingCache.cache_key == key,
                             )
-                            .order_by(KbDocument.id)
+                            .with_for_update()
                         )
-                    ).all()
-                )
-                latest = {}
-                for document in documents:
-                    previous = latest.get(document.source_key)
-                    if previous is None or document.version > previous.version:
-                        latest[document.source_key] = document
-                try:
-                    chunks, chunk_meta = [], {}
-                    for document in sorted(latest.values(), key=lambda row: row.id):
-                        prepared = prepare_chunks(
-                            document.content or "",
-                            document.source_metadata.get("_extraction_spans", []),
-                            max_tokens=knowledge_chunk_budget(model),
+                        if row is None or row.status not in {"pending", "calling"}:
+                            raise KnowledgeReindexError("embedding_batch_changed")
+                        if row.status == "calling" and row.operation_id != operation_id:
+                            raise KnowledgeReindexError("embedding_outcome_unknown")
+                        row.status, row.operation_id = "calling", operation_id
+
+                async def budget_guard(session, maximum_cost, operation_id=operation_id):
+                    generation = await session.scalar(
+                        select(KnowledgeGeneration)
+                        .where(
+                            KnowledgeGeneration.project_id == project_id,
+                            KnowledgeGeneration.id == generation_id,
                         )
-                        for index, item in enumerate(prepared):
-                            chunks.append((document.id, index, item["content"]))
-                            chunk_meta[(document.id, index)] = item
-                except ValueError:
-                    generation.status = "failed"
-                    generation.error_code = "knowledge_chunk_limit_invalid"
-                    generation.completed_at = datetime.now(UTC)
-                    return
-                if not chunks:
-                    generation.status = "failed"
-                    generation.error_code = "knowledge_documents_required"
-                    generation.completed_at = datetime.now(UTC)
-                    return
+                        .with_for_update()
+                    )
+                    reservations = dict(generation.cost_reservations)
+                    if operation_id not in reservations:
+                        if (
+                            sum((Decimal(v) for v in reservations.values()), Decimal(0))
+                            + maximum_cost
+                            > generation.maximum_cost
+                        ):
+                            raise KnowledgeReindexError("knowledge_budget_exceeded")
+                        reservations[operation_id] = str(maximum_cost)
+                        generation.cost_reservations = reservations
 
-                generation.total_chunks = len(chunks)
-                indexed_chunks = generation.indexed_chunks
-                model_id = generation.model_id
-                model_version = generation.model_version
-                dimension = generation.dimension
-                if generation.cancel_requested:
-                    should_cancel = True
-                else:
-                    should_cancel = False
+                async def persist(session, response, keys=tuple(keys), operation_id=operation_id):
+                    vectors = response.vectors
+                    try:
+                        valid = _validate_vectors(vectors, len(keys)) == dimension
+                    except KnowledgeReindexError:
+                        valid = False
+                    for index, key in sorted(enumerate(keys), key=lambda pair: pair[1]):
+                        row = await session.scalar(
+                            select(KnowledgeEmbeddingCache)
+                            .where(
+                                KnowledgeEmbeddingCache.project_id == project_id,
+                                KnowledgeEmbeddingCache.cache_key == key,
+                            )
+                            .with_for_update()
+                        )
+                        if row is None or row.operation_id != operation_id:
+                            raise RuntimeError("Knowledge paid result fence changed")
+                        row.status = "ready" if valid else "invalid"
+                        row.vector = list(vectors[index]) if valid else None
 
-        if should_cancel:
-            await _cancel_generation(
-                session_factory,
-                project_id=project_id,
-                generation_id=generation_id,
-                search_index=search_index,
-            )
-            return
+                frozen_texts = [chunks[chunk_id]["content"] for chunk_id in batch["chunk_ids"]]
 
-        # Actual Meilisearch verifies administrative space registration before any paid call.
-        require_space = getattr(search_index, "require_embedding_space", None)
-        if require_space is not None:
-            try:
-                await search_index.check()
-                configured_dimension = await require_space(
-                    model_id=model_id, model_version=model_version
-                )
-                if dimension is not None and dimension != configured_dimension:
-                    raise SearchIndexOperationError("Embedding space dimension changed")
-                dimension = configured_dimension
-            except SearchIndexOperationError:
-                await _fail_generation(
+                class SnapshotProvider:
+                    def __init__(self, delegate, expected):
+                        self.delegate = delegate
+                        self.model_id = delegate.model_id
+                        self.expected = tuple(expected)
+
+                    async def embed(self, *, texts):
+                        if tuple(texts) != self.expected:
+                            raise LLMProviderCallError("Knowledge snapshot redaction changed")
+                        return await self.delegate.embed(texts=texts)
+
+                await run_billed_embedding_call(
                     session_factory,
+                    provider=SnapshotProvider(provider, frozen_texts),
+                    account_id=None,
+                    project_id=project_id,
+                    operation_id=operation_id,
+                    model_id=model_id,
+                    price_version=None,
+                    texts=frozen_texts,
+                    before_reserve=guard,
+                    budget_guard=budget_guard,
+                    persist_response=persist,
+                )
+            expected_checksum, offset = 0, 0
+            for index, ids in enumerate(manifest["index_batches"]):
+                async with session_factory() as session, session.begin():
+                    generation = await _locked_knowledge_generation(
+                        session, project_id, generation_id
+                    )
+                    progress = generation.indexed_chunks
+                    cache = await _knowledge_cache(
+                        session, project_id, [chunks[c]["key"] for c in ids]
+                    )
+                points = []
+                for chunk_id in ids:
+                    chunk = chunks[chunk_id]
+                    result = cache.get(chunk["key"])
+                    if result is None or result["status"] != "ready":
+                        raise KnowledgeReindexError("embedding_result_unavailable")
+                    vector = result["vector"]
+                    if _validate_vectors((tuple(vector),), 1) != dimension:
+                        raise KnowledgeReindexError("embedding_dimension_changed")
+                    projection_hash = _knowledge_digest(
+                        [
+                            chunk_id,
+                            chunk["document_id"],
+                            chunk["chunk_index"],
+                            chunk["content_hash"],
+                            model_id,
+                            model_version,
+                            dimension,
+                            vector,
+                        ]
+                    )
+                    expected_checksum ^= int(_knowledge_digest([chunk_id, projection_hash]), 16)
+                    points.append(
+                        {
+                            "id": chunk_id,
+                            "vector": vector,
+                            "payload": {
+                                "project_id": project_id,
+                                "generation_id": generation_id,
+                                "document_id": chunk["document_id"],
+                                "chunk_id": chunk_id,
+                                "chunk_index": chunk["chunk_index"],
+                                "object_type": "kb_chunk",
+                                "projection_hash": projection_hash,
+                            },
+                        }
+                    )
+                offset += len(ids)
+                if progress >= offset:
+                    continue
+                await search_index.upsert_knowledge_documents(
                     project_id=project_id,
                     generation_id=generation_id,
-                    error_code="embedding_space_unavailable",
-                    search_index=search_index,
+                    model_id=model_id,
+                    model_version=model_version,
+                    documents=points,
+                    session_factory=session_factory,
+                    operation_id=f"knowledge-reindex:{generation_id}:index:{index}",
                 )
-                return
-
-        provider = embedding_provider_factory(model_id)
-        batches = [
-            chunks[index : index + _EMBEDDING_BATCH_SIZE]
-            for index in range(indexed_chunks, len(chunks), _EMBEDDING_BATCH_SIZE)
-        ]
-        for batch_index, batch in enumerate(batches, start=indexed_chunks // _EMBEDDING_BATCH_SIZE):
-            work_state = await _reindex_work_state(
+                async with session_factory() as session, session.begin():
+                    generation = await _locked_knowledge_generation(
+                        session, project_id, generation_id
+                    )
+                    generation.indexed_chunks = offset
+            actual = await search_index.knowledge_fingerprint(
+                project_id=project_id, generation_id=generation_id
+            )
+            if actual != (len(chunks), expected_checksum):
+                raise KnowledgeReindexError("index_completeness_mismatch")
+            await _activate_generation(
                 session_factory,
                 project_id=project_id,
                 generation_id=generation_id,
+                requested_by=requested_by,
+                search_index=search_index,
             )
-            if work_state == "cancel":
+        except KnowledgeReindexError as error:
+            if error.code == "knowledge_generation_not_building":
+                return
+            if error.code == "knowledge_generation_cancelled":
                 await _cancel_generation(
                     session_factory,
                     project_id=project_id,
                     generation_id=generation_id,
                     search_index=search_index,
                 )
-                return
-            if work_state == "model_changed":
+            else:
                 await _fail_generation(
                     session_factory,
                     project_id=project_id,
                     generation_id=generation_id,
-                    error_code="project_model_changed",
+                    error_code=error.code,
                     search_index=search_index,
                 )
-                return
-            if work_state != "building":
-                return
-
-            operation_id = f"knowledge-reindex:{generation_id}:{batch_index}"
-            try:
-
-                async def guard(session):
-                    if (
-                        await session.scalar(
-                            select(Project.status)
-                            .where(Project.id == project_id)
-                            .with_for_update(key_share=True)
+        except (
+            LLMProviderAmbiguousError,
+            ReservationAlreadyClaimedError,
+            LLMOperationAlreadyCompletedError,
+        ):
+            await _fail_generation(
+                session_factory,
+                project_id=project_id,
+                generation_id=generation_id,
+                error_code="embedding_outcome_unknown",
+                search_index=search_index,
+            )
+        except LLMProviderCallError:
+            # The handoff releases the reservation only for a definite provider failure.
+            # A different confirmed operation may then reuse these still-unpaid inputs.
+            async with session_factory() as session, session.begin():
+                rows = (
+                    await session.scalars(
+                        select(KnowledgeEmbeddingCache)
+                        .where(
+                            KnowledgeEmbeddingCache.project_id == project_id,
+                            KnowledgeEmbeddingCache.operation_id.startswith(
+                                f"knowledge-reindex:{generation_id}:embedding:"
+                            ),
+                            KnowledgeEmbeddingCache.status == "calling",
                         )
-                        != "active"
-                    ):
-                        raise KnowledgeReindexError("project_not_active")
-
-                billed = await run_billed_embedding_call(
-                    session_factory,
-                    provider=provider,
-                    account_id=None,
-                    project_id=project_id,
-                    operation_id=operation_id,
-                    model_id=model_id,
-                    price_version=None,
-                    texts=[content for _, _, content in batch],
-                    before_reserve=guard,
-                )
-                vectors = billed.response.vectors
-                batch_dimension = _validate_vectors(vectors, len(batch))
-                if dimension is not None and batch_dimension != dimension:
-                    raise KnowledgeReindexError("embedding_dimension_changed")
-                dimension = batch_dimension
-
-                points: list[dict[str, object]] = []
-                new_chunks: list[KbChunk] = []
-                for (document_id, chunk_index, content), vector in zip(batch, vectors, strict=True):
-                    chunk_id = str(
-                        uuid5(
-                            NAMESPACE_URL,
-                            f"knowledge:{project_id}:{generation_id}:{document_id}:{chunk_index}",
-                        )
+                        .with_for_update()
                     )
-                    vector_id = chunk_id
-                    points.append(
-                        {
-                            "id": vector_id,
-                            "vector": list(vector),
-                            "payload": {
-                                "project_id": project_id,
-                                "generation_id": generation_id,
-                                "document_id": document_id,
-                                "chunk_id": chunk_id,
-                                "chunk_index": chunk_index,
-                                "object_type": "kb_chunk",
-                            },
-                        }
-                    )
-                    new_chunks.append(
-                        KbChunk(
-                            id=chunk_id,
-                            project_id=project_id,
-                            document_id=document_id,
-                            generation_id=generation_id,
-                            chunk_index=chunk_index,
-                            content=content,
-                            content_hash=chunk_meta[(document_id, chunk_index)]["content_hash"],
-                            source_metadata=chunk_meta[(document_id, chunk_index)][
-                                "source_metadata"
-                            ],
-                            vector_id=vector_id,
-                        )
-                    )
-
-                await search_index.upsert_knowledge_documents(
-                    project_id=project_id,
-                    generation_id=generation_id,
-                    documents=points,
-                    model_id=model_id,
-                    model_version=model_version,
-                    session_factory=session_factory,
-                    operation_id=operation_id,
-                )
-                async with session_factory() as session:
-                    async with session.begin():
-                        if (
-                            await session.scalar(
-                                select(Project.status)
-                                .where(Project.id == project_id)
-                                .with_for_update(key_share=True)
-                            )
-                            != "active"
-                        ):
-                            return
-                        generation = await session.scalar(
-                            select(KnowledgeGeneration)
-                            .where(
-                                KnowledgeGeneration.project_id == project_id,
-                                KnowledgeGeneration.id == generation_id,
-                            )
-                            .with_for_update()
-                        )
-                        if generation is None or generation.status != "building":
-                            return
-                        generation.dimension = dimension
-                        generation.indexed_chunks += len(new_chunks)
-                        session.add_all(new_chunks)
-            except (
-                LLMProviderCallError,
-                KnowledgeReindexError,
-                SearchIndexOperationError,
-            ) as error:
-                await _fail_generation(
-                    session_factory,
-                    project_id=project_id,
-                    generation_id=generation_id,
-                    error_code=(
-                        error.code
-                        if isinstance(error, KnowledgeReindexError)
-                        else "embedding_call_failed"
-                        if isinstance(error, LLMProviderCallError)
-                        else "vector_upsert_failed"
-                    ),
-                    search_index=search_index,
-                )
-                return
-
-        await _activate_generation(
-            session_factory,
-            project_id=project_id,
-            generation_id=generation_id,
-            requested_by=requested_by,
-            search_index=search_index,
-        )
+                ).all()
+                for row in rows:
+                    row.status, row.operation_id = "pending", ""
+            await _fail_generation(
+                session_factory,
+                project_id=project_id,
+                generation_id=generation_id,
+                error_code="embedding_call_failed",
+                search_index=search_index,
+            )
 
     return handle
 
@@ -378,6 +530,7 @@ def _validate_vectors(vectors: tuple[tuple[float, ...], ...], expected: int) -> 
     dimension = len(vectors[0])
     if dimension <= 0 or any(
         len(vector) != dimension
+        or any(isinstance(value, bool) for value in vector)
         or not any(vector)
         or any(not math.isfinite(value) for value in vector)
         for vector in vectors
@@ -433,6 +586,9 @@ async def _fail_generation(
 ) -> None:
     async with session_factory() as session:
         async with session.begin():
+            context = job_execution.get()
+            if context is not None:
+                await require_job_lease(session, project_id=project_id, context=context)
             generation = await session.scalar(
                 select(KnowledgeGeneration)
                 .where(
@@ -483,6 +639,9 @@ async def _cancel_generation(
 ) -> None:
     async with session_factory() as session:
         async with session.begin():
+            context = job_execution.get()
+            if context is not None:
+                await require_job_lease(session, project_id=project_id, context=context)
             generation = await session.scalar(
                 select(KnowledgeGeneration)
                 .where(
@@ -543,6 +702,9 @@ async def _activate_generation(
                 != "active"
             ):
                 return
+            context = job_execution.get()
+            if context is not None:
+                await require_job_lease(session, project_id=project_id, context=context)
             generation = await session.scalar(
                 select(KnowledgeGeneration)
                 .where(
@@ -578,6 +740,9 @@ async def _activate_generation(
                 cleanup = True
             elif (
                 current is None
+                or not generation.manifest
+                or await knowledge_source_revision(session, project_id)
+                != generation.manifest["approved_source_revision"]
                 or current.embedding_model_id != generation.model_id
                 or current.embedding_model_version != generation.model_version
                 or generation.dimension is None

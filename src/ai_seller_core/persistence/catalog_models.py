@@ -549,6 +549,11 @@ class KbChunk(Base):
 
 
 class KnowledgeGeneration(Base):
+    manifest: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    maximum_cost: Mapped[Decimal | None] = mapped_column(Numeric(24, 8))
+    cost_reservations: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     search_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     search_integrity_status: Mapped[str] = mapped_column(
         String(20), default="unknown", server_default="unknown"
@@ -556,6 +561,9 @@ class KnowledgeGeneration(Base):
     search_integrity_error: Mapped[str | None] = mapped_column(String(100))
     __tablename__ = "knowledge_generations"
     __table_args__ = (
+        CheckConstraint(
+            "maximum_cost IS NULL OR maximum_cost >= 0", name="ck_knowledge_generation_budget"
+        ),
         UniqueConstraint(
             "project_id",
             "id",
@@ -602,6 +610,46 @@ class KnowledgeGeneration(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class KnowledgeEmbeddingCache(Base):
+    """Project-scoped paid results in an explicitly compatible embedding space."""
+
+    __tablename__ = "knowledge_embedding_cache"
+    __table_args__ = (
+        UniqueConstraint("project_id", "cache_key", name="uq_knowledge_embedding_cache_key"),
+        ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["model_id", "model_version"],
+            ["llm_models.model_id", "llm_models.version"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'calling', 'ready', 'invalid')",
+            name="ck_knowledge_embedding_status",
+        ),
+        CheckConstraint(
+            "dimension > 0 AND model_version > 0 AND text_preparation_version > 0",
+            name="ck_knowledge_embedding_identity",
+        ),
+        CheckConstraint(
+            "(status = 'ready') = (vector IS NOT NULL)", name="ck_knowledge_embedding_result"
+        ),
+        CheckConstraint("content_hash ~ '^[0-9a-f]{64}$'", name="ck_knowledge_embedding_hash"),
+        Index("ix_knowledge_embedding_operation", "project_id", "operation_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    cache_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    model_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    text_preparation_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    operation_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    vector: Mapped[list[float] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class ProjectKnowledgeSettings(Base):

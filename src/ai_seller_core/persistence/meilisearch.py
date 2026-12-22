@@ -442,6 +442,15 @@ class MeilisearchIndex:
                     "_vectors": {space: vector},
                 }
             )
+            if "projection_hash" in payload:
+                projection_hash = payload["projection_hash"]
+                if (
+                    not isinstance(projection_hash, str)
+                    or len(projection_hash) != 64
+                    or any(char not in "0123456789abcdef" for char in projection_hash)
+                ):
+                    raise ValueError("Invalid knowledge projection hash")
+                output[-1]["projection_hash"] = projection_hash
         if len(json.dumps(output).encode()) > MAX_BATCH_BYTES:
             raise ValueError("Serialized knowledge batch exceeds 8 MiB")
         spaces = await self._ensure_space(space, dimension)
@@ -940,6 +949,40 @@ class MeilisearchIndex:
             except SearchIndexOperationError as error:
                 raise SearchIndexCleanupError("A project search receipt is unconfirmed") from error
 
+
+    async def knowledge_fingerprint(self, *, project_id, generation_id):
+        """Verify every KB projection, independent of the ranked search window."""
+        count, checksum, offset = 0, 0, 0
+        while True:
+            data = await self._request(
+                "POST",
+                f"indexes/{self.knowledge}/documents/fetch",
+                body={
+                    "filter": _scope(project_id, generation_id, "kb_chunk"),
+                    "fields": ["chunk_id", "projection_hash"],
+                    "offset": offset,
+                    "limit": 500,
+                },
+            )
+            documents = data.get("results")
+            if not isinstance(documents, list):
+                raise SearchIndexOperationError("Invalid knowledge verification response")
+            for document in documents:
+                if not isinstance(document.get("chunk_id"), str) or not isinstance(
+                    document.get("projection_hash"), str
+                ):
+                    raise SearchIndexOperationError("Incomplete knowledge verification response")
+                encoded = json.dumps(
+                    [document["chunk_id"], document["projection_hash"]],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode()
+                checksum ^= int(hashlib.sha256(encoded).hexdigest(), 16)
+                count += 1
+            offset += len(documents)
+            if len(documents) < 500:
+                return count, checksum
 
     async def scoped_document_count(self, *, project_id, generation_id, knowledge=False):
         index = self.knowledge if knowledge else self.products

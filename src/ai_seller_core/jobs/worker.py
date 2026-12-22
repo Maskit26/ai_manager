@@ -262,6 +262,22 @@ class Worker:
                         operation_id=job.id,
                         code="knowledge_document_processing_failed",
                     )
+                if job.kind == "reindex_knowledge":
+                    from ai_seller_core.persistence.catalog_models import KnowledgeGeneration
+
+                    generation = await session.scalar(
+                        select(KnowledgeGeneration)
+                        .where(
+                            KnowledgeGeneration.project_id == job.project_id,
+                            KnowledgeGeneration.id == job.payload.get("generation_id"),
+                            KnowledgeGeneration.status == "building",
+                        )
+                        .with_for_update()
+                    )
+                    if generation is not None:
+                        generation.status = "cancelled" if generation.cancel_requested else "failed"
+                        generation.error_code = "knowledge_indexing_attempts_exhausted"
+                        generation.completed_at = now
                 if job.kind in {"catalog_sync_revision", "reindex_catalog"}:
                     from ai_seller_core.jobs.catalog_indexing import import_status, schedule_catchup
                     from ai_seller_core.persistence.catalog_pipeline_models import CatalogGeneration

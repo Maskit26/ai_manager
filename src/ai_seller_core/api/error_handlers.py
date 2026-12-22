@@ -404,6 +404,30 @@ async def handle_knowledge_documents_required_error(
 
 
 def register_exception_handlers(app: FastAPI) -> None:
+    from ai_seller_core.persistence.knowledge_service import (
+        KnowledgeDocumentsProcessingError,
+        KnowledgeSourceChangedError,
+    )
+
+    async def handle_knowledge_source_changed(request: Request, exc: KnowledgeSourceChangedError):
+        return _error_response(
+            request,
+            status_code=409,
+            code="knowledge_source_changed",
+            message="Knowledge documents changed; request a new estimate",
+        )
+
+    app.add_exception_handler(KnowledgeSourceChangedError, handle_knowledge_source_changed)
+
+    async def handle_knowledge_processing(request: Request, exc: KnowledgeDocumentsProcessingError):
+        return _error_response(
+            request,
+            status_code=409,
+            code="knowledge_documents_processing",
+            message="Wait for document extraction before requesting an indexing estimate",
+        )
+
+    app.add_exception_handler(KnowledgeDocumentsProcessingError, handle_knowledge_processing)
     app.add_exception_handler(CatalogUploadError, handle_catalog_upload_error)
     app.add_exception_handler(StarletteHTTPException, handle_http_error)
     app.add_exception_handler(AgentTestChatApiError, handle_agent_test_chat_error)

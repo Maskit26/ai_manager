@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -19,7 +20,6 @@ from ai_seller_core.api.dependencies import (
 )
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.jobs.repository import enqueue_job
-from ai_seller_core.knowledge.chunking import split_knowledge_text
 from ai_seller_core.persistence import knowledge_service as service
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
 from ai_seller_core.persistence.authorization_service import require_project_access
@@ -360,6 +360,12 @@ def _reindex_read(
     )
 
 
+class KnowledgeReindexRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    maximum_cost: Decimal = Field(ge=0, max_digits=24, decimal_places=8)
+    source_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 @router.post(
     "/projects/{project_id}/knowledge/reindex",
     response_model=KnowledgeReindexRead,
@@ -373,6 +379,7 @@ def _reindex_read(
 )
 async def start_knowledge_reindex(
     project_id: UUID,
+    body: KnowledgeReindexRequest,
     response: Response,
     principal: ProjectManager,
     session: DatabaseSession,
@@ -387,12 +394,18 @@ async def start_knowledge_reindex(
                 session, principal, project_id_text, permission=ProjectPermission.MANAGE
             )
             project = await session.scalar(
-                select(Project).where(Project.id == project_id_text).with_for_update(key_share=True)
+                select(Project).where(Project.id == project_id_text).with_for_update()
             )
             if project.status != "active":
                 raise HTTPException(409, detail={"code": "project_not_active"})
 
             async def _create_generation():
+                await service.check_access(
+                    session,
+                    account_id=project.account_id,
+                    action="knowledge_base",
+                    project_id=project_id_text,
+                )
                 current = await get_active_knowledge_settings(session, project_id=project_id_text)
                 revision = current.revision if current else 0
                 if revision != expected_revision:
@@ -402,6 +415,11 @@ async def start_knowledge_reindex(
                 model = await require_embedding_model(
                     session, current.embedding_model_id, current.embedding_model_version
                 )
+                if (
+                    await service.knowledge_source_revision(session, project_id_text)
+                    != body.source_revision
+                ):
+                    raise service.KnowledgeSourceChangedError()
                 if await session.scalar(
                     select(KnowledgeGeneration.id)
                     .where(
@@ -414,18 +432,13 @@ async def start_knowledge_reindex(
                     raise HTTPException(
                         409, detail={"code": "knowledge_generation_already_building"}
                     )
-                contents = await session.stream_scalars(
-                    select(KbDocument.content)
-                    .where(
-                        KbDocument.project_id == project_id_text,
-                        KbDocument.status == "active",
-                        KbDocument.content.is_not(None),
-                    )
-                    .execution_options(yield_per=100)
+                quote = await estimate_embedding_rebuild(
+                    session,
+                    project_id=project_id_text,
+                    expected_revision=expected_revision,
+                    domains=["knowledge"],
                 )
-                total_chunks = 0
-                async for content in contents:
-                    total_chunks += len(split_knowledge_text(content))
+                total_chunks = quote["items"][0]["items"]
                 if not total_chunks:
                     raise KnowledgeDocumentsRequiredError("No nonempty knowledge documents")
                 generation_id = str(uuid4())
@@ -439,6 +452,8 @@ async def start_knowledge_reindex(
                     total_chunks=total_chunks,
                     indexed_chunks=0,
                     cancel_requested=False,
+                    maximum_cost=body.maximum_cost,
+                    manifest={"approved_source_revision": body.source_revision},
                 )
                 session.add(generation)
                 job = await enqueue_job(
@@ -458,7 +473,11 @@ async def start_knowledge_reindex(
                 scope=f"account:{principal.account_id}",
                 operation=f"project.knowledge.reindex:{project_id_text}",
                 key=idempotency_key,
-                request_data={"project_id": project_id_text, "revision": expected_revision},
+                request_data={
+                    "project_id": project_id_text,
+                    "revision": expected_revision,
+                    **body.model_dump(mode="json"),
+                },
                 action=_create_generation,
             )
             response.headers["ETag"] = f'"{expected_revision}"'
@@ -592,6 +611,7 @@ class EmbeddingDomainEstimate(BaseModel):
 
 
 class EmbeddingEstimateRead(BaseModel):
+    source_revision: str
     model_config = ConfigDict(extra="forbid")
     revision: int
     model_id: str
@@ -642,9 +662,7 @@ async def estimate_reindex(
                 session, principal, str(project_id), permission=ProjectPermission.MANAGE
             )
             await session.scalar(
-                select(Project.id)
-                .where(Project.id == str(project_id))
-                .with_for_update(key_share=True)
+                select(Project.id).where(Project.id == str(project_id)).with_for_update()
             )
             result = await estimate_embedding_rebuild(
                 session,
@@ -652,6 +670,8 @@ async def estimate_reindex(
                 expected_revision=revision,
                 domains=body.domains,
             )
+    except service.KnowledgeDocumentsProcessingError:
+        raise
     except ValueError as exc:
         raise HTTPException(422, detail={"code": "embedding_estimate_unavailable"}) from exc
     return EmbeddingEstimateRead.model_validate(result)

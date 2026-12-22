@@ -108,7 +108,7 @@ async def get_operation_status(
         )
         if job is None:
             raise _operation_not_found()
-        if job.kind in {"knowledge_document_process", "upload_verify"}:
+        if job.kind in {"knowledge_document_process", "upload_verify", "reindex_knowledge"}:
             require_scopes(principal, {"projects:read"})
             await require_project_access(
                 session, principal, job.project_id, permission=ProjectPermission.READ
@@ -126,6 +126,7 @@ async def get_operation_status(
         if job.kind in CATALOG_OPERATION_KINDS or job.kind in {
             "knowledge_document_process",
             "upload_verify",
+            "reindex_knowledge",
         }:
             pass
         elif can_access_project(principal.role, ProjectPermission.READ):
@@ -212,6 +213,49 @@ async def get_operation_status(
                     if code and code.startswith("knowledge_document_")
                     else "operation_failed",
                     message="Не удалось обработать документ базы знаний.",
+                )
+        if job.kind == "reindex_knowledge":
+            from ai_seller_core.persistence.catalog_models import KnowledgeGeneration
+
+            generation = await session.scalar(
+                select(KnowledgeGeneration).where(
+                    KnowledgeGeneration.project_id == job.project_id,
+                    KnowledgeGeneration.id == job.payload.get("generation_id"),
+                )
+            )
+            if generation is not None and generation.status in {"active", "retired"}:
+                public_status, error = "succeeded", None
+            elif (
+                generation is None
+                or generation.status in {"failed", "cancelled"}
+                or public_status == "succeeded"
+            ):
+                public_status = "failed"
+                code = generation.error_code if generation is not None else None
+                if generation is not None and generation.status == "cancelled":
+                    code = "knowledge_indexing_cancelled"
+                allowed = {
+                    "knowledge_indexing_cancelled",
+                    "knowledge_source_changed",
+                    "knowledge_budget_exceeded",
+                    "embedding_outcome_unknown",
+                    "embedding_result_invalid",
+                    "embedding_dimension_changed",
+                    "embedding_call_failed",
+                    "embedding_provider_unavailable",
+                    "search_index_unavailable",
+                    "embedding_model_unavailable",
+                    "project_model_changed",
+                    "index_completeness_mismatch",
+                    "knowledge_indexing_attempts_exhausted",
+                    "generation_cleanup_failed",
+                    "generation_validation_failed",
+                    "embedding_result_count_mismatch",
+                    "knowledge_budget_confirmation_required",
+                }
+                error = OperationErrorRead(
+                    code=code if code in allowed else "knowledge_indexing_failed",
+                    message="Индексирование базы знаний не завершено.",
                 )
         if job.kind == "catalog_search_query":
             from ai_seller_core.jobs.catalog_search import operation_search_result

@@ -56,6 +56,9 @@ class ConfirmedProjectCleanup:
 
 
 class ProjectSearchIndex(ProjectSearchCleanup, Protocol):
+    async def knowledge_fingerprint(
+        self, *, project_id: str, generation_id: str
+    ) -> tuple[int, int]: ...
 
     async def upsert_knowledge_documents(
         self,

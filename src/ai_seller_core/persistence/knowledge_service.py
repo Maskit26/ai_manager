@@ -266,7 +266,14 @@ async def embedding_domain_state(session, *, project_id, record):
         "selected_model_available": available,
         "catalog_active_generation": catalog,
         "catalog_reindex_required": requires(catalog),
-        "knowledge_reindex_required": requires(knowledge),
+        "knowledge_reindex_required": requires(knowledge)
+        or (
+            selected[0] is not None
+            and knowledge is not None
+            and knowledge.manifest is not None
+            and (knowledge.manifest or {}).get("approved_source_revision")
+            != await knowledge_source_revision(session, project_id)
+        ),
     }
 
 
@@ -276,7 +283,6 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
 
     from sqlalchemy import func
 
-    from ai_seller_core.knowledge.chunking import prepare_chunks
     from ai_seller_core.persistence.catalog_models import CatalogSource, KbDocument, Product
     from ai_seller_core.persistence.usage_service import calculate_llm_cost
 
@@ -308,6 +314,15 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
         for n in range(1, 33)
     )
     results = []
+    if "knowledge" in domains and await session.scalar(
+        select(KbDocument.id)
+        .where(
+            KbDocument.project_id == project_id,
+            KbDocument.status.in_(["pending", "processing"]),
+        )
+        .limit(1)
+    ):
+        raise KnowledgeDocumentsProcessingError()
     for domain in domains:
         if domain == "catalog":
             count = await session.scalar(
@@ -339,13 +354,7 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
                 .execution_options(yield_per=100)
             )
             async for document in result:
-                count += len(
-                    prepare_chunks(
-                        document.content,
-                        document.source_metadata.get("_extraction_spans", []),
-                        max_tokens=knowledge_chunk_budget(price),
-                    )
-                )
+                count += len(await knowledge_prepared_chunks(session, document, price))
         results.append(
             {
                 "domain": domain,
@@ -364,6 +373,7 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
         "estimate_kind": "context_window_reserve_upper_bound",
         "price_is_fixed": False,
         "items": results,
+        "source_revision": await knowledge_source_revision(session, project_id),
     }
 
 
@@ -649,3 +659,118 @@ async def mark_document_failed(session, *, project_id, document_id, operation_id
                 KbChunk.generation_id.is_(None),
             )
         )
+
+
+class KnowledgeSourceChangedError(ValueError):
+    """The confirmed estimate no longer describes the project's documents."""
+
+
+class KnowledgeDocumentsProcessingError(ValueError):
+    """An indexing estimate requires extraction of all pending replacements first."""
+
+
+async def knowledge_source_revision(session, project_id):
+    """Revision of all document states, including replacements still being processed."""
+    import hashlib
+    import json
+
+    from sqlalchemy import func
+
+    rows = (
+        await session.execute(
+            select(
+                KbDocument.id,
+                KbDocument.source_key,
+                KbDocument.version,
+                KbDocument.status,
+                KbDocument.checksum_sha256,
+                func.md5(KbDocument.content),
+                KbDocument.filename,
+                KbDocument.title,
+            )
+            .where(KbDocument.project_id == project_id)
+            .order_by(KbDocument.id)
+        )
+    ).all()
+    return hashlib.sha256(
+        json.dumps([list(row) for row in rows], ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+async def knowledge_snapshot_documents(session, project_id):
+    """Keep the latest usable immutable version of each source."""
+    documents = (
+        await session.scalars(
+            select(KbDocument)
+            .where(
+                KbDocument.project_id == project_id,
+                KbDocument.status == "active",
+                KbDocument.content.is_not(None),
+            )
+            .distinct(KbDocument.source_key)
+            .order_by(KbDocument.source_key, KbDocument.version.desc())
+        )
+    ).all()
+    return sorted(documents, key=lambda row: row.id)
+
+
+async def knowledge_prepared_chunks(session, document, model):
+    """Reuse bounded source chunks when their preparation remains compatible."""
+    from ai_seller_core.knowledge.chunking import prepare_chunks
+    from ai_seller_core.persistence.catalog_models import KbChunk
+
+    maximum_tokens = knowledge_chunk_budget(model)
+    rows = (
+        await session.scalars(
+            select(KbChunk)
+            .where(
+                KbChunk.project_id == document.project_id,
+                KbChunk.document_id == document.id,
+                KbChunk.generation_id.is_(None),
+            )
+            .order_by(KbChunk.chunk_index)
+        )
+    ).all()
+    if (
+        rows
+        and all(
+            row.chunk_index == index
+            and row.source_metadata.get("splitter_version") == 1
+            and row.content_hash == hashlib.sha256(row.content.encode()).hexdigest()
+            and type(row.source_metadata.get("text_start")) is int
+            and type(row.source_metadata.get("text_end")) is int
+            and 0
+            <= row.source_metadata["text_start"]
+            < row.source_metadata["text_end"]
+            <= len(document.content or "")
+            and (document.content or "")[
+                row.source_metadata["text_start"] : row.source_metadata["text_end"]
+            ]
+            == row.content
+            and len(row.content.encode()) + 32 <= maximum_tokens
+            for index, row in enumerate(rows)
+        )
+        and not (document.content or "")[: rows[0].source_metadata["text_start"]].strip()
+        and not (document.content or "")[rows[-1].source_metadata["text_end"] :].strip()
+        and all(
+            previous.source_metadata["text_start"] < current.source_metadata["text_start"]
+            and previous.source_metadata["text_end"] < current.source_metadata["text_end"]
+            and not (document.content or "")[
+                previous.source_metadata["text_end"] : current.source_metadata["text_start"]
+            ].strip()
+            for previous, current in zip(rows[:-1], rows[1:], strict=True)
+        )
+    ):
+        return [
+            {
+                "content": row.content,
+                "content_hash": row.content_hash,
+                "source_metadata": row.source_metadata,
+            }
+            for row in rows
+        ]
+    return prepare_chunks(
+        document.content or "",
+        document.source_metadata.get("_extraction_spans", []),
+        max_tokens=maximum_tokens,
+    )

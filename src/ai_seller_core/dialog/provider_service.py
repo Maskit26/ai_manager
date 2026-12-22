@@ -290,6 +290,7 @@ async def run_billed_embedding_call(
     period_end: datetime | None = None,
     persist_response: Callable[[AsyncSession, EmbeddingResult], Awaitable[None]] | None = None,
     before_reserve: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    budget_guard: Callable[[AsyncSession, Decimal], Awaitable[None]] | None = None,
 ) -> LLMHandoffResult[EmbeddingResult]:
     if provider.model_id != model_id:
         raise ProviderConfigurationError(
@@ -301,6 +302,12 @@ async def run_billed_embedding_call(
         price_version=price_version,
         texts=texts,
     )
+
+    async def reserve_guard(session: AsyncSession) -> None:
+        if before_reserve is not None:
+            await before_reserve(session)
+        if budget_guard is not None:
+            await budget_guard(session, prepared.maximum_cost)
 
     async def call_provider() -> LLMProviderResult[EmbeddingResult]:
         result = await provider.embed(texts=safe_texts)
@@ -327,7 +334,7 @@ async def run_billed_embedding_call(
         period_end=period_end,
         usage_metric="embedding_calls",
         persist_response=persist_response,
-        before_reserve=before_reserve,
+        before_reserve=reserve_guard,
     )
 
 
