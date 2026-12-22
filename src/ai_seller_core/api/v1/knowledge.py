@@ -880,7 +880,9 @@ async def list_documents(
 ):
     async with session.begin():
         await service.authorize(session, principal, str(project_id))
-        query = select(KbDocument).where(KbDocument.project_id == str(project_id))
+        query = select(KbDocument).where(
+            KbDocument.project_id == str(project_id), KbDocument.deleted_at.is_(None)
+        )
         if cursor:
             try:
                 stamp, identifier = cursor.rsplit("|", 1)
@@ -963,6 +965,39 @@ async def create_document(
             expected=expected,
             key=idempotency_key,
             settings=settings,
+        )
+        response.headers["Location"] = "/api/v1/operations/" + data["operation_id"]
+        return data
+
+
+@router.delete(
+    "/projects/{project_id}/knowledge/documents/{document_id}",
+    response_model=DocumentAccepted,
+    status_code=202,
+    summary="Удалить документ базы знаний со всеми версиями",
+    description=(
+        "Немедленно закрывает выдачу всех версий "
+        "и ставит подтверждаемую очистку в очередь."
+    ),
+)
+async def delete_document(
+    project_id: UUID,
+    document_id: UUID,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    idempotency_key: IdempotencyKey,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+):
+    expected = precondition(if_match)
+    async with session.begin():
+        data = await service.request_document_deletion(
+            session,
+            principal,
+            str(project_id),
+            str(document_id),
+            expected=expected,
+            key=idempotency_key,
         )
         response.headers["Location"] = "/api/v1/operations/" + data["operation_id"]
         return data

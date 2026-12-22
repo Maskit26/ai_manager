@@ -49,6 +49,7 @@ PROJECT_SCOPED_TABLES = (
     "catalog_import_staging",
     "catalog_index_operations",
     "knowledge_index_operations",
+    "knowledge_document_deletions",
     "catalog_embedding_cache",
     "catalog_search_rate_limits",
     "channels",

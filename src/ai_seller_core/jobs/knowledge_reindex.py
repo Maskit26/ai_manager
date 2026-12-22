@@ -21,23 +21,29 @@ from ai_seller_core.persistence.billing_service import ReservationAlreadyClaimed
 from ai_seller_core.persistence.catalog_models import (
     KbChunk,
     KbDocument,
+    KnowledgeDocumentDeletion,
     KnowledgeEmbeddingCache,
     KnowledgeGeneration,
     ProjectKnowledgeSettings,
 )
 from ai_seller_core.persistence.knowledge_service import (
+    defer_knowledge_job,
+    document_deletion_plan,
+    finalize_document_deletion,
     get_active_knowledge_settings,
     knowledge_chunk_budget,
     knowledge_prepared_chunks,
     knowledge_snapshot_documents,
     knowledge_source_revision,
     mark_document_failed,
+    persist_knowledge_vector,
 )
 from ai_seller_core.persistence.llm_handoff_service import LLMOperationAlreadyCompletedError
 from ai_seller_core.persistence.models import AuditLog, Project
 from ai_seller_core.persistence.search_index import (
     ProjectSearchIndex,
     SearchIndexCleanupError,
+    SearchIndexOperationError,
 )
 from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
@@ -104,6 +110,15 @@ async def _locked_knowledge_generation(session, project_id, generation_id):
         != generation.manifest["approved_source_revision"]
     ):
         raise KnowledgeReindexError("knowledge_source_changed")
+    if await session.scalar(
+        select(KnowledgeDocumentDeletion.id)
+        .where(
+            KnowledgeDocumentDeletion.project_id == project_id,
+            KnowledgeDocumentDeletion.status == "pending",
+        )
+        .limit(1)
+    ):
+        raise KnowledgeReindexError("knowledge_document_cleanup_pending")
     await check_access(
         session, account_id=project.account_id, project_id=project_id, action="knowledge_base"
     )
@@ -342,25 +357,28 @@ def build_knowledge_reindex_handler(*, session_factory, embedding_provider_facto
                         reservations[operation_id] = str(maximum_cost)
                         generation.cost_reservations = reservations
 
-                async def persist(session, response, keys=tuple(keys), operation_id=operation_id):
+                async def persist(
+                    session,
+                    response,
+                    keys=tuple(keys),
+                    operation_id=operation_id,
+                    source_ids=tuple(chunks[cid]["document_id"] for cid in batch["chunk_ids"]),
+                ):
                     vectors = response.vectors
                     try:
                         valid = _validate_vectors(vectors, len(keys)) == dimension
                     except KnowledgeReindexError:
                         valid = False
                     for index, key in sorted(enumerate(keys), key=lambda pair: pair[1]):
-                        row = await session.scalar(
-                            select(KnowledgeEmbeddingCache)
-                            .where(
-                                KnowledgeEmbeddingCache.project_id == project_id,
-                                KnowledgeEmbeddingCache.cache_key == key,
-                            )
-                            .with_for_update()
+                        await persist_knowledge_vector(
+                            session,
+                            project_id=project_id,
+                            cache_key=key,
+                            operation_id=operation_id,
+                            source_document_id=source_ids[index],
+                            vector=vectors[index] if valid else (),
+                            valid=valid,
                         )
-                        if row is None or row.operation_id != operation_id:
-                            raise RuntimeError("Knowledge paid result fence changed")
-                        row.status = "ready" if valid else "invalid"
-                        row.vector = list(vectors[index]) if valid else None
 
                 frozen_texts = [chunks[chunk_id]["content"] for chunk_id in batch["chunk_ids"]]
 
@@ -465,6 +483,9 @@ def build_knowledge_reindex_handler(*, session_factory, embedding_provider_facto
                 search_index=search_index,
             )
         except KnowledgeReindexError as error:
+            if error.code == "knowledge_document_cleanup_pending":
+                await defer_knowledge_job(session_factory, project_id)
+                return
             if error.code == "knowledge_generation_not_building":
                 return
             if error.code == "knowledge_generation_cancelled":
@@ -862,7 +883,11 @@ def build_knowledge_document_handler(*, session_factory, settings):
                         KbDocument.operation_id == context.id,
                     )
                 )
-                if document is None or document.status != "processing":
+                if (
+                    document is None
+                    or document.status != "processing"
+                    or document.deleted_at is not None
+                ):
                     return
                 project_status = await session.scalar(
                     select(Project.status).where(Project.id == project_id)
@@ -929,7 +954,11 @@ def build_knowledge_document_handler(*, session_factory, settings):
                     )
                     .with_for_update()
                 )
-                if document is None or document.status != "processing":
+                if (
+                    document is None
+                    or document.status != "processing"
+                    or document.deleted_at is not None
+                ):
                     return
                 if project is None or project.status != "active":
                     await mark_document_failed(
@@ -973,5 +1002,43 @@ def build_knowledge_document_handler(*, session_factory, settings):
                 }
                 document.status = "active"
                 document.error_code = None
+
+    return handle
+
+
+def build_knowledge_document_delete_handler(*, session_factory, settings, search_index):
+    async def handle(payload):
+        from ai_seller_core.persistence.search_lifecycle import project_search_guard
+        from ai_seller_core.prices.upload_storage import UploadStorageError
+
+        project_id, deletion_id = str(payload["project_id"]), str(payload["deletion_id"])
+        try:
+            async with session_factory() as session, session.begin():
+                plan = await document_deletion_plan(session, project_id, deletion_id)
+            if plan is None:
+                return
+            if search_index is None:
+                raise SearchIndexCleanupError("Knowledge search cleanup is unavailable")
+            async with project_search_guard(session_factory, project_id, document_cleanup=True):
+                async with session_factory() as session, session.begin():
+                    plan = await document_deletion_plan(session, project_id, deletion_id)
+                if plan is None:
+                    return
+                await search_index.confirm_project_writes(
+                    session_factory, project_id, knowledge_only=True
+                )
+                await search_index.delete_knowledge_document_versions(
+                    project_id=project_id,
+                    document_ids={row["id"] for row in plan["documents"]},
+                    legacy_ids=plan["legacy_ids"],
+                    legacy_limits=plan["legacy_limits"],
+                )
+                for generation_id in plan["cancelled_generations"]:
+                    await search_index.delete_knowledge_generation(
+                        project_id=project_id, generation_id=generation_id
+                    )
+                await finalize_document_deletion(session_factory, settings, project_id, deletion_id)
+        except (SearchIndexCleanupError, SearchIndexOperationError, UploadStorageError, OSError):
+            await defer_knowledge_job(session_factory, project_id, deletion_id=deletion_id)
 
     return handle

@@ -108,7 +108,12 @@ async def get_operation_status(
         )
         if job is None:
             raise _operation_not_found()
-        if job.kind in {"knowledge_document_process", "upload_verify", "reindex_knowledge"}:
+        if job.kind in {
+            "knowledge_document_process",
+            "upload_verify",
+            "reindex_knowledge",
+            "knowledge_document_delete",
+        }:
             require_scopes(principal, {"projects:read"})
             await require_project_access(
                 session, principal, job.project_id, permission=ProjectPermission.READ
@@ -125,6 +130,7 @@ async def get_operation_status(
             require_scopes(principal, {"dialogs:read"})
         if job.kind in CATALOG_OPERATION_KINDS or job.kind in {
             "knowledge_document_process",
+            "knowledge_document_delete",
             "upload_verify",
             "reindex_knowledge",
         }:
@@ -213,6 +219,23 @@ async def get_operation_status(
                     if code and code.startswith("knowledge_document_")
                     else "operation_failed",
                     message="Не удалось обработать документ базы знаний.",
+                )
+        if job.kind == "knowledge_document_delete":
+            from ai_seller_core.persistence.catalog_models import KnowledgeDocumentDeletion
+
+            deletion = await session.scalar(
+                select(KnowledgeDocumentDeletion).where(
+                    KnowledgeDocumentDeletion.project_id == job.project_id,
+                    KnowledgeDocumentDeletion.operation_id == job.id,
+                )
+            )
+            if deletion is not None and deletion.status == "completed":
+                public_status, error = "succeeded", None
+            elif deletion is None or public_status in {"failed", "succeeded"}:
+                public_status = "failed"
+                error = OperationErrorRead(
+                    code="knowledge_document_cleanup_failed",
+                    message="Document erasure has not been confirmed.",
                 )
         if job.kind == "reindex_knowledge":
             from ai_seller_core.persistence.catalog_models import KnowledgeGeneration

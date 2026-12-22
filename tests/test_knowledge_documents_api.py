@@ -52,6 +52,9 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
 
                 def upgrade(sync):
                     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+                    config.set_main_option(
+                        "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+                    )
                     config.attributes["connection"] = sync
                     command.upgrade(config, "head")
 

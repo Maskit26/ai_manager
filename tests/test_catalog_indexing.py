@@ -972,7 +972,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
     source_key = "lifecycle-guide"
     first_document_id = None
 
-    async def uploaded_document(content, replaces=None):
+    async def uploaded_document(content, replaces=None, *, process=True):
         import hashlib
 
         data = content.encode()
@@ -1043,6 +1043,10 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
         )
         assert premature.status_code == 409, premature.text
         assert premature.json()["error"]["code"] == "knowledge_documents_processing"
+        if not process:
+            card = await api("GET", base + "/" + attached.json()["document_id"])
+            assert card.json()["status"] == "processing", card.text
+            return card.json()
         doc_worker = Worker(
             queue="knowledge_documents",
             settings=cfg,
@@ -1400,4 +1404,365 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
             )
             == original_catalog
         )
+    # Exercise erasure through the public API and the durable worker against real search.
+    from ai_seller_core.persistence.catalog_models import (
+        KbChunk,
+        KnowledgeDocumentDeletion,
+        KnowledgeEmbeddingCache,
+        KnowledgeEmbeddingCacheSource,
+    )
+    from ai_seller_core.persistence.search_index import SearchIndexOperationError
+
+    provider.ambiguous = False
+    provider.on_embed = None
+    base = f"/api/v1/projects/{project}/knowledge/documents"
+    async with factory() as db:
+        latest = await db.scalar(
+            select(KbDocument)
+            .where(KbDocument.project_id == project)
+            .order_by(KbDocument.version.desc())
+            .limit(1)
+        )
+        target_id, target_version, source_key = latest.id, latest.version, latest.source_key
+        original = await db.scalar(
+            select(KbDocument).where(
+                KbDocument.project_id == project,
+                KbDocument.source_key == source_key,
+                KbDocument.version == 1,
+            )
+        )
+        shared_text = original.content
+        original_paths = [
+            Path(cfg.catalog_upload_storage_root) / key
+            for key in await db.scalars(
+                select(KbDocument.storage_key).where(
+                    KbDocument.project_id == project,
+                    KbDocument.source_key == source_key,
+                    KbDocument.storage_key.is_not(None),
+                )
+            )
+        ]
+        assert original_paths and all(path.is_file() for path in original_paths)
+        source_ids = set(
+            await db.scalars(
+                select(KbDocument.id).where(
+                    KbDocument.project_id == project,
+                    KbDocument.source_key == source_key,
+                )
+            )
+        )
+    survivor = await uploaded_document(shared_text)
+    survivor_id = survivor["id"]
+    async with factory() as db:
+        shared_keys = set(
+            await db.scalars(
+                select(KnowledgeEmbeddingCacheSource.cache_key).where(
+                    KnowledgeEmbeddingCacheSource.project_id == project,
+                    KnowledgeEmbeddingCacheSource.document_id == survivor_id,
+                )
+            )
+        )
+        assert shared_keys
+
+    deletion_key = "delete:" + str(uuid4())
+    stale = await api(
+        "DELETE",
+        base + "/" + target_id,
+        headers={
+            "If-Match": '"1"',
+            "Idempotency-Key": "stale:" + str(uuid4()),
+        },
+    )
+    assert stale.status_code == 409, stale.text
+    async with factory() as db, db.begin():
+        alien_account, alien_project = str(uuid4()), str(uuid4())
+        await db.execute(insert(Account).values(id=alien_account, status="active"))
+        await db.execute(
+            insert(Project).values(
+                id=alien_project,
+                account_id=alien_account,
+                locale="ru",
+                timezone="UTC",
+                settings={},
+                status="active",
+            )
+        )
+    alien = await api(
+        "DELETE",
+        f"/api/v1/projects/{alien_project}/knowledge/documents/{target_id}",
+        headers={"If-Match": f'"{target_version}"', "Idempotency-Key": str(uuid4())},
+    )
+    assert alien.status_code == 404, alien.text
+
+    async def erase(document_id, version, key=None):
+        response = await api(
+            "DELETE",
+            base + "/" + document_id,
+            headers={
+                "If-Match": f'"{version}"',
+                "Idempotency-Key": key or str(uuid4()),
+            },
+        )
+        assert response.status_code == 202, response.text
+        assert response.headers["location"].endswith(response.json()["operation_id"])
+        return response.json()["operation_id"]
+
+    deletion_job = await erase(target_id, target_version, deletion_key)
+    for document_id in source_ids:
+        assert (await api("GET", base + "/" + document_id)).status_code == 404
+    listing = await api("GET", base)
+    assert all(document_id not in listing.text for document_id in source_ids)
+    assert (await api("GET", base + "/" + survivor_id)).status_code == 200
+    from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
+    from ai_seller_core.dialog.runtime import ToolCall
+
+    def forbidden_embedding(_):
+        raise AssertionError("Deleted sources must not trigger a paid search embedding")
+
+    tools = build_knowledge_search_executor(
+        session_factory=factory, embedding_provider_factory=forbidden_embedding, search_index=index
+    )
+    assert await tools.execute(
+        project_id=project,
+        session_id="deleted-source",
+        allowed_names=["knowledge.search"],
+        call=ToolCall("knowledge.search", {"query": "guide", "top_k": 1}, "deleted-source"),
+    ) == {"outcome": "unavailable", "error_code": "tool_not_ready"}
+    delete_worker = Worker(
+        queue="knowledge_documents",
+        settings=cfg,
+        session_factory=factory,
+        handlers={
+            "knowledge_document_delete": knowledge.build_knowledge_document_delete_handler(
+                session_factory=factory,
+                settings=cfg,
+                search_index=index,
+            )
+        },
+        worker_id="knowledge-delete",
+    )
+
+    async def run_deletion(job_id):
+        async with factory() as db, db.begin():
+            row = await db.get(BackgroundJob, job_id)
+            row.available_at = datetime.now(UTC) - timedelta(seconds=1)
+        claimed = await delete_worker._claim()
+        assert claimed and claimed.id == job_id
+        await delete_worker._execute(claimed)
+        response = await api("GET", "/api/v1/operations/" + job_id)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    original_request = index._request
+
+    async def offline_search(*args, **kwargs):
+        raise SearchIndexOperationError("Search temporarily unavailable")
+
+    monkeypatch.setattr(index, "_request", offline_search)
+    try:
+        waiting = await run_deletion(deletion_job)
+        assert waiting["status"] == "queued", waiting
+    finally:
+        monkeypatch.setattr(index, "_request", original_request)
+    async with factory() as db:
+        assert await db.get(KbDocument, target_id) is not None
+    assert all(path.is_file() for path in original_paths)
+    finished = await run_deletion(deletion_job)
+    assert finished["status"] == "succeeded", finished
+    assert all(not path.parent.exists() for path in original_paths)
+    async with factory() as db:
+        assert not list(
+            await db.scalars(select(KbDocument.id).where(KbDocument.id.in_(source_ids)))
+        )
+        assert not list(
+            await db.scalars(select(KbChunk.id).where(KbChunk.document_id.in_(source_ids)))
+        )
+        assert not list(
+            await db.scalars(
+                select(KnowledgeEmbeddingCacheSource.cache_key).where(
+                    KnowledgeEmbeddingCacheSource.document_id.in_(source_ids)
+                )
+            )
+        )
+        assert (
+            set(
+                await db.scalars(
+                    select(KnowledgeEmbeddingCache.cache_key).where(
+                        KnowledgeEmbeddingCache.project_id == project,
+                        KnowledgeEmbeddingCache.cache_key.in_(shared_keys),
+                        KnowledgeEmbeddingCache.status == "ready",
+                    )
+                )
+            )
+            == shared_keys
+        )
+        tombstone = await db.scalar(
+            select(KnowledgeDocumentDeletion).where(
+                KnowledgeDocumentDeletion.operation_id == deletion_job
+            )
+        )
+        assert tombstone.status == "completed"
+        assert all(set(item) == {"id", "version"} for item in tombstone.manifest["documents"])
+    assert await erase(target_id, target_version, deletion_key) == deletion_job
+    assert await erase(target_id, target_version) == deletion_job
+    conflict = await api(
+        "DELETE",
+        base + "/" + survivor_id,
+        headers={
+            "If-Match": '"1"',
+            "Idempotency-Key": deletion_key,
+        },
+    )
+    assert conflict.status_code == 409, conflict.text
+    paid = provider.calls
+    _, _, survivor_generation = await request(budget="0")
+    assert (await status(survivor_generation))[0] == "active"
+    assert provider.calls == paid
+
+    # A paid result returning after physical erasure must settle without resurrecting data.
+    in_flight = await uploaded_document(
+        "Delete during the external embedding request: unique text."
+    )
+    completed_deletions = []
+
+    async def erase_during_embedding():
+        operation = await erase(in_flight["id"], in_flight["version"])
+        completed_deletions.append(await run_deletion(operation))
+
+    provider.on_embed = erase_during_embedding
+    _, _, erased_generation = await request()
+    assert completed_deletions and completed_deletions[0]["status"] == "succeeded"
+    assert await active_knowledge() == survivor_generation
+    async with factory() as db:
+        assert await db.get(KbDocument, in_flight["id"]) is None
+        assert not list(
+            await db.scalars(select(KbChunk.id).where(KbChunk.document_id == in_flight["id"]))
+        )
+        assert (await db.get(KnowledgeGeneration, erased_generation)).status == "cancelled"
+    print(
+        "PASS: knowledge deletion, all versions, offline retry, cache ownership, late paid result"
+    )
+    # Recover a late legacy search task even after its generation chunks have disappeared.
+    from sqlalchemy import delete
+    from sqlalchemy.exc import IntegrityError
+
+    from ai_seller_core.persistence.catalog_pipeline_models import KnowledgeIndexOperation
+
+    pending_source = await uploaded_document("Legacy staging projection awaiting erasure.")
+    captured_write = {}
+    original_upsert = index.upsert_knowledge_documents
+
+    async def interrupt_search(**kwargs):
+        await original_upsert(**kwargs)
+        captured_write.update(kwargs)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(index, "upsert_knowledge_documents", interrupt_search)
+    stage_worker, stage_job, stage = await request(execute=False)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await stage_worker._execute(await stage_worker._claim())
+    finally:
+        monkeypatch.setattr(index, "upsert_knowledge_documents", original_upsert)
+    points = await index._request(
+        "POST",
+        f"indexes/{index.knowledge}/documents/fetch",
+        body={
+            "filter": f'project_id = "{project}" AND generation_id = "{stage}"',
+            "limit": 1000,
+        },
+    )
+    legacy_points = [
+        point for point in points["results"] if point.get("document_id") == pending_source["id"]
+    ]
+    assert legacy_points
+    for point in legacy_points:
+        point.pop("document_id")
+    await index._wait(
+        await index._request("POST", f"indexes/{index.knowledge}/documents", body=legacy_points)
+    )
+    async with factory() as db, db.begin():
+        await db.execute(
+            delete(KbChunk).where(
+                KbChunk.project_id == project,
+                KbChunk.generation_id == stage,
+                KbChunk.document_id == pending_source["id"],
+            )
+        )
+        receipt = await db.scalar(
+            select(KnowledgeIndexOperation)
+            .where(
+                KnowledgeIndexOperation.project_id == project,
+                KnowledgeIndexOperation.generation_id == stage,
+            )
+            .limit(1)
+        )
+        old_generation = await db.get(KnowledgeGeneration, stage)
+        old_generation.status = "retired"
+        old_generation.completed_at = datetime.now(UTC)
+        receipt_id, task_uid = receipt.id, receipt.task_uid
+        assert task_uid is not None
+        receipt.status, receipt.task_uid = "ambiguous", None
+
+    replacement = await uploaded_document(
+        "Replacement not yet extracted when deleted.", replaces=pending_source["id"], process=False
+    )
+    extraction_worker = Worker(
+        queue="knowledge_documents",
+        settings=cfg,
+        session_factory=factory,
+        handlers={
+            "knowledge_document_process": knowledge.build_knowledge_document_handler(
+                session_factory=factory, settings=cfg
+            )
+        },
+        worker_id="late-extraction",
+    )
+    extraction_claim = await extraction_worker._claim()
+    assert extraction_claim and extraction_claim.payload["document_id"] == replacement["id"]
+    pending_delete = await erase(replacement["id"], replacement["version"])
+    assert (await run_deletion(pending_delete))["status"] == "queued"
+    async with factory() as db, db.begin():
+        receipt = await db.get(KnowledgeIndexOperation, receipt_id)
+        receipt.task_uid, receipt.status = task_uid, "enqueued"
+    await extraction_worker._execute(extraction_claim)
+    assert (await run_deletion(pending_delete))["status"] == "succeeded"
+    assert await active_knowledge() == survivor_generation
+    async with factory() as db:
+        assert await db.get(KbDocument, pending_source["id"]) is None
+        assert await db.get(KbDocument, replacement["id"]) is None
+        assert (await db.get(BackgroundJob, stage_job)).status == "dead_letter"
+        assert (await db.get(BackgroundJob, extraction_claim.id)).status == "dead_letter"
+    remaining = await index._request(
+        "POST",
+        f"indexes/{index.knowledge}/documents/fetch",
+        body={
+            "filter": f'project_id = "{project}" AND generation_id = "{stage}"',
+            "limit": 1000,
+            "fields": ["id", "document_id"],
+        },
+    )
+    assert remaining["results"]
+    assert all(point.get("document_id") == survivor_id for point in remaining["results"])
+    assert (
+        await index.scoped_document_count(
+            project_id=project, generation_id=survivor_generation, knowledge=True
+        )
+        > 0
+    )
+    with pytest.raises(SearchIndexOperationError):
+        await original_upsert(**captured_write)
+    with pytest.raises(IntegrityError):
+        async with factory() as db, db.begin():
+            db.add(
+                KbDocument(
+                    project_id=project,
+                    source_key=pending_source["source_key"],
+                    version=3,
+                    status="active",
+                    source_metadata={},
+                )
+            )
+            await db.flush()
+    print("PASS: deletion waits receipts, cleans legacy staging, fences late extraction/search")
     print("PASS: knowledge snapshots, resume, receipts, cache, sources, cancel, budget, ambiguity")

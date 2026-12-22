@@ -432,6 +432,7 @@ class CustomerIdentity(Base):
 
 
 class KbDocument(Base):
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __tablename__ = "kb_documents"
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_kb_documents_project_id"),
@@ -650,6 +651,58 @@ class KnowledgeEmbeddingCache(Base):
     operation_id: Mapped[str] = mapped_column(String(200), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     vector: Mapped[list[float] | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class KnowledgeDocumentDeletion(Base):
+    """Durable logical tombstone and the private, retryable erasure plan."""
+
+    __tablename__ = "knowledge_document_deletions"
+    __table_args__ = (
+        UniqueConstraint("project_id", "source_key", name="uq_knowledge_document_deletion_source"),
+        UniqueConstraint("operation_id", name="uq_knowledge_document_deletion_operation"),
+        ForeignKeyConstraint(["project_id"], ["projects.id"], ondelete="RESTRICT"),
+        CheckConstraint(
+            "status IN ('pending', 'completed')", name="ck_knowledge_document_deletion_status"
+        ),
+        CheckConstraint(
+            "(status = 'completed') = (completed_at IS NOT NULL)",
+            name="ck_knowledge_document_deletion_completed",
+        ),
+        Index("ix_knowledge_document_deletion_project", "project_id", "status"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    source_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    operation_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    manifest: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    error_code: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class KnowledgeEmbeddingCacheSource(Base):
+    """Retain shared paid vectors only while an undeleted source still owns them."""
+
+    __tablename__ = "knowledge_embedding_cache_sources"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "cache_key"],
+            ["knowledge_embedding_cache.project_id", "knowledge_embedding_cache.cache_key"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "document_id"],
+            ["kb_documents.project_id", "kb_documents.id"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_knowledge_cache_source_document", "project_id", "document_id"),
+    )
+    project_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    document_id: Mapped[str] = mapped_column(String(36), primary_key=True)
 
 
 class ProjectKnowledgeSettings(Base):

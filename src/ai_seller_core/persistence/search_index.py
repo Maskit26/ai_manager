@@ -56,6 +56,14 @@ class ConfirmedProjectCleanup:
 
 
 class ProjectSearchIndex(ProjectSearchCleanup, Protocol):
+    async def delete_knowledge_document_versions(
+        self,
+        *,
+        project_id: str,
+        document_ids: set[str],
+        legacy_ids: set[str],
+        legacy_limits: dict[str, int],
+    ) -> None: ...
     async def knowledge_fingerprint(
         self, *, project_id: str, generation_id: str
     ) -> tuple[int, int]: ...

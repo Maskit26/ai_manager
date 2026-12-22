@@ -18,7 +18,11 @@ from ai_seller_core.persistence.access_policy import Principal, ProjectPermissio
 from ai_seller_core.persistence.authorization_service import require_project_access
 from ai_seller_core.persistence.billing_models import LlmModel
 from ai_seller_core.persistence.catalog_models import (
+    KbChunk,
     KbDocument,
+    KnowledgeDocumentDeletion,
+    KnowledgeEmbeddingCache,
+    KnowledgeEmbeddingCacheSource,
     KnowledgeGeneration,
     ProjectKnowledgeSettings,
 )
@@ -319,6 +323,7 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
         .where(
             KbDocument.project_id == project_id,
             KbDocument.status.in_(["pending", "processing"]),
+            KbDocument.deleted_at.is_(None),
         )
         .limit(1)
     ):
@@ -347,6 +352,7 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
                 .where(
                     KbDocument.project_id == project_id,
                     KbDocument.status == "active",
+                    KbDocument.deleted_at.is_(None),
                     KbDocument.content.is_not(None),
                 )
                 .order_by(KbDocument.source_key, KbDocument.version.desc())
@@ -438,6 +444,7 @@ async def get_document(session, project_id, document_id):
         select(KbDocument).where(
             KbDocument.project_id == project_id,
             KbDocument.id == document_id,
+            KbDocument.deleted_at.is_(None),
         )
     )
     if row is None:
@@ -572,7 +579,7 @@ async def attach_document(session, principal, project_id, body, *, expected, key
         else:
             count = await session.scalar(
                 select(func.count(func.distinct(KbDocument.source_key))).where(
-                    KbDocument.project_id == project_id
+                    KbDocument.project_id == project_id, KbDocument.deleted_at.is_(None)
                 )
             )
             plan_limit = entitlement.limits["max_kb_documents_per_project"]
@@ -643,7 +650,9 @@ async def mark_document_failed(session, *, project_id, document_id, operation_id
     from ai_seller_core.persistence.catalog_models import KbChunk
 
     query = select(KbDocument).where(
-        KbDocument.project_id == project_id, KbDocument.operation_id == operation_id
+        KbDocument.project_id == project_id,
+        KbDocument.deleted_at.is_(None),
+        KbDocument.operation_id == operation_id,
     )
     if document_id is not None:
         query = query.where(KbDocument.id == document_id)
@@ -688,7 +697,7 @@ async def knowledge_source_revision(session, project_id):
                 KbDocument.filename,
                 KbDocument.title,
             )
-            .where(KbDocument.project_id == project_id)
+            .where(KbDocument.project_id == project_id, KbDocument.deleted_at.is_(None))
             .order_by(KbDocument.id)
         )
     ).all()
@@ -705,6 +714,7 @@ async def knowledge_snapshot_documents(session, project_id):
             .where(
                 KbDocument.project_id == project_id,
                 KbDocument.status == "active",
+                KbDocument.deleted_at.is_(None),
                 KbDocument.content.is_not(None),
             )
             .distinct(KbDocument.source_key)
@@ -774,3 +784,422 @@ async def knowledge_prepared_chunks(session, document, model):
         document.source_metadata.get("_extraction_spans", []),
         max_tokens=maximum_tokens,
     )
+
+
+async def request_document_deletion(session, principal, project_id, document_id, *, expected, key):
+    from datetime import UTC, datetime
+
+    from sqlalchemy import and_, or_
+
+    from ai_seller_core.persistence.catalog_pipeline_models import CatalogUploadSession
+    from ai_seller_core.persistence.models import BackgroundJob
+
+    project = await authorize(session, principal, project_id, write=True)
+
+    def reply(record):
+        return {
+            "document_id": document_id,
+            "version": max(d["version"] for d in record.manifest["documents"]),
+            "status": "deleted" if record.status == "completed" else "deleting",
+            "operation_id": record.operation_id,
+        }
+
+    async def action():
+        existing = await session.scalar(
+            select(KnowledgeDocumentDeletion).where(
+                KnowledgeDocumentDeletion.project_id == project_id,
+                KnowledgeDocumentDeletion.manifest["documents"].contains([{"id": document_id}]),
+            )
+        )
+        if existing is not None:
+            return reply(existing)
+        document = await get_document(session, project_id, document_id)
+        versions = (
+            await session.scalars(
+                select(KbDocument)
+                .where(
+                    KbDocument.project_id == project_id,
+                    KbDocument.source_key == document.source_key,
+                )
+                .order_by(KbDocument.version)
+                .with_for_update()
+            )
+        ).all()
+        if document.version != expected or versions[-1].version != expected:
+            fail(409, "revision_conflict")
+        ids = [row.id for row in versions]
+        uploads = [
+            row.source_metadata.get("upload_id")
+            for row in versions
+            if row.source_metadata.get("upload_id")
+        ]
+        bounds = (
+            await session.execute(
+                select(
+                    KnowledgeGeneration.id,
+                    KnowledgeGeneration.total_chunks,
+                    KnowledgeGeneration.indexed_chunks,
+                ).where(KnowledgeGeneration.project_id == project_id)
+            )
+        ).all()
+        building = (
+            await session.scalars(
+                select(KnowledgeGeneration)
+                .where(
+                    KnowledgeGeneration.project_id == project_id,
+                    KnowledgeGeneration.status == "building",
+                )
+                .with_for_update()
+            )
+        ).all()
+        now = datetime.now(UTC)
+        cancelled = []
+        for generation in building:
+            generation.cancel_requested = True
+            generation.status, generation.completed_at = "cancelled", now
+            cancelled.append(generation.id)
+        jobs = (
+            await session.scalars(
+                select(BackgroundJob)
+                .where(
+                    BackgroundJob.project_id == project_id,
+                    or_(
+                        and_(
+                            BackgroundJob.kind == "knowledge_document_process",
+                            BackgroundJob.payload["document_id"].astext.in_(ids),
+                        ),
+                        BackgroundJob.kind == "reindex_knowledge",
+                        and_(
+                            BackgroundJob.kind == "upload_verify",
+                            BackgroundJob.payload["upload_id"].astext.in_(uploads),
+                        ),
+                    ),
+                )
+                .order_by(BackgroundJob.id)
+                .with_for_update()
+            )
+        ).all()
+        for job in jobs:
+            if job.status in {"pending", "processing", "retrying"}:
+                job.status, job.lease_owner, job.lease_until = "dead_letter", None, None
+            job.last_error = "knowledge_document_deleted"
+        sessions = (
+            await session.scalars(
+                select(CatalogUploadSession)
+                .where(
+                    CatalogUploadSession.project_id == project_id,
+                    CatalogUploadSession.id.in_(uploads),
+                )
+                .with_for_update()
+            )
+        ).all()
+        for upload in sessions:
+            upload.status, upload.storage_key = "expired", None
+            upload.revision += 1
+        deletion_id = str(uuid4())
+        job = await enqueue_job(
+            session,
+            project_id=project_id,
+            queue="knowledge_documents",
+            kind="knowledge_document_delete",
+            payload={"deletion_id": deletion_id},
+            idempotency_key="knowledge-document-delete:" + deletion_id,
+            correlation_id=deletion_id,
+        )
+        record = KnowledgeDocumentDeletion(
+            id=deletion_id,
+            project_id=project_id,
+            source_key=document.source_key,
+            operation_id=job.id,
+            status="pending",
+            manifest={
+                "documents": [
+                    {
+                        "id": row.id,
+                        "version": row.version,
+                        "storage_key": row.storage_key,
+                        "upload_id": row.source_metadata.get("upload_id"),
+                    }
+                    for row in versions
+                ],
+                "cancelled_generations": cancelled,
+                "legacy_limits": {
+                    row.id: max(row.total_chunks, row.indexed_chunks) for row in bounds
+                },
+            },
+        )
+        session.add(record)
+        await session.flush()
+        for row in versions:
+            row.status, row.deleted_at = "archived", now
+        session.add(
+            AuditLog(
+                account_id=project.account_id,
+                project_id=project_id,
+                actor_id=principal.user_id,
+                action="knowledge.document.deletion_requested",
+                entity_type="kb_document",
+                entity_id=document_id,
+                diff={"operation_id": job.id, "versions": str(len(versions))},
+            )
+        )
+        await session.flush()
+        return reply(record)
+
+    data, _ = await execute_idempotently(
+        session,
+        scope=f"project:{project_id}",
+        operation="knowledge.document.delete",
+        key=key,
+        request_data={"document_id": document_id, "expected": expected},
+        action=action,
+    )
+    return data
+
+
+async def defer_knowledge_job(
+    factory, project_id, *, deletion_id=None, code="knowledge_document_cleanup_pending"
+):
+    from datetime import UTC, datetime, timedelta
+
+    from ai_seller_core.jobs.context import job_execution, require_job_lease
+
+    context = job_execution.get()
+    async with factory() as session, session.begin():
+        job = await require_job_lease(session, project_id=project_id, context=context)
+        if deletion_id is not None:
+            record = await session.scalar(
+                select(KnowledgeDocumentDeletion)
+                .where(
+                    KnowledgeDocumentDeletion.project_id == project_id,
+                    KnowledgeDocumentDeletion.id == deletion_id,
+                    KnowledgeDocumentDeletion.operation_id == context.id,
+                )
+                .with_for_update()
+            )
+            if record is None or record.status == "completed":
+                return
+            record.error_code = code
+        job.status, job.lease_owner, job.lease_until = "pending", None, None
+        job.available_at = datetime.now(UTC) + timedelta(seconds=30)
+        job.attempts = max(0, job.attempts - 1)
+
+
+async def document_deletion_plan(session, project_id, deletion_id):
+    from ai_seller_core.jobs.context import job_execution, require_job_lease
+
+    context = job_execution.get()
+    job = await require_job_lease(session, project_id=project_id, context=context)
+    if job.kind != "knowledge_document_delete" or job.payload.get("deletion_id") != deletion_id:
+        raise RuntimeError("Knowledge deletion does not belong to this job")
+    record = await session.scalar(
+        select(KnowledgeDocumentDeletion).where(
+            KnowledgeDocumentDeletion.project_id == project_id,
+            KnowledgeDocumentDeletion.id == deletion_id,
+            KnowledgeDocumentDeletion.operation_id == context.id,
+        )
+    )
+    if record is None or record.status == "completed":
+        return None
+    ids = [row["id"] for row in record.manifest["documents"]]
+    rows = (
+        await session.execute(
+            select(KbChunk.generation_id, KbChunk.id, KbChunk.vector_id).where(
+                KbChunk.project_id == project_id,
+                KbChunk.document_id.in_(ids),
+                KbChunk.generation_id.is_not(None),
+            )
+        )
+    ).all()
+    return {
+        "documents": list(record.manifest["documents"]),
+        "cancelled_generations": list(record.manifest["cancelled_generations"]),
+        "legacy_limits": dict(record.manifest["legacy_limits"]),
+        "legacy_ids": {
+            row.generation_id + ":" + identifier
+            for row in rows
+            for identifier in (row.id, row.vector_id)
+            if identifier
+        },
+    }
+
+
+async def finalize_document_deletion(factory, settings, project_id, deletion_id):
+    from datetime import UTC, datetime
+
+    from sqlalchemy import delete, update
+
+    from ai_seller_core.persistence.catalog_pipeline_models import (
+        CatalogUploadPart,
+        CatalogUploadSession,
+    )
+
+    async with factory() as session, session.begin():
+        await session.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
+        plan = await document_deletion_plan(session, project_id, deletion_id)
+        if plan is None:
+            return
+        ids = [row["id"] for row in plan["documents"]]
+        uploads = [row["upload_id"] for row in plan["documents"] if row["upload_id"]]
+        # Serialize disk removal with any final upload-part/assembly writer.
+        await session.execute(
+            select(CatalogUploadSession.id)
+            .where(
+                CatalogUploadSession.project_id == project_id,
+                CatalogUploadSession.id.in_(uploads),
+            )
+            .with_for_update()
+        )
+        storage = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
+        for row in plan["documents"]:
+            if row["storage_key"]:
+                prefix = row["storage_key"].rsplit("/", 1)[0]
+                if len(prefix.split("/")) != 2 or prefix.split("/")[0] != UUID(project_id).hex:
+                    raise RuntimeError("Knowledge storage key is outside project scope")
+                await storage.delete_tree(prefix)
+        keys = (
+            await session.scalars(
+                select(KnowledgeEmbeddingCacheSource.cache_key)
+                .where(
+                    KnowledgeEmbeddingCacheSource.project_id == project_id,
+                    KnowledgeEmbeddingCacheSource.document_id.in_(ids),
+                )
+                .distinct()
+            )
+        ).all()
+        affected = (
+            await session.scalars(
+                select(KbChunk.generation_id)
+                .where(
+                    KbChunk.project_id == project_id,
+                    KbChunk.document_id.in_(ids),
+                    KbChunk.generation_id.is_not(None),
+                )
+                .distinct()
+            )
+        ).all()
+        await session.execute(
+            delete(KbChunk).where(
+                KbChunk.project_id == project_id,
+                (KbChunk.document_id.in_(ids))
+                | (KbChunk.generation_id.in_(plan["cancelled_generations"])),
+            )
+        )
+        await session.execute(
+            delete(KbDocument).where(KbDocument.project_id == project_id, KbDocument.id.in_(ids))
+        )
+        owned = select(KnowledgeEmbeddingCacheSource.cache_key).where(
+            KnowledgeEmbeddingCacheSource.project_id == project_id,
+        )
+        await session.execute(
+            delete(KnowledgeEmbeddingCache).where(
+                KnowledgeEmbeddingCache.project_id == project_id,
+                KnowledgeEmbeddingCache.cache_key.in_(keys),
+                KnowledgeEmbeddingCache.cache_key.not_in(owned),
+            )
+        )
+        await session.execute(
+            delete(CatalogUploadPart).where(
+                CatalogUploadPart.project_id == project_id, CatalogUploadPart.upload_id.in_(uploads)
+            )
+        )
+        await session.execute(
+            delete(CatalogUploadSession).where(
+                CatalogUploadSession.project_id == project_id, CatalogUploadSession.id.in_(uploads)
+            )
+        )
+        await session.execute(
+            update(KnowledgeGeneration)
+            .where(
+                KnowledgeGeneration.project_id == project_id,
+                KnowledgeGeneration.id.in_(affected),
+            )
+            .values(
+                search_checked_at=None,
+                search_integrity_status="unknown",
+                search_integrity_error=None,
+            )
+        )
+        record = await session.get(KnowledgeDocumentDeletion, deletion_id)
+        record.status, record.error_code, record.completed_at = "completed", None, datetime.now(UTC)
+        record.manifest = {
+            "documents": [{"id": row["id"], "version": row["version"]} for row in plan["documents"]]
+        }
+
+
+async def persist_knowledge_vector(
+    session, *, project_id, cache_key, operation_id, source_document_id, vector, valid
+):
+    row = await session.scalar(
+        select(KnowledgeEmbeddingCache)
+        .where(
+            KnowledgeEmbeddingCache.project_id == project_id,
+            KnowledgeEmbeddingCache.cache_key == cache_key,
+        )
+        .with_for_update()
+    )
+    if row is None or row.operation_id != operation_id:
+        live = await session.scalar(
+            select(KbDocument.id).where(
+                KbDocument.project_id == project_id,
+                KbDocument.id == source_document_id,
+                KbDocument.deleted_at.is_(None),
+            )
+        )
+        if live is None:
+            return  # Settlement still commits; erased sources never recreate paid-result rows.
+        raise RuntimeError("Knowledge paid result fence changed")
+    live = await session.scalar(
+        select(KnowledgeEmbeddingCacheSource.document_id)
+        .join(
+            KbDocument,
+            (KbDocument.project_id == KnowledgeEmbeddingCacheSource.project_id)
+            & (KbDocument.id == KnowledgeEmbeddingCacheSource.document_id),
+        )
+        .where(
+            KnowledgeEmbeddingCacheSource.project_id == project_id,
+            KnowledgeEmbeddingCacheSource.cache_key == cache_key,
+            KbDocument.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    if live is None:
+        await session.delete(row)
+        return
+    row.status, row.vector = ("ready", list(vector)) if valid else ("invalid", None)
+
+
+async def require_visible_knowledge_write(session, project_id, generation_id, documents):
+    from ai_seller_core.persistence.search_index import SearchIndexOperationError
+
+    ids = [document["chunk_id"] for document in documents]
+    rows = (
+        await session.execute(
+            select(KbChunk.id, KbChunk.document_id)
+            .join(
+                KbDocument,
+                (KbDocument.project_id == KbChunk.project_id)
+                & (KbDocument.id == KbChunk.document_id),
+            )
+            .where(
+                KbChunk.project_id == project_id,
+                KbChunk.generation_id == generation_id,
+                KbChunk.id.in_(ids),
+                KbDocument.deleted_at.is_(None),
+                KbDocument.status == "active",
+            )
+        )
+    ).all()
+    visible = dict(rows)
+    tombstones = await session.scalar(
+        select(KnowledgeDocumentDeletion.id)
+        .where(KnowledgeDocumentDeletion.project_id == project_id)
+        .limit(1)
+    )
+    for document in documents:
+        source = document.get("document_id")
+        if source is not None:
+            if visible.get(document["chunk_id"]) != source:
+                raise SearchIndexOperationError("Knowledge source is no longer visible")
+        elif tombstones is not None and document["chunk_id"] not in visible:
+            raise SearchIndexOperationError("Legacy knowledge write requires a visible source")

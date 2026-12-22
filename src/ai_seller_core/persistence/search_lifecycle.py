@@ -15,13 +15,15 @@ def project_search_lock(project_id):
 
 
 @asynccontextmanager
-async def project_search_guard(session_factory, project_id, *, cleanup=False):
+async def project_search_guard(
+    session_factory, project_id, *, cleanup=False, document_cleanup=False
+):
     # A session-level advisory lock survives commit; no MVCC transaction is kept
     # open while Meilisearch accepts the write or while external cleanup runs.
     async with session_factory() as session:
         engine = session.bind
     async with engine.connect() as connection:
-        shared = "" if cleanup else "_shared"
+        shared = "" if cleanup or document_cleanup else "_shared"
         locked = False
         acquisition_confirmed = False
         try:
@@ -37,7 +39,12 @@ async def project_search_guard(session_factory, project_id, *, cleanup=False):
                 text("SELECT status FROM projects WHERE id=:project"), {"project": project_id}
             )
             await connection.commit()
-            if status != ("archived" if cleanup else "active"):
+            allowed = (
+                {"active", "archived"}
+                if document_cleanup
+                else {"archived" if cleanup else "active"}
+            )
+            if status not in allowed:
                 raise SearchIndexOperationError("Project search lifecycle state changed")
             yield connection
         finally:

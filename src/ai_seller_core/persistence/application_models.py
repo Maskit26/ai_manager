@@ -58,6 +58,7 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "project.updated": {"changed_fields"},
     "project.dialog_settings.updated": {"revision"},
     "project.knowledge_settings.updated": {"revision"},
+    "knowledge.document.deletion_requested": {"operation_id", "versions"},
     "project.restored": {"from_status", "to_status"},
     "billing.subscription_change_scheduled": {
         "from_tariff_plan_id",

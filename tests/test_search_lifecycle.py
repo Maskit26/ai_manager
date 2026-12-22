@@ -346,7 +346,7 @@ def test_search_lifecycle_live(tmp_path, monkeypatch):
                                 "knowledge.search", {"query": "fact", "top_k": 1}, "probe"
                             ),
                         )
-                        assert result["outcome"] == "unavailable" and not result["chunks"]
+                        assert result == {"outcome": "unavailable", "error_code": "tool_not_ready"}
                         # An in-flight writer prevents cleanup; its connection is idle over I/O.
                         private = Path(cfg.catalog_upload_storage_root)
                         for p in (project, other):

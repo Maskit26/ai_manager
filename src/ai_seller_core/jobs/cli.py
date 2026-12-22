@@ -84,10 +84,16 @@ def build_handlers(
         session_factory=session_factory,
         settings=settings,
     )
-    from ai_seller_core.jobs.knowledge_reindex import build_knowledge_document_handler
+    from ai_seller_core.jobs.knowledge_reindex import (
+        build_knowledge_document_delete_handler,
+        build_knowledge_document_handler,
+    )
 
     catalog_handlers["knowledge_document_process"] = build_knowledge_document_handler(
         session_factory=session_factory, settings=settings
+    )
+    catalog_handlers["knowledge_document_delete"] = build_knowledge_document_delete_handler(
+        session_factory=session_factory, settings=settings, search_index=knowledge_search_index
     )
     billing_session_factory = (
         session_factory if settings.app_env not in {"local", "development", "test"} else None

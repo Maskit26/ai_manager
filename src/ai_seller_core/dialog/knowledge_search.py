@@ -79,6 +79,7 @@ def build_knowledge_search_executor(
                         KbChunk.project_id == context.project_id,
                         KbChunk.generation_id == generation.id,
                         KbDocument.status == "active",
+                        KbDocument.deleted_at.is_(None),
                         Project.status == "active",
                     )
                     .limit(1)
@@ -168,6 +169,7 @@ def build_knowledge_search_executor(
                         KbChunk.generation_id == generation_id,
                         KbChunk.id.in_(point_ids),
                         KbDocument.status == "active",
+                        KbDocument.deleted_at.is_(None),
                         Project.status == "active",
                         KnowledgeGeneration.status == "active",
                     )

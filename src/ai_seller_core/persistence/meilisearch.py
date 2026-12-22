@@ -442,6 +442,11 @@ class MeilisearchIndex:
                     "_vectors": {space: vector},
                 }
             )
+            if "document_id" in payload:
+                source_id = payload["document_id"]
+                if not isinstance(source_id, str) or not 1 <= len(source_id) <= 36:
+                    raise ValueError("Invalid knowledge document identity")
+                output[-1]["document_id"] = source_id
             if "projection_hash" in payload:
                 projection_hash = payload["projection_hash"]
                 if (
@@ -472,7 +477,6 @@ class MeilisearchIndex:
                 body=output,
             )
         )
-
 
     async def search_knowledge_documents(
         self,
@@ -543,6 +547,97 @@ class MeilisearchIndex:
         except SearchIndexOperationError as error:
             raise SearchIndexCleanupError("Search index cleanup was not confirmed") from error
 
+    async def delete_knowledge_document_versions(
+        self, *, project_id, document_ids, legacy_ids, legacy_limits
+    ):
+        """Erase a logical source, including legacy projections without source metadata."""
+        import asyncio
+        from uuid import NAMESPACE_URL, uuid5
+
+        async def points():
+            offset = 0
+            while True:
+                result = await self._request(
+                    "POST",
+                    f"indexes/{self.knowledge}/documents/fetch",
+                    body={
+                        "filter": _scope(project_id, None, "kb_chunk"),
+                        "offset": offset,
+                        "limit": 500,
+                        "fields": [
+                            "id",
+                            "chunk_id",
+                            "generation_id",
+                            "project_id",
+                            "object_type",
+                            "document_id",
+                        ],
+                    },
+                )
+                rows = result.get("results")
+                if not isinstance(rows, list):
+                    raise SearchIndexCleanupError("Knowledge erasure verification is unavailable")
+                for row in rows:
+                    if (
+                        row.get("project_id") != project_id
+                        or row.get("object_type") != "kb_chunk"
+                        or not all(
+                            isinstance(row.get(key), str) and row[key]
+                            for key in ("id", "chunk_id", "generation_id")
+                        )
+                    ):
+                        raise SearchIndexCleanupError("Knowledge erasure scope is unconfirmed")
+                    yield row
+                if len(rows) < 500:
+                    return
+                offset += len(rows)
+
+        targets, legacy = set(), {}
+        async for point in points():
+            if point.get("document_id") in document_ids:
+                targets.add(point["id"])
+            elif point.get("document_id") is None:
+                if point["generation_id"] + ":" + point["chunk_id"] in legacy_ids:
+                    targets.add(point["id"])
+                else:
+                    legacy.setdefault(point["generation_id"], {}).setdefault(
+                        point["chunk_id"], []
+                    ).append(point["id"])
+        for generation_id, pending in legacy.items():
+            bound = legacy_limits.get(generation_id, 0)
+            if type(bound) is not int or bound < 0:
+                raise SearchIndexCleanupError("Invalid legacy knowledge erasure bound")
+            # Old failed generations may have lost their SQL chunks before a write task finished.
+            # Original deterministic chunk IDs remain recoverable from the frozen count.
+            for document_id in sorted(document_ids):
+                for index in range(bound):
+                    chunk_id = str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            f"knowledge:{project_id}:{generation_id}:{document_id}:{index}",
+                        )
+                    )
+                    targets.update(pending.pop(chunk_id, ()))
+                    if index % 512 == 0:
+                        await asyncio.sleep(0)
+                if not pending:
+                    break
+        ordered = sorted(targets)
+        try:
+            for start in range(0, len(ordered), 500):
+                await self._wait(
+                    await self._request(
+                        "POST",
+                        f"indexes/{self.knowledge}/documents/delete-batch",
+                        body=ordered[start : start + 500],
+                    )
+                )
+            async for point in points():
+                if point["id"] in targets or point.get("document_id") in document_ids:
+                    raise SearchIndexCleanupError("Knowledge erasure was not confirmed")
+        except SearchIndexOperationError as error:
+            raise SearchIndexCleanupError("Knowledge erasure was not confirmed") from error
+
     async def delete_knowledge_generation(self, *, project_id: str, generation_id: str):
         await self._delete(self.knowledge, _scope(project_id, generation_id))
 
@@ -558,7 +653,6 @@ class MeilisearchIndex:
             return await self._submit_catalog_operation(
                 session_factory, project_id=project_id, operation_id=operation_id
             )
-
 
     async def _submit_catalog_operation(self, session_factory, *, project_id, operation_id):
         """Persist submitting before I/O, then the receipt; never resend an ambiguous write.
@@ -678,7 +772,6 @@ class MeilisearchIndex:
             if operation.status == "failed":
                 operation.completed_at = datetime.now(UTC)
         return uid
-
 
     async def catalog_vector_spaces(self):
         spaces = await self._request("GET", f"indexes/{self.products}/settings/embedders")
@@ -831,7 +924,6 @@ class MeilisearchIndex:
                 operation.available_at = datetime.now(UTC) + timedelta(seconds=delay)
             return operation.status
 
-
     async def _tracked_knowledge_upsert(self, factory, project_id, generation_id, key, documents):
         from sqlalchemy import select
 
@@ -851,6 +943,11 @@ class MeilisearchIndex:
             raise ValueError("A durable knowledge write identity is required")
         async with project_search_guard(factory, project_id):
             async with factory() as session, session.begin():
+                from ai_seller_core.persistence.knowledge_service import (
+                    require_visible_knowledge_write,
+                )
+
+                await require_visible_knowledge_write(session, project_id, generation_id, documents)
                 operation = await session.scalar(
                     select(KnowledgeIndexOperation)
                     .where(
@@ -873,7 +970,22 @@ class MeilisearchIndex:
                     fresh = True
                 else:
                     fresh = False
-                    if operation.request_hash != digest or operation.generation_id != generation_id:
+                    legacy_digest = hashlib.sha256(
+                        json.dumps(
+                            [
+                                {k: v for k, v in document.items() if k != "document_id"}
+                                for document in documents
+                            ],
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        ).encode()
+                    ).hexdigest()
+                    if (
+                        operation.request_hash not in {digest, legacy_digest}
+                        or operation.generation_id != generation_id
+                    ):
                         raise SearchIndexOperationError("Knowledge search receipt identity changed")
                 uid, operation_id = operation.task_uid, operation.id
                 if not fresh and uid is None:
@@ -904,8 +1016,7 @@ class MeilisearchIndex:
                 operation = await session.get(KnowledgeIndexOperation, operation_id)
                 operation.status = "succeeded"
 
-
-    async def confirm_project_writes(self, factory, project_id):
+    async def confirm_project_writes(self, factory, project_id, *, knowledge_only=False):
         """Called under the exclusive purge barrier; never cancel another tenant's tasks."""
         from sqlalchemy import select
 
@@ -920,6 +1031,7 @@ class MeilisearchIndex:
                     await session.scalars(
                         select(CatalogIndexOperation).where(
                             CatalogIndexOperation.project_id == project_id,
+                            not knowledge_only,
                             CatalogIndexOperation.status.not_in(["pending", "succeeded"]),
                         )
                     )
@@ -948,7 +1060,6 @@ class MeilisearchIndex:
                     raise SearchIndexCleanupError("A project search write is still pending")
             except SearchIndexOperationError as error:
                 raise SearchIndexCleanupError("A project search receipt is unconfirmed") from error
-
 
     async def knowledge_fingerprint(self, *, project_id, generation_id):
         """Verify every KB projection, independent of the ranked search window."""
@@ -999,7 +1110,6 @@ class MeilisearchIndex:
         if type(total) is not int or total < 0 or data.get("results") != []:
             raise SearchIndexOperationError("Invalid scoped document count")
         return total
-
 
 
 @asynccontextmanager
