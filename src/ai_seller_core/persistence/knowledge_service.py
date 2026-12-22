@@ -616,20 +616,6 @@ async def attach_document(session, principal, project_id, body, *, expected, key
     return data
 
 
-async def cleanup_knowledge_orphans(factory, settings):
-    from datetime import UTC, datetime, timedelta
-
-    storage = LocalCatalogStorage(Path(settings.knowledge_storage_root))
-    async with factory() as session, session.begin():
-        keys = (
-            await session.scalars(
-                select(KbDocument.storage_key).where(KbDocument.storage_key.is_not(None))
-            )
-        ).all()
-    active = {key.rsplit("/", 1)[0] for key in keys}
-    await storage.cleanup_orphans(active, datetime.now(UTC) - timedelta(hours=24))
-
-
 def knowledge_chunk_budget(model=None):
     """Index chunks depend on the embedding space, not mutable runtime RAG settings."""
     budget = 4000

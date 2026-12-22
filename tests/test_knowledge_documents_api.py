@@ -295,19 +295,13 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
                 (orphan / "assembled").write_bytes(b"orphan")
                 old = (datetime.now(UTC) - timedelta(days=2)).timestamp()
                 os.utime(orphan, (old, old))
+                from ai_seller_core.jobs.catalog_upload_cleanup import run_maintenance
                 from ai_seller_core.persistence.catalog_pipeline_models import CatalogUploadSession
-                from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
-                async with factory() as db:
-                    sessions = (await db.scalars(select(CatalogUploadSession))).all()
-                active = {f"{UUID(u.project_id).hex}/{UUID(u.id).hex}" for u in sessions}
-                await LocalCatalogStorage(tmp_path / "private").cleanup_orphans(
-                    active, datetime.now(UTC) - timedelta(days=1)
-                )
+                await run_maintenance(factory, cfg)
                 assert not orphan.exists()
                 assert len(list((tmp_path / "private").rglob("assembled"))) == originals_before
                 # TTL reclaims unbound files but never the originals owned by documents.
-                from ai_seller_core.persistence.price_service import cleanup_uploads
 
                 async with factory() as db, db.begin():
                     await db.execute(
@@ -316,7 +310,7 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
                             + text("interval '1 microsecond'")
                         )
                     )
-                await cleanup_uploads(factory, cfg, LocalCatalogStorage(tmp_path / "private"))
+                await run_maintenance(factory, cfg)
                 assert len(list((tmp_path / "private").rglob("assembled"))) == 4
                 from ai_seller_core.jobs.knowledge_reindex import build_knowledge_document_handler
                 from ai_seller_core.persistence.catalog_models import KbChunk

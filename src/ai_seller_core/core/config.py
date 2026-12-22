@@ -62,7 +62,6 @@ class Settings(BaseSettings):
             "UPLOAD_STORAGE_ROOT", "CATALOG_UPLOAD_STORAGE_ROOT", "catalog_upload_storage_root"
         ),
     )
-    knowledge_storage_root: str = ".runtime/knowledge_documents"
     knowledge_parse_memory_bytes: int = Field(
         default=512 * 1024**2, ge=128 * 1024**2, le=2 * 1024**3
     )

@@ -731,12 +731,7 @@ def build_knowledge_document_handler(*, session_factory, settings):
                     raise ExtractionError(budget_error)
                 if not snapshot["key"] or not snapshot["checksum"]:
                     raise ExtractionError("knowledge_document_original_unavailable")
-                root = (
-                    settings.catalog_upload_storage_root
-                    if snapshot["metadata"].get("upload_id")
-                    else settings.knowledge_storage_root
-                )
-                store = LocalCatalogStorage(Path(root))
+                store = LocalCatalogStorage(Path(settings.catalog_upload_storage_root))
                 result = await extract_document(
                     store.path(snapshot["key"]),
                     snapshot["format"],

@@ -27,9 +27,6 @@ async def run_maintenance(factory, settings):
     from ai_seller_core.persistence.price_service import cleanup_uploads
 
     await cleanup_uploads(factory, settings, storage)
-    from ai_seller_core.persistence.knowledge_service import cleanup_knowledge_orphans
-
-    await cleanup_knowledge_orphans(factory, settings)
     count = await cleanup_catalog_uploads(factory, settings, storage)
     async with factory() as session, session.begin():
         uploads = (await session.scalars(select(CatalogUploadSession))).all()
