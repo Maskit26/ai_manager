@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.provider_errors import LLMProviderCallError
 from ai_seller_core.dialog.provider_service import run_billed_embedding_call
+from ai_seller_core.jobs.context import job_execution, require_job_lease
+from ai_seller_core.knowledge.chunking import prepare_chunks
+from ai_seller_core.knowledge.readers import ExtractionError, extract_document
 from ai_seller_core.persistence.billing_models import LlmModel
 from ai_seller_core.persistence.catalog_models import (
     KbChunk,
@@ -19,13 +23,18 @@ from ai_seller_core.persistence.catalog_models import (
     KnowledgeGeneration,
     ProjectKnowledgeSettings,
 )
-from ai_seller_core.persistence.knowledge_chunking import split_knowledge_text
+from ai_seller_core.persistence.knowledge_service import (
+    get_active_knowledge_settings,
+    knowledge_chunk_budget,
+    mark_document_failed,
+)
 from ai_seller_core.persistence.models import AuditLog, Project
 from ai_seller_core.persistence.search_index import (
     ProjectSearchIndex,
     SearchIndexCleanupError,
     SearchIndexOperationError,
 )
+from ai_seller_core.prices.upload_storage import LocalCatalogStorage
 
 _EMBEDDING_BATCH_SIZE = 32
 
@@ -130,11 +139,27 @@ def build_knowledge_reindex_handler(
                         )
                     ).all()
                 )
-                chunks = [
-                    (document.id, index, content)
-                    for document in documents
-                    for index, content in enumerate(split_knowledge_text(document.content or ""))
-                ]
+                latest = {}
+                for document in documents:
+                    previous = latest.get(document.source_key)
+                    if previous is None or document.version > previous.version:
+                        latest[document.source_key] = document
+                try:
+                    chunks, chunk_meta = [], {}
+                    for document in sorted(latest.values(), key=lambda row: row.id):
+                        prepared = prepare_chunks(
+                            document.content or "",
+                            document.source_metadata.get("_extraction_spans", []),
+                            max_tokens=knowledge_chunk_budget(model),
+                        )
+                        for index, item in enumerate(prepared):
+                            chunks.append((document.id, index, item["content"]))
+                            chunk_meta[(document.id, index)] = item
+                except ValueError:
+                    generation.status = "failed"
+                    generation.error_code = "knowledge_chunk_limit_invalid"
+                    generation.completed_at = datetime.now(UTC)
+                    return
                 if not chunks:
                     generation.status = "failed"
                     generation.error_code = "knowledge_documents_required"
@@ -275,6 +300,10 @@ def build_knowledge_reindex_handler(
                             generation_id=generation_id,
                             chunk_index=chunk_index,
                             content=content,
+                            content_hash=chunk_meta[(document_id, chunk_index)]["content_hash"],
+                            source_metadata=chunk_meta[(document_id, chunk_index)][
+                                "source_metadata"
+                            ],
                             vector_id=vector_id,
                         )
                     )
@@ -590,12 +619,12 @@ async def _activate_generation(
                         embedding_model_id=current.embedding_model_id,
                         embedding_model_version=current.embedding_model_version,
                         active_generation_id=generation_id,
-                rag_mode=current.rag_mode,
-                search_type=current.search_type,
-                relevance_threshold=current.relevance_threshold,
-                max_chunks=current.max_chunks,
-                max_chunk_chars=current.max_chunk_chars,
-                token_budget=current.token_budget,
+                        rag_mode=current.rag_mode,
+                        search_type=current.search_type,
+                        relevance_threshold=current.relevance_threshold,
+                        max_chunks=current.max_chunks,
+                        max_chunk_chars=current.max_chunk_chars,
+                        token_budget=current.token_budget,
                         created_by=requested_by,
                     )
                 )
@@ -631,3 +660,158 @@ async def _activate_generation(
                     )
                     if generation is not None:
                         generation.error_code = "generation_cleanup_failed"
+
+
+def build_knowledge_document_handler(*, session_factory, settings):
+    async def handle(payload):
+        context = job_execution.get()
+        if context is None:
+            raise RuntimeError("Document processing requires a job lease")
+        project_id, document_id = payload["project_id"], payload["document_id"]
+        # A separate transaction holds one of three project slots. It holds no row
+        # locks while parsing, and releases the slot on success, error or cancellation.
+        async with session_factory() as admission, admission.begin():
+            acquired = False
+            for slot in range(3):
+                acquired = await admission.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key,0))"),
+                    {"key": f"knowledge-document:{project_id}:{slot}"},
+                )
+                if acquired:
+                    break
+            if not acquired:
+                async with session_factory() as session, session.begin():
+                    job = await require_job_lease(session, project_id=project_id, context=context)
+                    job.status = "pending"
+                    job.available_at = datetime.now(UTC) + timedelta(seconds=2)
+                    job.lease_owner = None
+                    job.lease_until = None
+                    job.attempts = max(0, job.attempts - 1)
+                return
+            async with session_factory() as session, session.begin():
+                await require_job_lease(session, project_id=project_id, context=context)
+                document = await session.scalar(
+                    select(KbDocument).where(
+                        KbDocument.project_id == project_id,
+                        KbDocument.id == document_id,
+                        KbDocument.operation_id == context.id,
+                    )
+                )
+                if document is None or document.status != "processing":
+                    return
+                project_status = await session.scalar(
+                    select(Project.status).where(Project.id == project_id)
+                )
+                current = await get_active_knowledge_settings(session, project_id=project_id)
+                model = (
+                    await session.scalar(
+                        select(LlmModel).where(
+                            LlmModel.model_id == current.embedding_model_id,
+                            LlmModel.version == current.embedding_model_version,
+                        )
+                    )
+                    if current and current.embedding_model_id
+                    else None
+                )
+                snapshot = {
+                    "key": document.storage_key,
+                    "checksum": document.checksum_sha256,
+                    "format": document.format,
+                    "metadata": dict(document.source_metadata),
+                }
+                try:
+                    budget = knowledge_chunk_budget(model)
+                    budget_error = None
+                except ValueError:
+                    budget, budget_error = 4000, "knowledge_document_token_limit_invalid"
+            try:
+                if project_status != "active":
+                    raise ExtractionError("knowledge_document_project_inactive")
+                if budget_error:
+                    raise ExtractionError(budget_error)
+                if not snapshot["key"] or not snapshot["checksum"]:
+                    raise ExtractionError("knowledge_document_original_unavailable")
+                root = (
+                    settings.catalog_upload_storage_root
+                    if snapshot["metadata"].get("upload_id")
+                    else settings.knowledge_storage_root
+                )
+                store = LocalCatalogStorage(Path(root))
+                result = await extract_document(
+                    store.path(snapshot["key"]),
+                    snapshot["format"],
+                    snapshot["checksum"],
+                    max_tokens=budget,
+                    memory_bytes=settings.knowledge_parse_memory_bytes,
+                )
+            except ExtractionError as exc:
+                async with session_factory() as session, session.begin():
+                    await require_job_lease(session, project_id=project_id, context=context)
+                    await mark_document_failed(
+                        session,
+                        project_id=project_id,
+                        document_id=document_id,
+                        operation_id=context.id,
+                        code=exc.code,
+                    )
+                return
+            async with session_factory() as session, session.begin():
+                await require_job_lease(session, project_id=project_id, context=context)
+                project = await session.scalar(
+                    select(Project).where(Project.id == project_id).with_for_update(key_share=True)
+                )
+                document = await session.scalar(
+                    select(KbDocument)
+                    .where(
+                        KbDocument.project_id == project_id,
+                        KbDocument.id == document_id,
+                        KbDocument.operation_id == context.id,
+                    )
+                    .with_for_update()
+                )
+                if document is None or document.status != "processing":
+                    return
+                if project is None or project.status != "active":
+                    await mark_document_failed(
+                        session,
+                        project_id=project_id,
+                        document_id=document_id,
+                        operation_id=context.id,
+                        code="knowledge_document_project_inactive",
+                    )
+                    return
+                await session.execute(
+                    delete(KbChunk).where(
+                        KbChunk.project_id == project_id,
+                        KbChunk.document_id == document_id,
+                        KbChunk.generation_id.is_(None),
+                    )
+                )
+                for index, chunk in enumerate(result["chunks"]):
+                    chunk_id = str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            f"knowledge-source:{project_id}:{document_id}:{index}:{chunk['content_hash']}",
+                        )
+                    )
+                    session.add(
+                        KbChunk(
+                            id=chunk_id,
+                            project_id=project_id,
+                            document_id=document_id,
+                            chunk_index=index,
+                            content=chunk["content"],
+                            content_hash=chunk["content_hash"],
+                            source_metadata=chunk["source_metadata"],
+                        )
+                    )
+                document.content = result["content"]
+                document.source_metadata = {
+                    **snapshot["metadata"],
+                    "_extraction_spans": result["spans"],
+                    "_chunk_token_limit": budget,
+                }
+                document.status = "active"
+                document.error_code = None
+
+    return handle

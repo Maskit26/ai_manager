@@ -506,6 +506,10 @@ class KbChunk(Base):
             postgresql_where=text("generation_id IS NOT NULL"),
         ),
         CheckConstraint("chunk_index >= 0", name="ck_kb_chunks_index"),
+        CheckConstraint(
+            "content_hash IS NULL OR content_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_kb_chunks_content_hash",
+        ),
         ForeignKeyConstraint(
             ["project_id"],
             ["projects.id"],
@@ -533,6 +537,10 @@ class KbChunk(Base):
     document_id: Mapped[str] = mapped_column(String(36), nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    source_metadata: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     vector_id: Mapped[str | None] = mapped_column(String(255))
     generation_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(

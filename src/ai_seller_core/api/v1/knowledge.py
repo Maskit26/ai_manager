@@ -19,6 +19,7 @@ from ai_seller_core.api.dependencies import (
 )
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.jobs.repository import enqueue_job
+from ai_seller_core.knowledge.chunking import split_knowledge_text
 from ai_seller_core.persistence import knowledge_service as service
 from ai_seller_core.persistence.access_policy import Principal, ProjectPermission
 from ai_seller_core.persistence.authorization_service import require_project_access
@@ -33,7 +34,6 @@ from ai_seller_core.persistence.dialog_settings_service import (
     DialogSettingsRevisionConflictError,
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
-from ai_seller_core.persistence.knowledge_chunking import split_knowledge_text
 from ai_seller_core.persistence.knowledge_service import (
     EmbeddingModelUnavailableError,
     KnowledgeDocumentsRequiredError,

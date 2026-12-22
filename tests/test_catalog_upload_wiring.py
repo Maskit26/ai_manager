@@ -4,12 +4,14 @@ import re
 import httpx
 
 from ai_seller_core.core.config import Settings
-from ai_seller_core.jobs.cli import build_handlers
+from ai_seller_core.jobs.cli import BACKGROUND_QUEUES, build_handlers
 from ai_seller_core.main import app
 from ai_seller_core.persistence.base import database_lifespan
 
 
 def test_catalog_upload_handlers_registered_in_both_profiles(tmp_path):
+    assert "knowledge_documents" in BACKGROUND_QUEUES
+
     async def verify():
         cfg = Settings().model_copy(
             update={"catalog_upload_storage_root": str(tmp_path / "private")}
@@ -23,6 +25,7 @@ def test_catalog_upload_handlers_registered_in_both_profiles(tmp_path):
                     llm_api_client=client,
                 )
                 for name in (
+                    "knowledge_document_process",
                     "upload_verify",
                     "catalog_upload_verify",
                     "catalog_upload_preview",

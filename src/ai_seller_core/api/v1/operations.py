@@ -193,6 +193,26 @@ async def get_operation_status(
             else None
         )
         result = None
+        if job.kind == "knowledge_document_process":
+            from ai_seller_core.persistence.catalog_models import KbDocument
+
+            document = await session.scalar(
+                select(KbDocument).where(
+                    KbDocument.project_id == job.project_id,
+                    KbDocument.operation_id == job.id,
+                )
+            )
+            if document is None or document.status == "failed":
+                public_status = "failed"
+                code = (
+                    document.error_code if document is not None else "knowledge_document_not_found"
+                )
+                error = OperationErrorRead(
+                    code=code
+                    if code and code.startswith("knowledge_document_")
+                    else "operation_failed",
+                    message="Не удалось обработать документ базы знаний.",
+                )
         if job.kind == "catalog_search_query":
             from ai_seller_core.jobs.catalog_search import operation_search_result
 

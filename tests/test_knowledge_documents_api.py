@@ -2,9 +2,7 @@
 
 import asyncio
 import hashlib
-import io
 import os
-import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -36,7 +34,7 @@ from ai_seller_core.persistence.models import (
 )
 
 
-def test_document_intake_real_database(tmp_path):
+def test_document_intake_real_database(tmp_path, knowledge_file_factory):
     async def verify():
         cfg = Settings().model_copy(
             update={"catalog_upload_storage_root": str(tmp_path / "private")}
@@ -249,18 +247,13 @@ def test_document_intake_real_database(tmp_path):
                 assert (await upload(content=b"\x00\xff", key="binary")).status_code == 415
                 assert (await upload(content=b"", key="empty")).status_code == 422
                 assert (await upload(content=b"x" * 50_000_001, key="large")).status_code == 413
-                pdf = await upload(name="guide.pdf", content=b"%PDF-1.7\n%%EOF", key="pdf")
+                pdf = await upload(
+                    name="guide.pdf", content=knowledge_file_factory["pdf"](), key="pdf"
+                )
                 assert pdf.status_code == 202, pdf.text
-                stream = io.BytesIO()
-                with zipfile.ZipFile(stream, "w") as archive:
-                    archive.writestr(
-                        "[Content_Types].xml",
-                        "<Types><Override "
-                        'PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-'
-                        'officedocument.wordprocessingml.document.main+xml"/></Types>',
-                    )
-                    archive.writestr("word/document.xml", "<document/>")
-                docx = await upload(name="guide.docx", content=stream.getvalue(), key="docx")
+                docx = await upload(
+                    name="guide.docx", content=knowledge_file_factory["docx"](), key="docx"
+                )
                 assert docx.status_code == 202, docx.text
                 assert (await upload(key="quota")).status_code == 409
                 replacement = await upload(
@@ -325,6 +318,114 @@ def test_document_intake_real_database(tmp_path):
                     )
                 await cleanup_uploads(factory, cfg, LocalCatalogStorage(tmp_path / "private"))
                 assert len(list((tmp_path / "private").rglob("assembled"))) == 4
+                from ai_seller_core.jobs.knowledge_reindex import build_knowledge_document_handler
+                from ai_seller_core.persistence.catalog_models import KbChunk
+
+                processor = Worker(
+                    queue="knowledge_documents",
+                    settings=cfg,
+                    session_factory=factory,
+                    handlers={
+                        "knowledge_document_process": build_knowledge_document_handler(
+                            session_factory=factory, settings=cfg
+                        )
+                    },
+                )
+                async with factory() as slots, slots.begin():
+                    for slot in range(3):
+                        await slots.execute(
+                            text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                            {"key": f"knowledge-document:{project}:{slot}"},
+                        )
+                    busy = await processor._claim()
+                    assert busy is not None
+                    await processor._execute(busy)
+                    queued = await client.get("/api/v1/operations/" + busy.id)
+                    assert queued.json()["status"] == "queued"
+                async with factory() as db, db.begin():
+                    deferred = await db.get(BackgroundJob, busy.id)
+                    assert deferred.attempts == 0
+                    deferred.available_at = datetime.now(UTC)
+                for _ in range(4):
+                    job = await processor._claim()
+                    assert job is not None
+                    await processor._execute(job)
+                    operation = await client.get("/api/v1/operations/" + job.id)
+                    assert operation.json()["status"] == "succeeded", operation.text
+                assert await processor._claim() is None
+                async with factory() as db, db.begin():
+                    documents = (await db.scalars(select(KbDocument))).all()
+                    assert all(row.status == "active" and row.content for row in documents)
+                    chunks = (await db.scalars(select(KbChunk))).all()
+                    assert chunks and all(c.generation_id is None for c in chunks)
+                    ids = {c.id for c in chunks}
+                    assert all(
+                        c.content_hash == hashlib.sha256(c.content.encode()).hexdigest()
+                        for c in chunks
+                    )
+                    assert all(c.source_metadata["spans"] for c in chunks)
+                    assert "private@example.test" not in " ".join(c.content for c in chunks)
+                    first_job = await db.get(BackgroundJob, documents[0].operation_id)
+                    first_job.status = "pending"
+                    first_job.available_at = datetime.now(UTC)
+                retried = await processor._claim()
+                assert retried is not None
+                await processor._execute(retried)
+                async with factory() as db:
+                    assert set((await db.scalars(select(KbChunk.id))).all()) == ids
+
+                async def failed_replacement(previous, data, name, key, code):
+                    accepted = await upload(
+                        name=name,
+                        content=data,
+                        key=key,
+                        data={"replaces_document_id": previous["document_id"]},
+                        headers={"If-Match": f'"{previous["version"]}"'},
+                    )
+                    assert accepted.status_code == 202, accepted.text
+                    job = await processor._claim()
+                    assert job is not None and job.id == accepted.json()["operation_id"]
+                    await processor._execute(job)
+                    operation = await client.get("/api/v1/operations/" + job.id)
+                    assert operation.json()["status"] == "failed", operation.text
+                    assert operation.json()["error"]["code"] == code
+                    card = await client.get(base + "/" + accepted.json()["document_id"])
+                    assert card.json()["status"] == "failed"
+                    return accepted.json()
+
+                failed = await failed_replacement(
+                    pdf.json(),
+                    knowledge_file_factory["pdf"](encrypted=True),
+                    "protected.pdf",
+                    "protected",
+                    "knowledge_document_protected",
+                )
+                failed = await failed_replacement(
+                    failed,
+                    b"%PDF-1.7 broken",
+                    "corrupt.pdf",
+                    "corrupt",
+                    "knowledge_document_corrupt",
+                )
+                await failed_replacement(
+                    failed,
+                    knowledge_file_factory["pdf"](blank=True),
+                    "blank.pdf",
+                    "blank",
+                    "knowledge_document_pdf_no_text",
+                )
+                failed = await failed_replacement(
+                    replacement.json(),
+                    b"a" * 500001,
+                    "too-long.txt",
+                    "too-long",
+                    "knowledge_document_limit_exceeded",
+                )
+                await failed_replacement(
+                    failed, b" \n ", "empty.txt", "whitespace", "knowledge_document_empty"
+                )
+                old_pdf = await client.get(base + "/" + pdf.json()["document_id"])
+                assert old_pdf.json()["status"] == "active"
                 async with factory() as db:
                     rows = (await db.scalars(select(KbDocument))).all()
                     assert all((tmp_path / "private" / row.storage_key).is_file() for row in rows)

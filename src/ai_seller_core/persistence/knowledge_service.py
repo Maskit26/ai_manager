@@ -276,8 +276,8 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
 
     from sqlalchemy import func
 
+    from ai_seller_core.knowledge.chunking import prepare_chunks
     from ai_seller_core.persistence.catalog_models import CatalogSource, KbDocument, Product
-    from ai_seller_core.persistence.knowledge_chunking import split_knowledge_text
     from ai_seller_core.persistence.usage_service import calculate_llm_cost
 
     current = await get_active_knowledge_settings(session, project_id=project_id)
@@ -328,16 +328,24 @@ async def estimate_embedding_rebuild(session, *, project_id, expected_revision, 
         else:
             count = 0
             result = await session.stream_scalars(
-                select(KbDocument.content)
+                select(KbDocument)
                 .where(
                     KbDocument.project_id == project_id,
                     KbDocument.status == "active",
                     KbDocument.content.is_not(None),
                 )
+                .order_by(KbDocument.source_key, KbDocument.version.desc())
+                .distinct(KbDocument.source_key)
                 .execution_options(yield_per=100)
             )
-            async for content in result:
-                count += len(split_knowledge_text(content))
+            async for document in result:
+                count += len(
+                    prepare_chunks(
+                        document.content,
+                        document.source_metadata.get("_extraction_spans", []),
+                        max_tokens=knowledge_chunk_budget(price),
+                    )
+                )
         results.append(
             {
                 "domain": domain,
@@ -388,7 +396,9 @@ def fail(status, code):
 def read_document(row):
     data = {name: getattr(row, name) for name in PUBLIC_FIELDS}
     data["source_metadata"] = {
-        key: value for key, value in row.source_metadata.items() if key != "upload_id"
+        key: value
+        for key, value in row.source_metadata.items()
+        if key != "upload_id" and not key.startswith("_")
     }
     return data
 
@@ -618,3 +628,38 @@ async def cleanup_knowledge_orphans(factory, settings):
         ).all()
     active = {key.rsplit("/", 1)[0] for key in keys}
     await storage.cleanup_orphans(active, datetime.now(UTC) - timedelta(hours=24))
+
+
+def knowledge_chunk_budget(model=None):
+    """Index chunks depend on the embedding space, not mutable runtime RAG settings."""
+    budget = 4000
+    window = model.capabilities.get("context_window_tokens") if model is not None else None
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        budget = min(budget, window)
+    if budget <= 32:
+        raise ValueError("Embedding context cannot fit document chunks")
+    return budget
+
+
+async def mark_document_failed(session, *, project_id, document_id, operation_id, code):
+    from sqlalchemy import delete
+
+    from ai_seller_core.persistence.catalog_models import KbChunk
+
+    query = select(KbDocument).where(
+        KbDocument.project_id == project_id, KbDocument.operation_id == operation_id
+    )
+    if document_id is not None:
+        query = query.where(KbDocument.id == document_id)
+    document = await session.scalar(query.with_for_update())
+    if document is not None and document.status == "processing":
+        document.status = "failed"
+        document.error_code = code
+        document.content = None
+        await session.execute(
+            delete(KbChunk).where(
+                KbChunk.project_id == project_id,
+                KbChunk.document_id == document.id,
+                KbChunk.generation_id.is_(None),
+            )
+        )

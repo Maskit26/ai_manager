@@ -63,6 +63,9 @@ class Settings(BaseSettings):
         ),
     )
     knowledge_storage_root: str = ".runtime/knowledge_documents"
+    knowledge_parse_memory_bytes: int = Field(
+        default=512 * 1024**2, ge=128 * 1024**2, le=2 * 1024**3
+    )
     catalog_upload_part_bytes: int = Field(default=8 * 1024**2, ge=64 * 1024, le=8 * 1024**2)
     catalog_upload_file_bytes: int = Field(default=64 * 1024**2, ge=1)
     catalog_upload_import_bytes: int = Field(default=256 * 1024**2, ge=1)

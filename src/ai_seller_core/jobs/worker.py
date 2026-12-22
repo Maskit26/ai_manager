@@ -252,6 +252,16 @@ class Worker:
                         now=now,
                     )
                 job.status = "dead_letter"
+                if job.kind == "knowledge_document_process":
+                    from ai_seller_core.persistence.knowledge_service import mark_document_failed
+
+                    await mark_document_failed(
+                        session,
+                        project_id=job.project_id,
+                        document_id=None,
+                        operation_id=job.id,
+                        code="knowledge_document_processing_failed",
+                    )
                 if job.kind in {"catalog_sync_revision", "reindex_catalog"}:
                     from ai_seller_core.jobs.catalog_indexing import import_status, schedule_catchup
                     from ai_seller_core.persistence.catalog_pipeline_models import CatalogGeneration

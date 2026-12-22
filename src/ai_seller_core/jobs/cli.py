@@ -26,6 +26,7 @@ BACKGROUND_QUEUES = (
     "catalog_sync",
     "catalog_reindex",
     "knowledge_reindex",
+    "knowledge_documents",
     "catalog_search",
 )
 
@@ -82,6 +83,11 @@ def build_handlers(
     catalog_handlers = build_catalog_upload_handlers(
         session_factory=session_factory,
         settings=settings,
+    )
+    from ai_seller_core.jobs.knowledge_reindex import build_knowledge_document_handler
+
+    catalog_handlers["knowledge_document_process"] = build_knowledge_document_handler(
+        session_factory=session_factory, settings=settings
     )
     billing_session_factory = (
         session_factory if settings.app_env not in {"local", "development", "test"} else None
