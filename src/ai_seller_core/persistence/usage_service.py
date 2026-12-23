@@ -33,7 +33,8 @@ _MAX_BIGINT = 2**63 - 1
 
 
 class PricingConfigurationError(ValueError):
-    pass
+    retryable = False
+    code = "model_pricing_not_configured"
 
 
 def _validate_token_count(value: int, field: str) -> None:

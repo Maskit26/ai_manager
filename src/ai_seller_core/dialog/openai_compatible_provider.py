@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, overload
 from uuid import uuid4
 
@@ -16,10 +17,46 @@ from ai_seller_core.dialog.model_contract import InputTokenEstimate, validate_mo
 from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
     LLMProviderCallError,
+    LLMProviderConfigurationError,
+    LLMProviderModelUnavailableError,
     LLMProviderTemporaryError,
 )
 from ai_seller_core.dialog.runtime import ModelTurn, ToolCall
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
+
+
+class ModelCatalogCache:
+    """Bounded, connection-specific catalog shared by runtime provider instances."""
+
+    def __init__(
+        self, *, ttl_seconds: float = 60.0, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        if ttl_seconds <= 0:
+            raise ValueError("Catalog TTL must be positive")
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._connection: tuple[str, ...] | None = None
+        self._model_ids: frozenset[str] = frozenset()
+        self._expires_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def get_model_ids(
+        self,
+        connection: tuple[str, ...],
+        loader: Callable[[], Awaitable[list[dict[str, object]]]],
+    ) -> frozenset[str]:
+        async with self._lock:
+            if self._connection != connection or self._clock() >= self._expires_at:
+                models = await loader()
+                model_ids = frozenset(str(model["id"]) for model in models)
+                self._connection = connection
+                self._model_ids = model_ids
+                self._expires_at = self._clock() + self._ttl_seconds
+            return self._model_ids
+
+    def invalidate(self) -> None:
+        self._connection = None
+        self._expires_at = 0.0
 
 
 class OpenAICompatibleProvider:
@@ -97,6 +134,7 @@ class OpenAICompatibleProvider:
             "json_object", "json_schema", "json_schema_inline"
         ] = "json_object",
         token_counter_protocol: Literal["disabled", "tokens_count", "context_budget"] = "disabled",
+        catalog_cache: ModelCatalogCache | None = None,
     ) -> None:
         if not base_url.startswith("https://"):
             raise ValueError("LLM base URL must use HTTPS")
@@ -129,6 +167,7 @@ class OpenAICompatibleProvider:
         self._tool_protocol = tool_protocol
         self._structured_output_format = structured_output_format
         self._token_counter_protocol = token_counter_protocol
+        self._catalog_cache = catalog_cache if catalog_cache is not None else ModelCatalogCache()
         self._oauth_token: str | None = None
         self._oauth_expires_at = 0.0
         self._oauth_lock = asyncio.Lock()
@@ -174,7 +213,36 @@ class OpenAICompatibleProvider:
                     },
                 }
             )
+        if data and not models:
+            raise LLMProviderAmbiguousError("LLM model catalog contained no valid model IDs")
         return models
+
+    async def ensure_model_available(self) -> None:
+        if self._model_id is None:
+            raise LLMProviderConfigurationError("Model ID is not configured")
+        connection = (
+            self._base_url,
+            self._auth_url or "",
+            self._auth_scope or "",
+            hashlib.sha256(self._api_key.get_secret_value().encode()).hexdigest(),
+        )
+        try:
+            model_ids = await self._catalog_cache.get_model_ids(connection, self.list_models)
+        except LLMProviderAmbiguousError as error:
+            # Reading metadata cannot submit generation or embeddings. A catalog
+            # outage is safe to retry and does not prove that the model is absent.
+            raise LLMProviderTemporaryError(
+                "provider_catalog_unavailable: Could not verify model availability"
+            ) from error
+        except LLMProviderTemporaryError:
+            raise
+        except LLMProviderCallError as error:
+            raise LLMProviderConfigurationError(
+                "provider_configuration_error: Could not read the model catalog; "
+                "check the provider connection and credentials"
+            ) from error
+        if self._model_id not in model_ids:
+            raise LLMProviderModelUnavailableError(self._model_id)
 
     async def generate(
         self,
@@ -353,6 +421,14 @@ class OpenAICompatibleProvider:
                             )
                             if safe_value is not None:
                                 details[field] = safe_value
+            if (
+                method == "POST"
+                and self._model_id is not None
+                and details.get("code")
+                in ("model_not_found", "model_not_available", "model_unavailable")
+            ):
+                self._catalog_cache.invalidate()
+                raise LLMProviderModelUnavailableError(self._model_id)
             request_id = response.headers.get("x-request-id") or response.headers.get("request-id")
             if request_id:
                 details["request_id"] = request_id

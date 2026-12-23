@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from urllib.parse import parse_qs
 
@@ -7,10 +8,15 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+from ai_seller_core.dialog.openai_compatible_provider import (
+    ModelCatalogCache,
+    OpenAICompatibleProvider,
+)
 from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
     LLMProviderCallError,
+    LLMProviderConfigurationError,
+    LLMProviderModelUnavailableError,
     LLMProviderTemporaryError,
 )
 from ai_seller_core.dialog.runtime import ModelTurn, ToolCall
@@ -26,6 +32,101 @@ def _provider(handler, *, api_key: SecretStr | None = None, **kwargs):
         **kwargs,
     )
     return provider, client
+
+
+@pytest.mark.anyio
+async def test_catalog_cache_shares_fetch_and_expires_without_crossing_credentials():
+    clock = [0.0]
+    requests = []
+
+    async def handler(request):
+        assert request.method == "GET" and request.url.path == "/v1/models"
+        requests.append(request.headers["Authorization"])
+        await asyncio.sleep(0)
+        ids = ["model-a", "model-b"] if request.headers["Authorization"] == "Bearer first" else []
+        return httpx.Response(200, json={"data": [{"id": name} for name in ids]})
+
+    cache = ModelCatalogCache(ttl_seconds=60, clock=lambda: clock[0])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+
+        def provider(model, key="first"):
+            return OpenAICompatibleProvider(
+                client=client,
+                base_url="https://llm.example/v1",
+                api_key=SecretStr(key),
+                model_id=model,
+                catalog_cache=cache,
+            )
+
+        a, b = provider("model-a"), provider("model-b")
+        await asyncio.gather(a.ensure_model_available(), b.ensure_model_available())
+        assert len(requests) == 1
+        clock[0] = 59
+        await a.ensure_model_available()
+        assert len(requests) == 1
+        clock[0] = 60
+        await a.ensure_model_available()
+        assert len(requests) == 2
+        with pytest.raises(LLMProviderModelUnavailableError) as missing:
+            await provider("model-a", "second").ensure_model_available()
+        assert missing.value.code == "model_unavailable" and missing.value.retryable is False
+        assert "second" not in str(missing.value)
+        assert len(requests) == 3
+        await a.ensure_model_available()
+        assert len(requests) == 4
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outage", ["503", "429", "invalid-json", "invalid-models"])
+async def test_catalog_outage_is_retryable_and_does_not_cache_model_absence(outage):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        assert request.method == "GET"
+        if len(calls) == 1:
+            if outage.isdigit():
+                return httpx.Response(int(outage))
+            if outage == "invalid-json":
+                return httpx.Response(200, text="temporarily unavailable")
+            return httpx.Response(200, json={"data": [{}]})
+        return httpx.Response(200, json={"data": [{"id": "model-a"}]})
+
+    provider, client = _provider(handler)
+    async with client:
+        with pytest.raises(LLMProviderTemporaryError):
+            await provider.ensure_model_available()
+        await provider.ensure_model_available()
+    assert len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_catalog_auth_failure_is_configuration_error_not_missing_model():
+    provider, client = _provider(lambda request: httpx.Response(401))
+    async with client:
+        with pytest.raises(LLMProviderConfigurationError) as failure:
+            await provider.ensure_model_available()
+    assert type(failure.value) is LLMProviderConfigurationError
+    assert failure.value.retryable is False
+
+
+@pytest.mark.anyio
+async def test_model_removed_after_catalog_check_invalidates_cached_catalog():
+    catalogs = []
+
+    def handler(request):
+        if request.method == "GET":
+            catalogs.append(request)
+            return httpx.Response(200, json={"data": [{"id": "model-a"}]})
+        return httpx.Response(404, json={"error": {"code": "model_not_found"}})
+
+    provider, client = _provider(handler)
+    async with client:
+        await provider.ensure_model_available()
+        with pytest.raises(LLMProviderModelUnavailableError):
+            await provider.generate(messages=[{"role": "user", "content": "Hi"}], tools=[])
+        await provider.ensure_model_available()
+    assert len(catalogs) == 2
 
 
 @pytest.mark.anyio

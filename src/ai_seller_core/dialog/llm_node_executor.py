@@ -219,6 +219,9 @@ class ProviderLLMNodeExecutor:
             provider = self._provider
         if provider is None:
             raise LLMNodeExecutionError("LLM node has no configured provider")
+        validate_model = getattr(provider, "ensure_model_available", None)
+        if callable(validate_model):
+            await validate_model()
         if model_id is None and self._session_factory is not None:
             provider_model_id = getattr(provider, "model_id", None)
             if not isinstance(provider_model_id, str) or not provider_model_id:

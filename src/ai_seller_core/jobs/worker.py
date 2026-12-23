@@ -180,9 +180,14 @@ class Worker:
                     "queue": job.queue,
                     "kind": job.kind,
                     "correlation_id": job.correlation_id,
+                    "error_code": getattr(error, "code", None),
+                    "retryable": getattr(error, "retryable", True) is not False,
                 },
             )
-            await self._fail(job.id, str(error))
+            if getattr(error, "retryable", True) is False:
+                await self._fail(job.id, str(error), retryable=False)
+            else:
+                await self._fail(job.id, str(error))
         else:
             await self._complete(job.id)
 
@@ -221,7 +226,7 @@ class Worker:
                     status="succeeded",
                 )
 
-    async def _fail(self, job_id: str, error_message: str) -> None:
+    async def _fail(self, job_id: str, error_message: str, *, retryable: bool = True) -> None:
         now = datetime.now(UTC)
         async with self.session_factory() as session, session.begin():
             job = await session.scalar(
@@ -243,7 +248,7 @@ class Worker:
             job.last_error = error_message[:2000]
             job.lease_owner = None
             job.lease_until = None
-            if job.attempts >= job.max_attempts:
+            if not retryable or job.attempts >= job.max_attempts:
                 if job.kind == "process_inbound_event":
                     await self._escalate_dead_lettered_inbound_event(
                         session,

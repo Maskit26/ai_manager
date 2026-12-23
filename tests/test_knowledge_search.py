@@ -108,9 +108,11 @@ async def verify_knowledge_retrieval(
         vectors = []
         for text in texts:
             value = text.casefold()
-            if "refund" in value or "reimbursement" in value:
+            # Earlier lifecycle fixtures also mention delivery. Keep synthetic
+            # relevance specific to these policies instead of creating score ties.
+            if "refund policy" in value:
                 vectors.append((0.0, 1.0))
-            elif any(word in value for word in ("delivery", "parcel", "shipping")):
+            elif "delivery policy" in value or value == "when will my parcel arrive?":
                 vectors.append((1.0, 0.0))
             else:
                 vectors.append((-1.0, -1.0))
@@ -391,7 +393,15 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
 
     if os.environ.get("KNOWLEDGE_REAL_EMBEDDING_CALIBRATION") != "1":
         return
-    name = "GigaEmbeddings-3B-2025-09"
+    name = os.environ.get("KNOWLEDGE_REAL_CALIBRATION_MODEL", "GigaEmbeddings-3B-2025-09")
+    configured_rate = os.environ.get("KNOWLEDGE_REAL_CALIBRATION_INPUT_RUB_PER_TOKEN")
+    if configured_rate is None:
+        assert name == "GigaEmbeddings-3B-2025-09", "Approve the vendor input token rate"
+        configured_rate = "0.000014"
+    input_rub_per_token = Decimal(configured_rate)
+    vendor_budget = Decimal(os.environ.get("KNOWLEDGE_REAL_CALIBRATION_BUDGET_RUB", "1"))
+    assert input_rub_per_token.is_finite() and input_rub_per_token > 0
+    assert vendor_budget.is_finite() and vendor_budget > 0
     cache_root = Path(os.environ["KNOWLEDGE_REAL_CALIBRATION_CACHE"])
     prefix = "/tmp/ai-manager-step6-calibration-"
     assert str(cache_root).startswith(prefix)
@@ -415,6 +425,17 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
         pending.chmod(0o600)
         pending.replace(ledger_path)
 
+    configuration = {
+        "model": name,
+        "base_url": str(cfg.llm_base_url),
+        "input_rub_per_token": str(input_rub_per_token),
+    }
+    if "configuration" in ledger:
+        assert ledger["configuration"] == configuration, "Calibration configuration changed"
+    else:
+        ledger["configuration"] = configuration
+        save_ledger()
+
     # Read the approved registry entry; do not modify prices or registry from this test.
     source_engine = create_async_engine(cfg.database_url.get_secret_value())
     try:
@@ -425,7 +446,10 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
                     LlmModel.is_active.is_(True),
                 )
             )
-            assert model is not None and model.capabilities["context_window_tokens"] == 4096
+            assert model is not None
+            context_window = model.capabilities["context_window_tokens"]
+            assert isinstance(context_window, int) and not isinstance(context_window, bool)
+            assert context_window > 0
             values = {
                 column.name: getattr(model, column.name)
                 for column in LlmModel.__table__.columns
@@ -503,9 +527,12 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
             model_id = name
 
             async def embed(self, *, texts):
+                assert all(
+                    batch["status"] == "completed" for batch in ledger["batches"].values()
+                ), "Previous vendor request is ambiguous"
                 key = hashlib.sha256(
                     json.dumps(
-                        [name, version, texts],
+                        [str(cfg.llm_base_url), name, version, texts],
                         ensure_ascii=False,
                     ).encode()
                 ).hexdigest()
@@ -519,7 +546,11 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
                 assert ledger["submitted_texts"] + len(texts) <= 12, (
                     "Approved vendor budget exhausted"
                 )
-                assert all(len(text.encode()) + 32 <= 4096 for text in texts)
+                assert all(len(text.encode()) + 32 <= context_window for text in texts)
+                assert (
+                    Decimal(ledger["tokens"] + len(texts) * context_window) * input_rub_per_token
+                    <= vendor_budget
+                ), "Approved vendor money budget exhausted"
                 ledger["submitted_texts"] += len(texts)
                 ledger["batches"][key] = {"status": "calling"}
                 save_ledger()  # An ambiguous submission is never automatically repeated.
@@ -535,7 +566,7 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
                         )
                         save_ledger()
                     raise
-                assert response.input_tokens <= len(texts) * 4096
+                assert response.input_tokens <= len(texts) * context_window
                 ledger["tokens"] += response.input_tokens
                 ledger["batches"][key] = {"status": "completed", "vectors": response.vectors}
                 save_ledger()
@@ -553,12 +584,14 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
             texts=documents + questions,
         )
         vectors = billed.response.vectors
-        assert len(vectors) == 9 and all(len(vector) == 2048 for vector in vectors)
+        dimension = len(vectors[0])
+        assert dimension > 0
+        assert len(vectors) == 9 and all(len(vector) == dimension for vector in vectors)
         await admin.provision_space(
             index=admin.knowledge,
             model_id=name,
             model_version=version,
-            dimension=2048,
+            dimension=dimension,
         )
         generation_id = str(uuid4())
         document_ids, points = [], []
@@ -569,7 +602,7 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
                     project_id=project,
                     model_id=name,
                     model_version=version,
-                    dimension=2048,
+                    dimension=dimension,
                     status="active",
                     total_chunks=3,
                     indexed_chunks=3,
@@ -695,18 +728,18 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
         assert (
             actual["outcome"] == "found" and actual["chunks"][0]["document_id"] == document_ids[0]
         ), actual
-        # Published 14 RUB/million tokens; even the reserved 12*4096 bound is below 1 RUB.
-        cost = Decimal(ledger["tokens"]) * Decimal(14) / Decimal(1_000_000)
-        assert cost <= 1 and ledger["submitted_texts"] <= 12
+        cost = Decimal(ledger["tokens"]) * input_rub_per_token
+        assert cost <= vendor_budget and ledger["submitted_texts"] <= 12
         print(
             "REAL_KNOWLEDGE_CALIBRATION "
             + json.dumps(
                 {
                     "model": name,
-                    "dimension": 2048,
+                    "dimension": dimension,
                     "texts": ledger["submitted_texts"],
                     "tokens": ledger["tokens"],
                     "estimated_vendor_rub": str(cost),
+                    "budget_rub": str(vendor_budget),
                     "thresholds": thresholds,
                     "measurements": measurements,
                     "positive_questions": 3,

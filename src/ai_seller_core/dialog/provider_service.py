@@ -32,7 +32,14 @@ from ai_seller_core.persistence.usage_service import (
 
 
 class ProviderConfigurationError(ValueError):
-    pass
+    retryable = False
+    code = "provider_configuration_error"
+
+
+async def require_provider_model_available(provider: object) -> None:
+    validator = getattr(provider, "ensure_model_available", None)
+    if callable(validator):
+        await validator()
 
 
 async def prepare_llm_call(
@@ -160,6 +167,7 @@ async def run_billed_llm_call(
         raise ProviderConfigurationError(
             "Provider request max_tokens must equal the billed maximum output limit"
         )
+    await require_provider_model_available(provider)
     safe_messages = _redact_provider_messages(messages)
     prepared = await prepare_llm_call(
         session_factory,
@@ -312,6 +320,7 @@ async def run_billed_embedding_call(
         raise ProviderConfigurationError(
             f"Embedding provider model {provider.model_id!r} does not match {model_id!r}"
         )
+    await require_provider_model_available(provider)
     safe_texts, prepared = await prepare_embedding_call(
         session_factory,
         model_id=model_id,

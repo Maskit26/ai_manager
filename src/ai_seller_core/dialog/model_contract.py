@@ -9,7 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 
 class ModelSettingsError(ValueError):
-    pass
+    retryable = False
+    code = "model_settings_invalid"
 
 
 class ModelSettings(BaseModel):
@@ -50,7 +51,8 @@ class TokenCounter(Protocol):
 
 
 class TokenCounterConfigurationError(RuntimeError):
-    pass
+    retryable = False
+    code = "token_counter_not_configured"
 
 
 class TokenCounterRegistry:

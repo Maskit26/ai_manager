@@ -112,15 +112,18 @@ class ResilientLLMProvider:
         return counter
 
     @property
+    def ensure_model_available(self) -> Callable[..., Awaitable[object]] | None:
+        validator = getattr(self._provider, "ensure_model_available", None)
+        return validator if callable(validator) else None
+
+    @property
     def supports_structured_output(self) -> bool:
         return bool(getattr(self._provider, "supports_structured_output", False))
 
     def build_structured_output_response_format(
         self, schema: dict[str, object]
     ) -> dict[str, object]:
-        builder = getattr(
-            self._provider, "build_structured_output_response_format", None
-        )
+        builder = getattr(self._provider, "build_structured_output_response_format", None)
         if callable(builder):
             return builder(schema)
         return {"type": "json_object"}

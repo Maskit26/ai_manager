@@ -25,6 +25,7 @@ from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatiblePro
 from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
     LLMProviderCircuitOpenError,
+    LLMProviderModelUnavailableError,
     LLMProviderTemporaryError,
 )
 from ai_seller_core.dialog.provider_service import (
@@ -114,6 +115,58 @@ class _Counter:
         assert messages or response_format is not None
         assert tools == []
         return self.value
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["chat", "embedding"])
+async def test_missing_gateway_model_blocks_preflight_and_billing_before_context_check(kind):
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json={"data": [{"id": "current-model"}]})
+
+    def forbidden_session():
+        pytest.fail("Availability must be checked before token/pricing preflight or reservation")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        real = OpenAICompatibleProvider(
+            client=client,
+            base_url="https://llm.example/v1",
+            api_key=SecretStr("secret"),
+            model_id="GigaChat-3-Lightning",
+            maximum_output_tokens=16,
+            token_counter_protocol="context_budget",
+        )
+        provider = ResilientLLMProvider(real) if kind == "chat" else real
+        with pytest.raises(LLMProviderModelUnavailableError, match="GigaChat-3-Lightning"):
+            if kind == "embedding":
+                await run_billed_embedding_call(
+                    forbidden_session,
+                    provider=provider,
+                    account_id="account",
+                    project_id="project",
+                    operation_id="operation",
+                    model_id="GigaChat-3-Lightning",
+                    price_version=None,
+                    texts=["hello"],
+                )
+            else:
+                await run_billed_llm_call(
+                    forbidden_session,
+                    TokenCounterRegistry(),
+                    provider=provider,
+                    account_id="account",
+                    project_id="project",
+                    operation_id="operation",
+                    model_id="GigaChat-3-Lightning",
+                    price_version=None,
+                    model_settings={},
+                    maximum_output_tokens=16,
+                    messages=[{"role": "user", "content": "Hi"}],
+                    tools=[],
+                )
+    assert calls == [("GET", "/v1/models")]
 
 
 @pytest.mark.anyio

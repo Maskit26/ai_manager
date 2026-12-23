@@ -100,6 +100,9 @@ def build_handlers(
         session_factory if settings.app_env not in {"local", "development", "test"} else None
     )
     circuit_breakers: dict[str, CircuitBreaker] = {}
+    from ai_seller_core.dialog.openai_compatible_provider import ModelCatalogCache
+
+    model_catalog_cache = ModelCatalogCache()
 
     def _llm_node_executor_factory(
         release_snapshot: dict[str, object],
@@ -135,6 +138,7 @@ def build_handlers(
                     token_counter_protocol=settings.llm_token_counter_protocol,
                     model_settings=generation_settings,
                     maximum_output_tokens=settings.llm_max_output_tokens,
+                    catalog_cache=model_catalog_cache,
                 )
             except ValueError as exc:
                 raise LLMNodeExecutionError("LLM REST client configuration is invalid") from exc
@@ -192,6 +196,7 @@ def build_handlers(
             tool_protocol=settings.llm_tool_protocol,
             structured_output_format=settings.llm_structured_output_format,
             token_counter_protocol=settings.llm_token_counter_protocol,
+            catalog_cache=model_catalog_cache,
         )
 
     def knowledge_search_executor_factory():

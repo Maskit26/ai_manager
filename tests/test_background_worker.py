@@ -13,6 +13,11 @@ from sqlalchemy import insert, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_seller_core.core.config import Settings
+from ai_seller_core.dialog.provider_errors import (
+    LLMProviderModelUnavailableError,
+    LLMProviderTemporaryError,
+)
+from ai_seller_core.dialog.provider_service import ProviderConfigurationError
 from ai_seller_core.jobs import cli
 from ai_seller_core.jobs.context import job_execution
 from ai_seller_core.jobs.repository import enqueue_job
@@ -92,6 +97,37 @@ def test_shared_background_worker_server_database(tmp_path, monkeypatch):
                 )
                 for i in range(2)
             ]
+            # Permanent configuration failures finish on the first attempt; catalog
+            # outages keep the normal retry path, using real persisted job leases.
+            for failure in (
+                LLMProviderModelUnavailableError("retired-model"),
+                ProviderConfigurationError("Missing context window"),
+                LLMProviderTemporaryError("Catalog temporarily unavailable"),
+            ):
+
+                async def fail(_payload, error=failure):
+                    raise error
+
+                failure_worker = Worker(
+                    queue="background",
+                    handlers={"background_test": fail},
+                    worker_id="failure-check",
+                    settings=cfg,
+                    session_factory=factory,
+                )
+                failed_job = await enqueue("background")
+                await failure_worker._execute(await failure_worker._claim())
+                async with factory() as db, db.begin():
+                    persisted = await db.get(BackgroundJob, failed_job.id)
+                    assert persisted.attempts == 1
+                    assert persisted.last_error == str(failure)
+                    if getattr(failure, "retryable", True) is False:
+                        assert persisted.status == "dead_letter"
+                    else:
+                        assert persisted.status == "retrying"
+                        assert persisted.available_at > datetime.now(UTC)
+                    persisted.status = "completed"
+
             # A busy upload queue cannot starve the other four background queues.
             for _ in range(8):
                 await enqueue("catalog_upload")

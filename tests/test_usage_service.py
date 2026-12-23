@@ -1118,6 +1118,8 @@ def test_billed_embedding_call_postgresql() -> None:
             free_calls = []
 
             async def free_transport(request: httpx.Request) -> httpx.Response:
+                if request.method == "GET" and request.url.path == "/v1/models":
+                    return httpx.Response(200, json={"data": [{"id": free_model_id}]})
                 assert request.url.path == "/v1/chat/completions"
                 free_calls.append(request)
                 reservation = await read_one(

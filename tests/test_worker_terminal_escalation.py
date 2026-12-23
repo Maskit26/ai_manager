@@ -2,15 +2,18 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from ai_seller_core.dialog.settings import DEFAULT_DIALOG_SETTINGS
 from ai_seller_core.jobs.worker import Worker
 
 
-def test_dead_lettered_inbound_event_is_failed_and_escalated() -> None:
-    asyncio.run(_assert_dead_lettered_inbound_event_is_failed_and_escalated())
+@pytest.mark.parametrize("attempts,retryable", [(8, True), (1, False)])
+def test_dead_lettered_inbound_event_is_failed_and_escalated(attempts, retryable) -> None:
+    asyncio.run(_assert_dead_lettered_inbound_event_is_failed_and_escalated(attempts, retryable))
 
 
-async def _assert_dead_lettered_inbound_event_is_failed_and_escalated() -> None:
+async def _assert_dead_lettered_inbound_event_is_failed_and_escalated(attempts, retryable) -> None:
     job = SimpleNamespace(
         id="job-1",
         project_id="project-1",
@@ -19,7 +22,7 @@ async def _assert_dead_lettered_inbound_event_is_failed_and_escalated() -> None:
         lease_owner="worker-1",
         lease_until=None,
         status="processing",
-        attempts=8,
+        attempts=attempts,
         max_attempts=8,
         last_error=None,
     )
@@ -72,7 +75,7 @@ async def _assert_dead_lettered_inbound_event_is_failed_and_escalated() -> None:
         "ai_seller_core.jobs.worker.handoff_dialog_to_operator",
         new_callable=AsyncMock,
     ) as handoff:
-        await worker._fail("job-1", "runtime failed")
+        await worker._fail("job-1", "runtime failed", retryable=retryable)
 
     assert job.status == "dead_letter"
     assert event.status == "failed"
