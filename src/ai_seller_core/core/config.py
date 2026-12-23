@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     llm_structured_output_format: Literal["json_object", "json_schema", "json_schema_inline"] = (
         "json_object"
     )
-    llm_token_counter_protocol: Literal["disabled", "tokens_count"] = "disabled"
+    llm_token_counter_protocol: Literal["disabled", "tokens_count", "context_budget"] = "disabled"
     llm_auth_url: AnyHttpUrl | None = None
     llm_auth_scope: str | None = None
     llm_timeout_seconds: float = Field(default=30.0, gt=0, le=120)

@@ -14,9 +14,11 @@ from pydantic import SecretStr
 from ai_seller_core.dialog import provider_service
 from ai_seller_core.dialog.embedding_provider import EmbeddingResult
 from ai_seller_core.dialog.model_contract import (
+    InputTokenEstimate,
     ModelSettingsError,
     TokenCounterConfigurationError,
     TokenCounterRegistry,
+    infer_model_capabilities,
     validate_model_settings,
 )
 from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
@@ -112,6 +114,126 @@ class _Counter:
         assert messages or response_format is not None
         assert tools == []
         return self.value
+
+
+@pytest.mark.anyio
+async def test_context_budget_uses_no_count_endpoint_and_reserves_full_context() -> None:
+    from ai_seller_core.persistence.billing_models import LlmModel
+
+    def reject_request(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Unexpected network request: {request.method} {request.url.path}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject_request)) as client:
+        provider = OpenAICompatibleProvider(
+            client=client,
+            base_url="https://provider.example/v1",
+            api_key=SecretStr("test-key"),
+            model_id="any-model",
+            maximum_output_tokens=16,
+            token_counter_protocol="context_budget",
+        )
+        messages = [{"role": "user", "content": "Привет"}]
+        count = await provider.count_request(messages=messages, tools=[])
+        assert isinstance(count, InputTokenEstimate)
+        assert count > len("Привет".encode())
+        registry = TokenCounterRegistry()
+        registry.register("any-model", provider)
+        model = LlmModel(
+            model_id="any-model",
+            version=1,
+            name="Any",
+            is_active=True,
+            input_price_per_1k=Decimal("1"),
+            output_price_per_1k=Decimal("2"),
+            capabilities={"context_window_tokens": 4096},
+        )
+        prepared = await prepare_llm_call(
+            _session_factory(model),
+            registry,
+            model_id="any-model",
+            price_version=None,
+            model_settings={},
+            messages=messages,
+            tools=[],
+            maximum_output_tokens=16,
+        )
+    assert prepared.input_tokens == count
+    assert prepared.maximum_input_tokens == 4096
+    assert prepared.maximum_cost == Decimal("4.13")
+
+
+@pytest.mark.anyio
+async def test_context_budget_requires_advertised_or_configured_context() -> None:
+    from ai_seller_core.persistence.billing_models import LlmModel
+
+    model = LlmModel(
+        model_id="any-model",
+        version=1,
+        name="Any",
+        is_active=True,
+        input_price_per_1k=Decimal("0"),
+        output_price_per_1k=Decimal("0"),
+        capabilities={},
+    )
+    registry = TokenCounterRegistry()
+    registry.register("any-model", _Counter(InputTokenEstimate(10)))
+    with pytest.raises(ProviderConfigurationError, match="requires context_window_tokens"):
+        await prepare_llm_call(
+            _session_factory(model),
+            registry,
+            model_id="any-model",
+            price_version=None,
+            model_settings={},
+            messages=[{"role": "user", "content": "hello"}],
+            tools=[],
+            maximum_output_tokens=16,
+        )
+
+
+def test_context_reservation_covers_a_cheaper_long_context_tier() -> None:
+    from ai_seller_core.persistence.billing_models import LlmModel
+
+    model = LlmModel(
+        input_price_per_1k=Decimal("10"),
+        output_price_per_1k=Decimal("10"),
+        long_context_threshold_tokens=100,
+        long_context_input_price_per_1k=Decimal("0.01"),
+        long_context_output_price_per_1k=Decimal("0.01"),
+    )
+    assert provider_service._maximum_llm_cost(
+        model,
+        maximum_input_tokens=4096,
+        maximum_output_tokens=10,
+    ) == Decimal("1.10")
+
+
+def test_generic_capabilities_use_all_live_routes_and_ignore_invalid_metadata() -> None:
+    assert infer_model_capabilities(
+        {
+            "providers": [
+                {
+                    "status": "live",
+                    "context_length": 8192,
+                    "supports_tools": True,
+                    "supported_parameters": ["temperature"],
+                },
+                {
+                    "status": "live",
+                    "context_length": 4096,
+                    "supports_tools": False,
+                    "supported_parameters": ["temperature"],
+                },
+                {"status": "error", "context_length": 32, "supports_tools": False},
+            ],
+        }
+    ) == {"context_window_tokens": 4096, "tools": False, "temperature": True}
+    assert infer_model_capabilities({"type": [], "task": {}, "context_length": True}) == {}
+    assert infer_model_capabilities(
+        {
+            "architecture": {"output_modalities": ["embeddings"]},
+            "context_length": 2048,
+        }
+    ) == {"context_window_tokens": 2048, "embeddings": True}
 
 
 def test_model_settings_allow_unverified_and_reject_unknown_values() -> None:
@@ -568,9 +690,7 @@ async def test_billed_llm_call_uses_provider_reported_input_tokens(
         long_context_output_price_per_1k=None,
         capabilities={"tools": True, "context_window_tokens": 100},
     )
-    provider = _Provider(
-        [ModelTurn(text="answer", input_tokens=11, output_tokens=4)]
-    )
+    provider = _Provider([ModelTurn(text="answer", input_tokens=11, output_tokens=4)])
     provider.model_id = "beget/model"
     provider.maximum_output_tokens = 20
     provider.model_settings = {}

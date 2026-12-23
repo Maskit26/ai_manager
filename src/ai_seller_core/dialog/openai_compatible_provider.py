@@ -12,7 +12,7 @@ import httpx
 from pydantic import SecretStr
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingResult, _parse_embedding
-from ai_seller_core.dialog.model_contract import validate_model_settings
+from ai_seller_core.dialog.model_contract import InputTokenEstimate, validate_model_settings
 from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
     LLMProviderCallError,
@@ -96,7 +96,7 @@ class OpenAICompatibleProvider:
         structured_output_format: Literal[
             "json_object", "json_schema", "json_schema_inline"
         ] = "json_object",
-        token_counter_protocol: Literal["disabled", "tokens_count"] = "disabled",
+        token_counter_protocol: Literal["disabled", "tokens_count", "context_budget"] = "disabled",
     ) -> None:
         if not base_url.startswith("https://"):
             raise ValueError("LLM base URL must use HTTPS")
@@ -114,7 +114,7 @@ class OpenAICompatibleProvider:
             raise ValueError("Unsupported LLM tool protocol")
         if structured_output_format not in {"json_object", "json_schema", "json_schema_inline"}:
             raise ValueError("Unsupported LLM structured output format")
-        if token_counter_protocol not in {"disabled", "tokens_count"}:
+        if token_counter_protocol not in {"disabled", "tokens_count", "context_budget"}:
             raise ValueError("Unsupported LLM token counter protocol")
 
         self._client = client
@@ -275,6 +275,11 @@ class OpenAICompatibleProvider:
             )
         if not inputs:
             return 0
+
+        if self._token_counter_protocol == "context_budget":
+            # This estimate is only for prompt/history limits. The billed path reserves
+            # the full context window and settles exclusively from provider usage.
+            return InputTokenEstimate(sum(len(item.encode("utf-8")) + 32 for item in inputs))
 
         response = await self._request(
             "POST",

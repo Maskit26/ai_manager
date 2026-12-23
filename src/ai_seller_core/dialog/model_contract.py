@@ -35,6 +35,10 @@ class AgentModelSettings(BaseModel):
         return value
 
 
+class InputTokenEstimate(int):
+    """Length estimate for trimming; billing must reserve the model's context bound."""
+
+
 class TokenCounter(Protocol):
     async def count_request(
         self,
@@ -99,6 +103,7 @@ class ValidatedModel:
     output_price_per_1k: Decimal
     input_tokens: int
     maximum_cost: Decimal
+    maximum_input_tokens: int | None = None
 
 
 def validate_model_settings(
@@ -120,3 +125,50 @@ def validate_model_settings(
     if "temperature" in raw and capabilities.get("temperature") is False:
         raise ModelSettingsError("The selected model does not support temperature")
     return settings.model_dump()
+
+
+def infer_model_capabilities(metadata: Mapping[str, object]) -> dict[str, object]:
+    """Read advertised capabilities without assuming a provider or a model ID."""
+    capabilities: dict[str, object] = {}
+    providers = metadata.get("providers")
+    sources = (
+        [item for item in providers if isinstance(item, Mapping) and item.get("status") == "live"]
+        if isinstance(providers, list)
+        else [metadata]
+    )
+    windows = [
+        source.get("context_window_tokens", source.get("context_length")) for source in sources
+    ]
+    if windows and all(
+        isinstance(window, int) and not isinstance(window, bool) and window > 0
+        for window in windows
+    ):
+        capabilities["context_window_tokens"] = min(windows)
+    for capability, advertised in (("tools", "supports_tools"), ("temperature", "temperature")):
+        values = []
+        for source in sources:
+            value = source.get(advertised)
+            parameters = source.get("supported_parameters")
+            if not isinstance(value, bool) and isinstance(parameters, list):
+                value = capability in parameters
+            values.append(value)
+        if values and all(isinstance(value, bool) for value in values):
+            capabilities[capability] = all(values)
+    architecture = metadata.get("architecture")
+    modalities = architecture.get("output_modalities") if isinstance(architecture, Mapping) else []
+    if (
+        metadata.get("type") in ("embedder", "embedding", "embeddings")
+        or metadata.get("task") in ("feature-extraction", "text-embedding")
+        or isinstance(modalities, list)
+        and "embeddings" in modalities
+    ):
+        capabilities["embeddings"] = True
+    advertised_capabilities = metadata.get("capabilities")
+    if isinstance(advertised_capabilities, Mapping):
+        for key in ("tools", "temperature", "embeddings"):
+            if isinstance(advertised_capabilities.get(key), bool):
+                capabilities.setdefault(key, advertised_capabilities[key])
+        window = advertised_capabilities.get("context_window_tokens")
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            capabilities.setdefault("context_window_tokens", window)
+    return capabilities

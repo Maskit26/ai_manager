@@ -735,14 +735,10 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
             assert ambiguous_reservation.status == "timeout_charged"
             assert ambiguous_reservation.provider_claimed_at is not None
 
-            operation_digest = hashlib.sha256(
-                ambiguous_operation_id.encode("utf-8")
-            ).hexdigest()
+            operation_digest = hashlib.sha256(ambiguous_operation_id.encode("utf-8")).hexdigest()
             timeout_reference = f"dancoin:timeout:{operation_digest}"
             timeout_charge = await read_one(
-                select(DancoinTransaction).where(
-                    DancoinTransaction.reference == timeout_reference
-                )
+                select(DancoinTransaction).where(DancoinTransaction.reference == timeout_reference)
             )
             assert timeout_charge is not None
             assert timeout_charge.type == "timeout_charge"
@@ -782,9 +778,7 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
             assert late_adjustment.type == "adjustment"
             assert late_adjustment.amount == Decimal("0.76")
 
-            adjustment_reference = (
-                f"dancoin:timeout-correction:{operation_digest}"
-            )
+            adjustment_reference = f"dancoin:timeout-correction:{operation_digest}"
             adjustment_count = await read_one(
                 select(func.count())
                 .select_from(DancoinTransaction)
@@ -800,16 +794,22 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
             assert replayed_usage.id == late_usage.id
             assert replayed_adjustment is not None
             assert replayed_adjustment.id == late_adjustment.id
-            assert await read_one(
-                select(func.count())
-                .select_from(DancoinTransaction)
-                .where(DancoinTransaction.reference == timeout_reference)
-            ) == 1
-            assert await read_one(
-                select(func.count())
-                .select_from(DancoinTransaction)
-                .where(DancoinTransaction.reference == adjustment_reference)
-            ) == 1
+            assert (
+                await read_one(
+                    select(func.count())
+                    .select_from(DancoinTransaction)
+                    .where(DancoinTransaction.reference == timeout_reference)
+                )
+                == 1
+            )
+            assert (
+                await read_one(
+                    select(func.count())
+                    .select_from(DancoinTransaction)
+                    .where(DancoinTransaction.reference == adjustment_reference)
+                )
+                == 1
+            )
 
             persisted_ambiguous_reservation = await read_one(
                 select(DancoinReservation).where(
@@ -883,9 +883,7 @@ def test_usage_record_counter_and_settlement_postgresql() -> None:
                         )
                         try:
                             async with cleanup_engine.begin() as connection:
-                                await connection.execute(
-                                    text(f'DROP SCHEMA "{schema}" CASCADE')
-                                )
+                                await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
                         finally:
                             await cleanup_engine.dispose()
                 finally:
@@ -1105,6 +1103,101 @@ def test_billed_embedding_call_postgresql() -> None:
                 )
             )
 
+            # The same production handoff handles a free model without a count API.
+            # Only the external HTTP transport is deterministic; PostgreSQL, admission,
+            # reservations, usage records and settlement use the actual implementation.
+            import httpx
+            from pydantic import SecretStr
+
+            from ai_seller_core.dialog.model_contract import TokenCounterRegistry
+            from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+            from ai_seller_core.dialog.provider_service import run_billed_llm_call
+
+            free_model_id = "test-provider/free-chat"
+            free_operation_id = f"free-chat-{uuid4()}"
+            free_calls = []
+
+            async def free_transport(request: httpx.Request) -> httpx.Response:
+                assert request.url.path == "/v1/chat/completions"
+                free_calls.append(request)
+                reservation = await read_one(
+                    select(DancoinReservation).where(
+                        DancoinReservation.operation_id == free_operation_id
+                    )
+                )
+                assert reservation is not None
+                assert reservation.provider_claimed_at is not None
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 7, "completion_tokens": 2},
+                    },
+                )
+
+            async def add_free_model(db):
+                db.add(
+                    LlmModel(
+                        model_id=free_model_id,
+                        version=1,
+                        name="Free chat",
+                        is_active=True,
+                        input_price_per_1k=Decimal("0"),
+                        output_price_per_1k=Decimal("0"),
+                        capabilities={"context_window_tokens": 4096},
+                    )
+                )
+
+            await in_transaction(add_free_model)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(free_transport)) as client:
+                free_provider = OpenAICompatibleProvider(
+                    client=client,
+                    base_url="https://provider.example/v1",
+                    api_key=SecretStr("test-key"),
+                    model_id=free_model_id,
+                    maximum_output_tokens=16,
+                    token_counter_protocol="context_budget",
+                )
+                counters = TokenCounterRegistry()
+                counters.register(free_model_id, free_provider)
+                free_kwargs = {
+                    "provider": free_provider,
+                    "model_id": free_model_id,
+                    "price_version": None,
+                    "model_settings": {},
+                    "maximum_output_tokens": 16,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [],
+                    "period_start": period_start,
+                    "period_end": period_end,
+                }
+                free_handoff = await run_billed_llm_call(
+                    session_factory,
+                    counters,
+                    account_id=account_id,
+                    project_id=project_id,
+                    operation_id=free_operation_id,
+                    **free_kwargs,
+                )
+                assert len(free_calls) == 1
+                assert free_handoff.usage_record.metric == "llm_calls"
+                assert free_handoff.usage_record.input_tokens == 7
+                assert free_handoff.usage_record.output_tokens == 2
+                assert free_handoff.usage_record.dancoin_cost == Decimal("0")
+                if free_handoff.settlement is not None:
+                    assert free_handoff.settlement.amount == Decimal("0")
+                with pytest.raises(Exception) as denied:
+                    await run_billed_llm_call(
+                        session_factory,
+                        counters,
+                        account_id=denied_account_id,
+                        project_id=denied_project_id,
+                        operation_id=f"denied-free-{uuid4()}",
+                        **free_kwargs,
+                    )
+                assert type(denied.value).__name__ == "EntitlementAccessError"
+                assert len(free_calls) == 1
+
             handoff = await run_billed_embedding_call(
                 session_factory,
                 provider=provider,
@@ -1171,11 +1264,14 @@ def test_billed_embedding_call_postgresql() -> None:
 
             assert access_error.value.code == "feature_unavailable"
             assert provider.calls == 1
-            assert await read_one(
-                select(DancoinReservation.id).where(
-                    DancoinReservation.operation_id == denied_operation_id
+            assert (
+                await read_one(
+                    select(DancoinReservation.id).where(
+                        DancoinReservation.operation_id == denied_operation_id
+                    )
                 )
-            ) is None
+                is None
+            )
 
             ambiguous_operation_id = f"{operation_id}-ambiguous"
 
@@ -1213,11 +1309,14 @@ def test_billed_embedding_call_postgresql() -> None:
                     period_end=period_end,
                 )
             assert ambiguous_provider.calls == 1
-            assert await read_one(
-                select(UsageRecord.id).where(
-                    UsageRecord.idempotency_key == ambiguous_operation_id
+            assert (
+                await read_one(
+                    select(UsageRecord.id).where(
+                        UsageRecord.idempotency_key == ambiguous_operation_id
+                    )
                 )
-            ) is None
+                is None
+            )
 
             with pytest.raises(ReservationAlreadyClaimedError):
                 await run_billed_embedding_call(
@@ -1253,14 +1352,10 @@ def test_billed_embedding_call_postgresql() -> None:
             assert ambiguous_reservation.status == "timeout_charged"
             assert ambiguous_reservation.provider_claimed_at is not None
 
-            operation_digest = hashlib.sha256(
-                ambiguous_operation_id.encode("utf-8")
-            ).hexdigest()
+            operation_digest = hashlib.sha256(ambiguous_operation_id.encode("utf-8")).hexdigest()
             timeout_reference = f"dancoin:timeout:{operation_digest}"
             timeout_charge = await read_one(
-                select(DancoinTransaction).where(
-                    DancoinTransaction.reference == timeout_reference
-                )
+                select(DancoinTransaction).where(DancoinTransaction.reference == timeout_reference)
             )
             assert timeout_charge is not None
             assert timeout_charge.type == "timeout_charge"
@@ -1315,9 +1410,7 @@ def test_billed_embedding_call_postgresql() -> None:
             assert late_adjustment.amount == (
                 ambiguous_reservation.amount - late_usage.dancoin_cost
             )
-            adjustment_reference = (
-                f"dancoin:timeout-correction:{operation_digest}"
-            )
+            adjustment_reference = f"dancoin:timeout-correction:{operation_digest}"
 
             with pytest.raises(LLMOperationAlreadyCompletedError):
                 await run_billed_embedding_call(
@@ -1352,16 +1445,22 @@ def test_billed_embedding_call_postgresql() -> None:
             assert replayed_usage.id == late_usage.id
             assert replayed_adjustment is not None
             assert replayed_adjustment.id == late_adjustment.id
-            assert await read_one(
-                select(func.count())
-                .select_from(DancoinTransaction)
-                .where(DancoinTransaction.reference == timeout_reference)
-            ) == 1
-            assert await read_one(
-                select(func.count())
-                .select_from(DancoinTransaction)
-                .where(DancoinTransaction.reference == adjustment_reference)
-            ) == 1
+            assert (
+                await read_one(
+                    select(func.count())
+                    .select_from(DancoinTransaction)
+                    .where(DancoinTransaction.reference == timeout_reference)
+                )
+                == 1
+            )
+            assert (
+                await read_one(
+                    select(func.count())
+                    .select_from(DancoinTransaction)
+                    .where(DancoinTransaction.reference == adjustment_reference)
+                )
+                == 1
+            )
             assert await read_one(
                 select(UsageCounter.value).where(
                     UsageCounter.project_id == project_id,

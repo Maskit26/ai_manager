@@ -21,6 +21,7 @@ from ai_seller_core.api.v1.schemas import (
     ProviderModelsResponse,
 )
 from ai_seller_core.core.config import get_settings
+from ai_seller_core.dialog.model_contract import infer_model_capabilities
 from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
 from ai_seller_core.dialog.provider_errors import (
     LLMProviderAmbiguousError,
@@ -57,9 +58,7 @@ async def list_admin_llm_models(
             ).all()
         )
     models.sort(key=lambda model: (model.model_id, model.version))
-    return LlmAdminModelsResponse(
-        items=[_admin_model_read(model) for model in models]
-    )
+    return LlmAdminModelsResponse(items=[_admin_model_read(model) for model in models])
 
 
 @router.put(
@@ -106,9 +105,7 @@ async def update_llm_model_pricing(
             )
 
         latest = models[0]
-        prices_unchanged = all(
-            getattr(latest, field) == value for field, value in fields.items()
-        )
+        prices_unchanged = all(getattr(latest, field) == value for field, value in fields.items())
         if prices_unchanged and latest.is_active == activate:
             result = latest
         elif prices_unchanged:
@@ -277,9 +274,7 @@ def _validate_price_request(body: LlmModelPricingUpdateRequest) -> bool:
     )
     for price in prices:
         if price is not None and (
-            not price.is_finite()
-            or price < Decimal("-1")
-            or (price < 0 and price != Decimal("-1"))
+            not price.is_finite() or price < Decimal("-1") or (price < 0 and price != Decimal("-1"))
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -301,8 +296,7 @@ def _validate_price_request(body: LlmModelPricingUpdateRequest) -> bool:
                 detail="Both long-context rates are required when a threshold is set",
             )
         long_context_priced = (
-            body.long_context_input_price_per_1k >= 0
-            and body.long_context_output_price_per_1k >= 0
+            body.long_context_input_price_per_1k >= 0 and body.long_context_output_price_per_1k >= 0
         )
     else:
         if (
@@ -315,11 +309,7 @@ def _validate_price_request(body: LlmModelPricingUpdateRequest) -> bool:
             )
         long_context_priced = True
 
-    return (
-        body.input_price_per_1k >= 0
-        and body.output_price_per_1k >= 0
-        and long_context_priced
-    )
+    return body.input_price_per_1k >= 0 and body.output_price_per_1k >= 0 and long_context_priced
 
 
 @router.get(
@@ -346,14 +336,8 @@ async def list_llm_models(
             )
         ).all()
     if capability == "embeddings":
-        models = [
-            model
-            for model in models
-            if model.capabilities.get("embeddings") is True
-        ]
-    return LlmModelsResponse(
-        items=[_model_read(model) for model in models]
-    )
+        models = [model for model in models if model.capabilities.get("embeddings") is True]
+    return LlmModelsResponse(items=[_model_read(model) for model in models])
 
 
 @router.get(
@@ -427,13 +411,15 @@ async def sync_provider_models(
             provider_metadata = provider_model.get("provider_metadata")
             if not isinstance(provider_metadata, dict):
                 provider_metadata = {}
-            is_embedding = (
-                provider_metadata.get("type") == "embedder"
-                or _is_embedding_model(model_id)
+            advertised_capabilities = infer_model_capabilities(provider_metadata)
+            is_embedding = advertised_capabilities.get("embeddings") is True or _is_embedding_model(
+                model_id
             )
+            if is_embedding:
+                advertised_capabilities["embeddings"] = True
             model = existing_by_id.get(model_id)
             if model is None:
-                capabilities = {"embeddings": True} if is_embedding else {}
+                capabilities = advertised_capabilities
                 model = LlmModel(
                     model_id=model_id,
                     version=1,
@@ -449,10 +435,10 @@ async def sync_provider_models(
             else:
                 model.name = str(provider_model["name"])
                 model.provider_metadata = provider_metadata
-                if is_embedding:
-                    capabilities = dict(model.capabilities or {})
-                    capabilities["embeddings"] = True
-                    model.capabilities = capabilities
+                capabilities = dict(model.capabilities or {})
+                for key, value in advertised_capabilities.items():
+                    capabilities.setdefault(key, value)
+                model.capabilities = capabilities
             if not model.is_active:
                 pending_count += 1
             synced_models.append(model)
@@ -460,10 +446,7 @@ async def sync_provider_models(
         await session.flush()
 
         return LlmModelsSyncResponse(
-            items=[
-                _model_read(model)
-                for model in synced_models
-            ],
+            items=[_model_read(model) for model in synced_models],
             created_count=created_count,
             activated_count=0,
             pending_count=pending_count,

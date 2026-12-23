@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingProvider, EmbeddingResult
 from ai_seller_core.dialog.model_contract import (
+    InputTokenEstimate,
     ModelSettingsError,
     TokenCounterRegistry,
     ValidatedModel,
@@ -107,10 +108,17 @@ async def prepare_llm_call(
                 "Prompt and maximum output exceed the selected model context window"
             )
 
-    maximum_cost = calculate_llm_cost(
+    maximum_input_tokens = int(input_tokens)
+    if isinstance(input_tokens, InputTokenEstimate):
+        if context_window is None:
+            raise ProviderConfigurationError(
+                "Context-budget token estimation requires context_window_tokens"
+            )
+        maximum_input_tokens = context_window
+    maximum_cost = _maximum_llm_cost(
         model,
-        input_tokens=input_tokens,
-        output_tokens=maximum_output_tokens,
+        maximum_input_tokens=maximum_input_tokens,
+        maximum_output_tokens=maximum_output_tokens,
     )
     return ValidatedModel(
         model_id=model.model_id,
@@ -121,6 +129,9 @@ async def prepare_llm_call(
         output_price_per_1k=model.output_price_per_1k,
         input_tokens=input_tokens,
         maximum_cost=maximum_cost,
+        maximum_input_tokens=(
+            maximum_input_tokens if isinstance(input_tokens, InputTokenEstimate) else None
+        ),
     )
 
 
@@ -183,6 +194,11 @@ async def run_billed_llm_call(
             raise LLMProviderAmbiguousError(
                 "Provider output usage exceeds the reserved output limit"
             )
+        if (
+            prepared.maximum_input_tokens is not None
+            and turn.input_tokens > prepared.maximum_input_tokens
+        ):
+            raise LLMProviderAmbiguousError("Provider input usage exceeds the reserved input limit")
         return LLMProviderResult(
             response=turn,
             input_tokens=turn.input_tokens,
@@ -263,10 +279,10 @@ async def prepare_embedding_call(
             f"Embedding model {model_id!r} must configure a positive context_window_tokens"
         )
     maximum_input_tokens = context_window * len(safe_texts)
-    maximum_cost = calculate_llm_cost(
+    maximum_cost = _maximum_llm_cost(
         model,
-        input_tokens=maximum_input_tokens,
-        output_tokens=0,
+        maximum_input_tokens=maximum_input_tokens,
+        maximum_output_tokens=0,
     )
     return safe_texts, ValidatedEmbeddingModel(
         model_id=model_id,
@@ -335,6 +351,23 @@ async def run_billed_embedding_call(
         usage_metric="embedding_calls",
         persist_response=persist_response,
         before_reserve=reserve_guard,
+    )
+
+
+def _maximum_llm_cost(
+    model: LlmModel,
+    *,
+    maximum_input_tokens: int,
+    maximum_output_tokens: int,
+) -> Decimal:
+    # Long-context rates need not be higher than base rates. Cover both tiers.
+    bounds = [maximum_input_tokens]
+    threshold = model.long_context_threshold_tokens
+    if threshold is not None and 0 <= threshold < maximum_input_tokens:
+        bounds.append(threshold)
+    return max(
+        calculate_llm_cost(model, input_tokens=count, output_tokens=maximum_output_tokens)
+        for count in bounds
     )
 
 

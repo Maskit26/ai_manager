@@ -56,9 +56,7 @@ def test_platform_admin_sync_keeps_unpriced_models_inactive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     platform_key = "platform-admin-test-key"
-    settings = get_settings().model_copy(
-        update={"platform_admin_api_key": SecretStr(platform_key)}
-    )
+    settings = get_settings().model_copy(update={"platform_admin_api_key": SecretStr(platform_key)})
     existing_model = LlmModel(
         model_id="GigaChat-2",
         version=1,
@@ -73,7 +71,15 @@ def test_platform_admin_sync_keeps_unpriced_models_inactive(
     async def list_provider_models() -> list[dict[str, str]]:
         return [
             {"id": "GigaChat-2", "name": "GigaChat-2"},
-            {"id": "GigaChat-3-Lightning", "name": "GigaChat-3-Lightning"},
+            {
+                "id": "GigaChat-3-Lightning",
+                "name": "GigaChat-3-Lightning",
+                "provider_metadata": {
+                    "context_length": 8192,
+                    "supported_parameters": ["tools", "temperature"],
+                    "pricing": {"input": "0", "output": "0"},
+                },
+            },
             {"id": "Embeddings-2", "name": "Embeddings-2"},
         ]
 
@@ -112,6 +118,12 @@ def test_platform_admin_sync_keeps_unpriced_models_inactive(
     assert existing_model.output_price_per_1k == Decimal("0.34")
     assert rows_by_id["GigaChat-3-Lightning"].input_price_per_1k == Decimal("-1")
     assert rows_by_id["GigaChat-3-Lightning"].output_price_per_1k == Decimal("-1")
+    assert rows_by_id["GigaChat-3-Lightning"].is_active is False
+    assert rows_by_id["GigaChat-3-Lightning"].capabilities == {
+        "context_window_tokens": 8192,
+        "tools": True,
+        "temperature": True,
+    }
     assert rows_by_id["Embeddings-2"].capabilities == {"embeddings": True}
 
 
@@ -119,9 +131,7 @@ def test_platform_admin_pricing_uses_zero_and_unset_sentinels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     platform_key = "platform-admin-test-key"
-    settings = get_settings().model_copy(
-        update={"platform_admin_api_key": SecretStr(platform_key)}
-    )
+    settings = get_settings().model_copy(update={"platform_admin_api_key": SecretStr(platform_key)})
     model = LlmModel(
         model_id="GigaChat-2",
         version=1,
@@ -178,9 +188,7 @@ def test_platform_admin_can_read_catalog_and_update_capabilities(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     platform_key = "platform-admin-test-key"
-    settings = get_settings().model_copy(
-        update={"platform_admin_api_key": SecretStr(platform_key)}
-    )
+    settings = get_settings().model_copy(update={"platform_admin_api_key": SecretStr(platform_key)})
     model = LlmModel(
         model_id="GigaChat-2",
         version=1,
@@ -219,9 +227,7 @@ def test_platform_admin_can_read_catalog_and_update_capabilities(
     catalog_response, update_response = asyncio.run(read_and_update())
 
     assert catalog_response.status_code == 200
-    assert catalog_response.json()["items"][0]["provider_metadata"] == {
-        "object": "model"
-    }
+    assert catalog_response.json()["items"][0]["provider_metadata"] == {"object": "model"}
     assert update_response.status_code == 200
     assert model.capabilities == {
         "temperature": False,
