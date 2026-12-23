@@ -5,6 +5,15 @@ from ai_seller_core.core.config import Settings
 from ai_seller_core.scenarios.config import ResponseSettings
 
 DATABASE_URL = "postgresql+asyncpg://user:password@localhost:5432/ai_seller"
+PRODUCTION_FIELDS = {
+    "secret_encryption_key": "secret-key",
+    "jwt_private_key": "private-key",
+    "jwt_active_kid": "issuer-2026",
+    "auth_exchange_server_credential": "s" * 32,
+    "jwt_public_keys": {
+        "issuer-2026": "-----BEGIN PUBLIC KEY-----\nkey-data\n-----END PUBLIC KEY-----"
+    },
+}
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -15,7 +24,7 @@ def test_llm_protocol_settings_are_explicit_environment_options(monkeypatch):
     monkeypatch.setenv("LLM_TOOL_PROTOCOL", "functions")
     monkeypatch.setenv("LLM_STRUCTURED_OUTPUT_FORMAT", "json_schema_inline")
     monkeypatch.setenv("LLM_TOKEN_COUNTER_PROTOCOL", "tokens_count")
-    settings = make_settings(llm_base_url="https://any-provider.example/v1")
+    settings = make_settings(**PRODUCTION_FIELDS, llm_base_url="https://any-provider.example/v1")
     assert settings.llm_tool_protocol == "functions"
     assert settings.llm_structured_output_format == "json_schema_inline"
     assert settings.llm_token_counter_protocol == "tokens_count"
@@ -76,12 +85,12 @@ def test_development_profile_allows_local_settings_without_external_secrets() ->
 
 
 def test_jwt_settings_match_the_mvp_contract() -> None:
-    settings = make_settings()
+    settings = make_settings(**PRODUCTION_FIELDS)
 
     assert settings.jwt_access_token_ttl_minutes == 15
     assert settings.jwt_issuer == "ai-manager-api"
     assert settings.jwt_audience == "ai-manager-api"
-    assert settings.jwt_public_keys == {}
+    assert settings.jwt_public_keys == PRODUCTION_FIELDS["jwt_public_keys"]
     assert settings.jwt_standalone_enabled is False
 
 
@@ -111,7 +120,9 @@ def test_jwt_public_keys_load_from_json_environment(
     )
     monkeypatch.setenv("JWT_PUBLIC_KEYS", public_keys_json)
 
-    settings = Settings(_env_file=None, database_url=DATABASE_URL)
+    settings = make_settings(
+        **{name: value for name, value in PRODUCTION_FIELDS.items() if name != "jwt_public_keys"}
+    )
 
     assert settings.jwt_public_keys == {
         "issuer-2026": "-----BEGIN PUBLIC KEY-----\nkey-data\n-----END PUBLIC KEY-----"
@@ -191,18 +202,11 @@ def test_deployment_profiles_require_auth_and_encryption_settings(
         make_settings(**overrides)
 
 
-def test_production_profile_accepts_required_configuration() -> None:
-    settings = make_settings(
-        app_env="production",
-        secret_encryption_key="secret-key",
-        jwt_private_key="private-key",
-        jwt_active_kid="issuer-2026",
-        auth_exchange_server_credential="s" * 32,
-        jwt_public_keys={
-            "issuer-2026": ("-----BEGIN PUBLIC KEY-----\nkey-data\n-----END PUBLIC KEY-----")
-        },
-    )
+def test_production_profile_accepts_required_configuration(monkeypatch) -> None:
+    monkeypatch.delenv("APP_ENV", raising=False)
+    settings = make_settings(**PRODUCTION_FIELDS)
 
+    assert settings.app_env == "production"
     assert isinstance(settings.database_url, SecretStr)
     assert isinstance(settings.secret_encryption_key, SecretStr)
     assert str(settings.database_url) == "**********"
@@ -237,7 +241,7 @@ def test_invalid_profile_is_rejected() -> None:
 
 
 def test_activity_retention_defaults_to_thirty_days() -> None:
-    settings = make_settings()
+    settings = make_settings(**PRODUCTION_FIELDS)
 
     assert settings.activity_retention_days == 30
     assert settings.project_deletion_retention_days == 30

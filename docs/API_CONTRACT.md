@@ -888,7 +888,7 @@ RAG PATCH является частичным: отсутствующие пол
 
 ### Единый приёмник файлов
 
-Все байты каталога, БЗ и будущих файлов принимает только `/api/v1/projects/{project_id}/uploads`. Формат файла не добавляет новый endpoint. Приёмник не исполняет содержимое; content_type клиента носит описательный характер, фактический тип и допустимость проверяет потребитель. Общий private root — UPLOAD_STORAGE_ROOT; CATALOG_UPLOAD_STORAGE_ROOT остаётся совместимым именем той же настройки и по умолчанию указывает .runtime/catalog_uploads. Старые уже сохранённые документы без source_metadata.upload_id сохраняют legacy KNOWLEDGE_STORAGE_ROOT.
+Все байты каталога, БЗ и будущих файлов принимает только `/api/v1/projects/{project_id}/uploads`. Формат файла не добавляет новый endpoint. Приёмник не исполняет содержимое; content_type клиента носит описательный характер, фактический тип и допустимость проверяет потребитель. Общий private root — UPLOAD_STORAGE_ROOT; CATALOG_UPLOAD_STORAGE_ROOT остаётся совместимым именем той же настройки и по умолчанию указывает /var/lib/ai_manager/uploads. Старые уже сохранённые документы без source_metadata.upload_id сохраняют legacy KNOWLEDGE_STORAGE_ROOT.
 
 | Метод | Путь относительно проекта | Результат |
 |---|---|---|

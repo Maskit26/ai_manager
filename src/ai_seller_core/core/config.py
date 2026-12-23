@@ -10,7 +10,7 @@ from sqlalchemy.exc import ArgumentError
 
 class Settings(BaseSettings):
     app_name: str = "AI Seller Core"
-    app_env: Literal["local", "development", "test", "staging", "production"] = "development"
+    app_env: Literal["local", "development", "test", "staging", "production"] = "production"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_format: Literal["json", "text"] = "json"
     jwt_access_token_ttl_minutes: int = Field(default=15, ge=1, le=15)
@@ -58,7 +58,7 @@ class Settings(BaseSettings):
     project_deletion_retention_days: int | None = Field(default=30, ge=1)
     activity_retention_days: int | None = Field(default=30, ge=1)
     catalog_upload_storage_root: str = Field(
-        default=".runtime/catalog_uploads",
+        default="/var/lib/ai_manager/uploads",
         validation_alias=AliasChoices(
             "UPLOAD_STORAGE_ROOT", "CATALOG_UPLOAD_STORAGE_ROOT", "catalog_upload_storage_root"
         ),
