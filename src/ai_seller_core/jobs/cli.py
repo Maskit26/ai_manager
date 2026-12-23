@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import logging
 import signal
+import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import FrameType
@@ -200,6 +201,7 @@ def build_handlers(
             session_factory=session_factory,
             embedding_provider_factory=_embedding_provider_factory,
             search_index=knowledge_search_index,
+            hybrid_semantic_ratio=settings.knowledge_hybrid_semantic_ratio,
         )
 
     if settings.app_env in {"local", "development", "test"}:
@@ -268,7 +270,7 @@ async def _run_worker(
                     timeout=MAX_API_TIMEOUT_SECONDS,
                 ) as max_api_client,
                 httpx.AsyncClient(
-                    timeout=settings.llm_timeout_seconds,
+                    timeout=settings.llm_timeout_seconds, verify=ssl.create_default_context()
                 ) as llm_api_client,
                 search_index_lifespan(settings) as knowledge_search_index,
             ):

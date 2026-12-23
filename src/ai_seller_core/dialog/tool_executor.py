@@ -39,6 +39,41 @@ class ToolContext:
     call_id: str = ""
 
 
+async def require_project_tool_session(session, context):
+    from ai_seller_core.persistence.models import Account, AgentTestSession, DialogSession, Project
+
+    project = await session.scalar(
+        select(Project)
+        .join(Account, Account.id == Project.account_id)
+        .where(
+            Project.id == context.project_id,
+            Project.status == "active",
+            Account.status == "active",
+        )
+    )
+    dialog = await session.scalar(
+        select(DialogSession.id).where(
+            DialogSession.project_id == context.project_id,
+            DialogSession.id == context.session_id,
+            DialogSession.state == "active",
+        )
+    )
+    test = (
+        await session.scalar(
+            select(AgentTestSession.id).where(
+                AgentTestSession.project_id == context.project_id,
+                AgentTestSession.id == context.session_id,
+                AgentTestSession.is_paused.is_(False),
+            )
+        )
+        if dialog is None
+        else None
+    )
+    if project is None or (dialog is None and test is None):
+        raise ToolExecutionError("Project tool session scope is invalid")
+    return project
+
+
 ToolHandler = Callable[[ToolContext, dict[str, object]], Awaitable[dict[str, object]]]
 
 
@@ -52,6 +87,7 @@ class ToolDefinition:
     max_result_bytes: int = 16_384
     is_available: Callable[[str], bool] = lambda project_id: True
     readiness: Callable[[ToolContext], Awaitable[bool]] | None = None
+    on_unavailable: ToolHandler | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -315,11 +351,12 @@ class RegisteredToolExecutor:
                 if definition.readiness is not None
                 else True
             )
-            if ready is not True:
+            handler = definition.handler if ready is True else definition.on_unavailable
+            if handler is None:
                 result = {"outcome": "unavailable", "error_code": "tool_not_ready"}
             else:
                 result = await asyncio.wait_for(
-                    definition.handler(context, validated_arguments),
+                    handler(context, validated_arguments),
                     timeout=definition.timeout_seconds,
                 )
             if not isinstance(result, dict):

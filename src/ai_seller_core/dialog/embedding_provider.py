@@ -20,6 +20,7 @@ class EmbeddingProvider(Protocol):
 
     async def embed(self, *, texts: list[str]) -> EmbeddingResult: ...
 
+
 def _parse_embedding(payload: object, *, expected_count: int) -> EmbeddingResult:
     if not isinstance(payload, Mapping):
         raise LLMProviderAmbiguousError("Embedding response must be an object")
@@ -53,6 +54,16 @@ def _parse_embedding(payload: object, *, expected_count: int) -> EmbeddingResult
             "Embedding response does not match the requested input count"
         )
     vectors = tuple(vector for _, vector in indexed_vectors)
+    if usage is None:
+        # GigaChat reports usage for each input rather than a top-level aggregate.
+        total = 0
+        for item in data:
+            item_usage = item.get("usage")
+            tokens = item_usage.get("prompt_tokens") if isinstance(item_usage, Mapping) else None
+            if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+                raise LLMProviderAmbiguousError("Embedding response omitted valid per-input usage")
+            total += tokens
+        return EmbeddingResult(vectors=vectors, input_tokens=total)
     if not isinstance(usage, Mapping):
         raise LLMProviderAmbiguousError("Embedding response omitted token usage")
     input_tokens = usage.get("prompt_tokens")

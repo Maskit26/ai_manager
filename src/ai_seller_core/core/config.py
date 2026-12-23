@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     meilisearch_max_connections: int = Field(default=10, ge=1, le=100)
     meilisearch_max_keepalive_connections: int = Field(default=5, ge=0, le=100)
     meilisearch_filterable_product_attributes: list[str] = Field(default_factory=list)
+    knowledge_hybrid_semantic_ratio: float = Field(default=0.5, gt=0, lt=1)
     llm_base_url: AnyHttpUrl | None = None
     llm_api_key: SecretStr | None = None
     llm_tool_protocol: Literal["tools", "functions"] = "tools"

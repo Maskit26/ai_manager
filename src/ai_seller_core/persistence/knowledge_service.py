@@ -34,6 +34,15 @@ from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import AuditLog, Project
 from ai_seller_core.prices.upload_storage import LocalCatalogStorage, disk_io
 
+RAG_SETTING_DEFAULTS = {
+    "rag_mode": "auto",
+    "search_type": "vector",
+    "relevance_threshold": 0.7,
+    "max_chunks": 5,
+    "max_chunk_chars": 1200,
+    "token_budget": 4000,
+}
+
 
 class EmbeddingModelUnavailableError(ValueError):
     def __init__(self, model_id: str) -> None:
@@ -92,6 +101,8 @@ async def update_knowledge_settings(
     embedding_model_id: str | None,
     embedding_model_version: int | None,
     initialize_default: bool = False,
+    rag_settings: dict | None = None,
+    preserve_embedding: bool = False,
 ) -> ProjectKnowledgeSettings | None:
     _require_transaction(session)
     project = await require_project_access(
@@ -111,17 +122,29 @@ async def update_knowledge_settings(
         return await ensure_embedding_settings(
             session, project_id=project_id, actor_id=principal.user_id
         )
+    rag_settings = rag_settings or {}
+    if set(rag_settings) - RAG_SETTING_DEFAULTS.keys():
+        raise ValueError("Unknown RAG setting")
+    rag = {
+        name: getattr(current, name) if current is not None else default
+        for name, default in RAG_SETTING_DEFAULTS.items()
+    }
+    rag.update(rag_settings)
+    if preserve_embedding:
+        embedding_model_id = current.embedding_model_id if current is not None else None
+        embedding_model_version = current.embedding_model_version if current is not None else None
     if (embedding_model_id is None) != (embedding_model_version is None):
         raise ValueError(
             "embedding_model_id and embedding_model_version must be set or cleared together"
         )
-    if embedding_model_id is not None:
+    if embedding_model_id is not None and not preserve_embedding:
         await require_embedding_model(session, embedding_model_id, embedding_model_version)
 
     if (
         current is not None
         and current.embedding_model_id == embedding_model_id
         and current.embedding_model_version == embedding_model_version
+        and all(getattr(current, name) == value for name, value in rag.items())
     ):
         return current
 
@@ -132,21 +155,7 @@ async def update_knowledge_settings(
         embedding_model_id=embedding_model_id,
         embedding_model_version=embedding_model_version,
         active_generation_id=(current.active_generation_id if current is not None else None),
-        **(
-            {
-                name: getattr(current, name)
-                for name in (
-                    "rag_mode",
-                    "search_type",
-                    "relevance_threshold",
-                    "max_chunks",
-                    "max_chunk_chars",
-                    "token_budget",
-                )
-            }
-            if current is not None
-            else {}
-        ),
+        **(rag),
         created_by=principal.user_id,
     )
     session.add(record)

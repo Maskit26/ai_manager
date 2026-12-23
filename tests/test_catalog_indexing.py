@@ -925,7 +925,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
     from ai_seller_core.persistence.knowledge_service import (
         get_active_knowledge_settings,
     )
-    from ai_seller_core.persistence.models import User
+    from ai_seller_core.persistence.models import Agent, AgentTestSession, User
 
     actor = str(uuid4())
     cfg = cfg.model_copy(
@@ -1073,6 +1073,19 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
     )
     async with factory() as db, db.begin():
         await db.execute(insert(User).values(id=actor))
+        knowledge_session_id = str(uuid4())
+        agent_id = await db.scalar(select(Agent.id).where(Agent.project_id == project))
+        if agent_id is None:
+            agent_id = str(uuid4())
+            await db.execute(insert(Agent).values(id=agent_id, project_id=project, status="draft"))
+        await db.execute(
+            insert(AgentTestSession).values(
+                id=knowledge_session_id,
+                project_id=project,
+                agent_id=agent_id,
+                created_by_user_id=actor,
+            )
+        )
         current = await get_active_knowledge_settings(db, project_id=project)
         db.add(
             ProjectKnowledgeSettings(
@@ -1524,10 +1537,10 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
     )
     assert await tools.execute(
         project_id=project,
-        session_id="deleted-source",
+        session_id=knowledge_session_id,
         allowed_names=["knowledge.search"],
         call=ToolCall("knowledge.search", {"query": "guide", "top_k": 1}, "deleted-source"),
-    ) == {"outcome": "unavailable", "error_code": "tool_not_ready"}
+    ) == {"chunks": [], "outcome": "no_relevant_data"}
     delete_worker = Worker(
         queue="knowledge_documents",
         settings=cfg,
@@ -1765,4 +1778,31 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
             )
             await db.flush()
     print("PASS: deletion waits receipts, cleans legacy staging, fences late extraction/search")
+    from test_knowledge_search import verify_knowledge_retrieval
+
+    await verify_knowledge_retrieval(
+        factory=factory,
+        cfg=cfg,
+        index=index,
+        provider=provider,
+        api=api,
+        uploaded_document=uploaded_document,
+        request=request,
+        erase=erase,
+        run_deletion=run_deletion,
+        project=project,
+        session_id=knowledge_session_id,
+        monkeypatch=monkeypatch,
+    )
+    from test_knowledge_search import verify_real_embedding_relevance
+
+    await verify_real_embedding_relevance(
+        factory=factory,
+        cfg=cfg,
+        index=index,
+        admin=admin,
+        account=account,
+        actor=actor,
+        api=api,
+    )
     print("PASS: knowledge snapshots, resume, receipts, cache, sources, cancel, budget, ambiguity")

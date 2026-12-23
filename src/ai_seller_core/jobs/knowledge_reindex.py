@@ -209,6 +209,7 @@ async def _freeze_knowledge_snapshot(session, generation, model):
     keys = list(missing)
     generation.manifest = {
         **generation.manifest,
+        "search_projection_version": 1,
         "sources": sources,
         "chunk_ids": chunk_ids,
         "embedding_batches": [
@@ -453,6 +454,15 @@ def build_knowledge_reindex_handler(*, session_factory, embedding_provider_facto
                             },
                         }
                     )
+                    if manifest.get("search_projection_version") == 1:
+                        points[-1]["payload"].update(
+                            content=chunk["content"],
+                            document_version=next(
+                                source["version"]
+                                for source in manifest["sources"]
+                                if source["document_id"] == chunk["document_id"]
+                            ),
+                        )
                 offset += len(ids)
                 if progress >= offset:
                     continue

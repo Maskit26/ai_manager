@@ -489,10 +489,27 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                 search_index=object(),
             )
 
+            empty_test = str(uuid4())
+            async with factory() as db, db.begin():
+                empty_agent = await db.scalar(
+                    select(Agent.id).where(Agent.project_id == empty_project)
+                )
+                if empty_agent is None:
+                    empty_agent = str(uuid4())
+                    await db.execute(insert(Agent).values(id=empty_agent, project_id=empty_project))
+                await db.execute(
+                    insert(AgentTestSession).values(
+                        id=empty_test,
+                        project_id=empty_project,
+                        agent_id=empty_agent,
+                        created_by_user_id=user,
+                    )
+                )
+
             async def prepared(pid):
                 schemas = await tool_runtime.prepare_tools(
                     project_id=pid,
-                    session_id=dialog,
+                    session_id=dialog if pid == project else test2 if pid == other else empty_test,
                     allowed_names=all_tools,
                 )
                 return {item["function"]["name"] for item in schemas}

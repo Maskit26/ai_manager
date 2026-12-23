@@ -1,212 +1,716 @@
-from __future__ import annotations
+"""Knowledge retrieval bounds plus acceptance on the shared real-engine fixture."""
 
-from contextlib import asynccontextmanager
+import hashlib
+import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from ai_seller_core.dialog import knowledge_search
+from ai_seller_core.dialog.embedding_provider import EmbeddingResult
 from ai_seller_core.dialog.runtime import ToolCall
 from ai_seller_core.dialog.tool_executor import DEFAULT_TOOL_REGISTRY, ToolRegistry
-from ai_seller_core.persistence.catalog_models import KbChunk
+from ai_seller_core.persistence.catalog_models import KbChunk, KbDocument, KnowledgeGeneration
+from ai_seller_core.persistence.knowledge_service import get_active_knowledge_settings
+from ai_seller_core.persistence.search_index import SearchIndexOperationError
 
 
-class _Audit:
-    async def persist(self, _record) -> None:
-        return None
-
-
-def test_knowledge_search_is_registered_in_default_tool_registry() -> None:
-    available = DEFAULT_TOOL_REGISTRY.available_tools(
-        project_id="project-1", allowed_names=["knowledge.search"]
+def test_knowledge_search_is_registered_in_default_tool_registry():
+    tools = DEFAULT_TOOL_REGISTRY.available_tools(
+        project_id="project", allowed_names=["knowledge.search"]
     )
-    assert [item["function"]["name"] for item in available] == ["knowledge.search"]
+    assert [item["function"]["name"] for item in tools] == ["knowledge.search"]
 
 
-class _Session:
-    def __init__(self, chunks=()) -> None:
-        self.chunks = chunks
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_args):
-        return None
-
-    @asynccontextmanager
-    async def begin(self):
-        yield
-
-    async def scalars(self, _statement):
-        return SimpleNamespace(all=lambda: self.chunks)
-
-    async def scalar(self, _statement):
-        return self.chunks[0].id if self.chunks else None
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"query": ""},
+        {"query": "x", "top_k": 6},
+        {"query": "x", "top_k": True},
+        {"query": "x", "document_id": '" OR project_id != "x"'},
+        {"query": "x", "search_type": "keyword"},
+    ],
+)
+def test_tool_arguments_reject_untrusted_search_controls(arguments):
+    with pytest.raises(ValidationError):
+        knowledge_search.KnowledgeSearchArguments.model_validate(arguments)
 
 
-@pytest.mark.anyio
-async def test_knowledge_search_uses_active_generation_billed_embedding_and_scoped_results(
+def test_context_budget_includes_unicode_and_source_metadata():
+    document = KbDocument(
+        id=str(uuid4()),
+        project_id="p",
+        source_key="guide",
+        version=2,
+        filename="guide.txt",
+        format="txt",
+        title="Guide",
+    )
+    chunk = KbChunk(
+        id=str(uuid4()),
+        document_id=document.id,
+        project_id="p",
+        chunk_index=0,
+        content="\u041f\u0440\u0438\u0432\u0435\u0442 \U0001f600 " * 300,
+        source_metadata={
+            "text_start": 0,
+            "text_end": 1000,
+            "storage_key": "private",
+            "spans": [{"page": 2, "url": "private"}],
+        },
+    )
+    result = knowledge_search._bounded_result(
+        [(chunk.id, 0.9)],
+        [(chunk, document)],
+        SimpleNamespace(max_chunks=5, max_chunk_chars=1200, token_budget=700),
+        "generation",
+        5,
+    )
+    assert result["outcome"] == "found"
+    assert len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) + 32 <= 700
+    assert len(result["chunks"][0]["content"]) < 1200
+    assert "private" not in json.dumps(result)
+    assert result["chunks"][0]["source"]["locations"] == [{"page": 2}]
+
+
+async def verify_knowledge_retrieval(
+    *,
+    factory,
+    cfg,
+    index,
+    provider,
+    api,
+    uploaded_document,
+    request,
+    erase,
+    run_deletion,
+    project,
+    session_id,
     monkeypatch,
-) -> None:
-    chunks = [
-        KbChunk(
-            id="chunk-1",
-            project_id="project-1",
-            document_id="doc-1",
-            chunk_index=0,
-            generation_id="generation-1",
-            content="Price is 100",
+):
+    """Called by the live lifecycle fixture; no mocked database/search/billing path."""
+    shipping_text = (
+        "Delivery policy: parcels arrive in five business days. Contact support@example.com."
+    )
+    shipping = await uploaded_document(shipping_text)
+    duplicate = await uploaded_document(shipping_text)
+    refund = await uploaded_document(
+        "Refund policy: reimbursement arrives in thirty calendar days."
+    )
+    observed = []
+
+    async def semantic_provider(*, texts):
+        provider.calls += 1
+        assert all("support@example.com" not in text for text in texts)
+        vectors = []
+        for text in texts:
+            value = text.casefold()
+            if "refund" in value or "reimbursement" in value:
+                vectors.append((0.0, 1.0))
+            elif any(word in value for word in ("delivery", "parcel", "shipping")):
+                vectors.append((1.0, 0.0))
+            else:
+                vectors.append((-1.0, -1.0))
+        return EmbeddingResult(vectors=tuple(vectors), input_tokens=3 * len(texts))
+
+    monkeypatch.setattr(provider, "embed", semantic_provider)
+    _, _, generation_id = await request()
+    async with factory() as db:
+        assert (await db.get(KnowledgeGeneration, generation_id)).status == "active"
+    original_request = index._request
+
+    async def trace_request(method, path, **kwargs):
+        response = await original_request(method, path, **kwargs)
+        if path.endswith("/search") and path.startswith("indexes/" + index.knowledge + "/"):
+            observed.append((kwargs["body"], response))
+        return response
+
+    monkeypatch.setattr(index, "_request", trace_request)
+    executor = knowledge_search.build_knowledge_search_executor(
+        session_factory=factory,
+        embedding_provider_factory=lambda _: provider,
+        search_index=index,
+        registry=ToolRegistry(),
+        hybrid_semantic_ratio=cfg.knowledge_hybrid_semantic_ratio,
+    )
+    settings_url = f"/api/v1/projects/{project}/knowledge/settings"
+
+    async def configure(**fields):
+        before = await api("GET", settings_url)
+        assert before.status_code == 200, before.text
+        paid = provider.calls
+        response = await api(
+            "PATCH",
+            settings_url,
+            json=fields,
+            headers={"If-Match": before.headers["etag"], "Idempotency-Key": str(uuid4())},
         )
-    ]
+        assert response.status_code == 200, response.text
+        assert provider.calls == paid
+        assert response.json()["active_generation_id"] == before.json()["active_generation_id"]
+        for name in ("embedding_model_id", "embedding_model_version"):
+            assert response.json()[name] == before.json()[name]
+        for name, value in fields.items():
+            assert response.json()[name] == value
+        return response.json()
 
-    def session_factory():
-        return _Session(chunks)
+    async def call(query, document_id=None, *, target_project=None, target_session=None, top_k=5):
+        arguments = {"query": query, "top_k": top_k}
+        if document_id is not None:
+            arguments["document_id"] = document_id
+        return await executor.execute(
+            project_id=target_project or project,
+            session_id=target_session or session_id,
+            allowed_names=["knowledge.search"],
+            call=ToolCall("knowledge.search", arguments, str(uuid4())),
+        )
 
-    generation = SimpleNamespace(
-        id="generation-1",
-        model_id="embed-current",
-        model_version=1,
-        dimension=2,
-        status="active",
+    await configure(
+        search_type="keyword",
+        relevance_threshold=0.7,
+        max_chunks=5,
+        max_chunk_chars=1200,
+        token_budget=4000,
     )
-    monkeypatch.setattr(
-        knowledge_search,
-        "get_active_knowledge_settings",
-        AsyncMock(return_value=SimpleNamespace(active_generation_id="generation-1")),
+    paid = provider.calls
+    result = await call("refund policy", refund["id"])
+    assert result["outcome"] == "found", result
+    assert result["chunks"][0]["document_id"] == refund["id"]
+    assert provider.calls == paid
+    body = observed[-1][0]
+    assert body["q"] == "refund policy" and "vector" not in body and "hybrid" not in body
+    assert body["distinct"] == "fingerprint" and body["rankingScoreThreshold"] == 0.7
+    assert body["limit"] == 5 and refund["id"] in body["filter"]
+    assert (await call("quantum orbital theorem"))["outcome"] == "no_relevant_data"
+    assert (await call("refund", str(uuid4())))["outcome"] == "no_relevant_data"
+    assert provider.calls == paid
+    duplicates = await call("delivery policy")
+    assert duplicates["outcome"] == "found", duplicates
+    assert len(duplicates["chunks"]) == 1, duplicates
+    assert len(observed[-1][1]["hits"]) == 1  # Engine distinct, before backend validation.
+    specific = await call("delivery policy", duplicate["id"])
+    assert specific["chunks"][0]["document_id"] == duplicate["id"]
+    assert "support@example.com" not in json.dumps(specific)
+    source = specific["chunks"][0]["source"]
+    assert source["reference_id"].startswith("kb:" + generation_id + ":")
+    assert source["format"] == "txt" and source["filename"] == "guide.txt"
+    assert source["locations"] and "char_start" in source["locations"][0]
+    projection = await index._request(
+        "POST",
+        f"indexes/{index.knowledge}/documents/fetch",
+        body={
+            "filter": (
+                f'project_id = "{project}" AND generation_id = "{generation_id}"'
+                f' AND document_id = "{shipping["id"]}"'
+            ),
+            "fields": ["content", "document_id", "document_version", "fingerprint"],
+            "limit": 10,
+        },
     )
-    monkeypatch.setattr(
-        knowledge_search,
-        "get_active_knowledge_generation",
-        AsyncMock(return_value=generation),
-    )
-    billed = AsyncMock(
-        return_value=SimpleNamespace(response=SimpleNamespace(vectors=((0.1, 0.2),)))
-    )
-    monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)
+    assert projection["results"]
+    for point in projection["results"]:
+        assert "support@example.com" not in point["content"]
+        assert point["document_version"] == 1
+        assert point["fingerprint"] == hashlib.sha256(point["content"].encode()).hexdigest()
 
-    class _VectorStore:
-        async def search_knowledge_documents(self, **kwargs):
-            assert kwargs == {
-                "project_id": "project-1",
-                "generation_id": "generation-1",
-                "vector": [0.1, 0.2],
-                "model_id": "embed-current",
-                "model_version": 1,
-                "limit": 2,
-            }
-            return [("chunk-1", 0.91)]
-
-    registry = ToolRegistry()
-    executor = knowledge_search.build_knowledge_search_executor(
-        session_factory=session_factory,
-        embedding_provider_factory=lambda model_id: SimpleNamespace(model_id=model_id),
-        search_index=_VectorStore(),
-        registry=registry,
-    )
-    executor._audit_sink = _Audit()
-    result = await executor.execute(
-        project_id="project-1",
-        session_id="session-1",
-        call=ToolCall(
-            name="knowledge.search",
-            arguments={"query": "boots", "top_k": 2},
-            call_id="call-1",
-        ),
-        allowed_names=["knowledge.search"],
-    )
-
-    assert result == {
-        "chunks": [
-            {
-                "content": "Price is 100",
-                "document_id": "doc-1",
-                "chunk_index": 0,
-                "score": 0.91,
-            }
-        ]
+    for mode, query, expected in (
+        ("vector", "When will my parcel arrive?", {shipping["id"], duplicate["id"]}),
+        ("hybrid", "refund policy", {refund["id"]}),
+    ):
+        await configure(search_type=mode)
+        paid = provider.calls
+        relevant = await call(query, top_k=1)
+        assert relevant["outcome"] == "found", relevant
+        assert relevant["chunks"][0]["document_id"] in expected
+        assert len(relevant["chunks"]) == 1 and provider.calls == paid + 1
+        body = observed[-1][0]
+        assert body["limit"] == 1 and "vector" in body
+        assert body["hybrid"]["semanticRatio"] == (
+            1 if mode == "vector" else cfg.knowledge_hybrid_semantic_ratio
+        )
+        assert ("q" in body) == (mode == "hybrid")
+        missing = await call("quantum orbital theorem")
+        assert missing["outcome"] == "no_relevant_data", missing
+    paid = provider.calls
+    oversized = await call("\U0001f600" * 4000)
+    assert oversized == {
+        "chunks": [],
+        "outcome": "unavailable",
+        "error_code": "knowledge_query_too_large",
     }
-    billed.assert_awaited_once()
-    assert billed.await_args.kwargs["model_id"] == "embed-current"
-    assert billed.await_args.kwargs["price_version"] is None
-    assert billed.await_args.kwargs["project_id"] == "project-1"
+    invalid_context = await call("refund", target_session=str(uuid4()))
+    assert invalid_context == {"outcome": "unavailable", "error_code": "tool_not_ready"}
+    assert provider.calls == paid
 
-
-@pytest.mark.anyio
-async def test_knowledge_search_returns_empty_without_active_generation(monkeypatch) -> None:
-    monkeypatch.setattr(
-        knowledge_search,
-        "get_active_knowledge_settings",
-        AsyncMock(return_value=None),
+    await configure(search_type="keyword", max_chunk_chars=32, token_budget=700)
+    bounded = await call("delivery policy", shipping["id"])
+    assert bounded["outcome"] == "found", bounded
+    assert len(bounded["chunks"][0]["content"]) <= 32
+    assert len(json.dumps(bounded, ensure_ascii=False, separators=(",", ":")).encode()) + 32 <= 700
+    await configure(token_budget=1)
+    exhausted = await call("delivery policy", shipping["id"])
+    assert exhausted["outcome"] == "unavailable"
+    assert (
+        exhausted["error_code"] == "knowledge_context_budget_exhausted" and not exhausted["chunks"]
     )
-    billed = AsyncMock()
-    monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)
+    await configure(max_chunk_chars=1200, token_budget=4000)
 
-    class _VectorStore:
-        async def search_knowledge_documents(self, **_kwargs):
-            pytest.fail("No SearchIndex call expected without an active generation")
+    original_search = index.search_knowledge_documents
 
-    executor = knowledge_search.build_knowledge_search_executor(
-        session_factory=lambda: _Session(),
-        embedding_provider_factory=lambda _model_id: pytest.fail("No provider expected"),
-        search_index=_VectorStore(),
-        registry=ToolRegistry(),
-    )
-    executor._audit_sink = _Audit()
-    result = await executor.execute(
-        project_id="project-1",
-        session_id="session-1",
-        call=ToolCall(
-            name="knowledge.search",
-            arguments={"query": "boots"},
-            call_id="call-1",
-        ),
-        allowed_names=["knowledge.search"],
-    )
-    assert result == {"outcome": "unavailable", "error_code": "tool_not_ready"}
-    billed.assert_not_awaited()
+    async def delete_after_search(**kwargs):
+        response = await original_search(**kwargs)
+        operation = await erase(refund["id"], refund["version"])
+        pending_deletions.append(operation)
+        return response
 
+    pending_deletions = []
+    monkeypatch.setattr(index, "search_knowledge_documents", delete_after_search)
+    try:
+        hidden = await call("refund policy", refund["id"])
+        assert hidden["outcome"] == "no_relevant_data" and not hidden["chunks"], hidden
+    finally:
+        monkeypatch.setattr(index, "search_knowledge_documents", original_search)
+    for operation in pending_deletions:
+        assert (await run_deletion(operation))["status"] == "succeeded"
 
-@pytest.mark.anyio
-async def test_knowledge_search_ignores_non_active_generation(monkeypatch) -> None:
-    monkeypatch.setattr(
-        knowledge_search,
-        "get_active_knowledge_settings",
-        AsyncMock(return_value=SimpleNamespace(active_generation_id="generation-building")),
-    )
-    monkeypatch.setattr(
-        knowledge_search,
-        "get_active_knowledge_generation",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                id="generation-building", model_id="embed-current", status="building"
+    replacements = []
+
+    async def replace_after_search(**kwargs):
+        response = await original_search(**kwargs)
+        replacements.append(
+            await uploaded_document(
+                "Delivery policy: parcels arrive in seven business days.", replaces=shipping["id"]
             )
+        )
+        return response
+
+    monkeypatch.setattr(index, "search_knowledge_documents", replace_after_search)
+    try:
+        stale = await call("delivery policy", shipping["id"])
+        assert stale["outcome"] == "no_relevant_data" and not stale["chunks"], stale
+    finally:
+        monkeypatch.setattr(index, "search_knowledge_documents", original_search)
+    assert (await call("delivery policy", replacements[0]["id"]))["outcome"] == "no_relevant_data"
+    _, _, generation_id = await request()
+    current = await call("delivery policy", replacements[0]["id"])
+    assert current["chunks"][0]["version"] == 2 and "seven" in current["chunks"][0]["content"]
+    assert current["generation_id"] == generation_id
+
+    async def switch_after_search(**kwargs):
+        response = await original_search(**kwargs)
+        await request(budget="0")
+        return response
+
+    monkeypatch.setattr(index, "search_knowledge_documents", switch_after_search)
+    try:
+        switched = await call("delivery policy")
+        assert switched == {
+            "chunks": [],
+            "outcome": "not_ready",
+            "error_code": "knowledge_generation_changed",
+        }
+    finally:
+        monkeypatch.setattr(index, "search_knowledge_documents", original_search)
+
+    async def unavailable_search(**kwargs):
+        raise SearchIndexOperationError("Temporary test outage")
+
+    monkeypatch.setattr(index, "search_knowledge_documents", unavailable_search)
+    try:
+        assert (await call("delivery policy")) == {
+            "chunks": [],
+            "outcome": "unavailable",
+            "error_code": "search_unavailable",
+        }
+    finally:
+        monkeypatch.setattr(index, "search_knowledge_documents", original_search)
+    async with factory() as db, db.begin():
+        active = await get_active_knowledge_settings(db, project_id=project)
+        last_generation = active.active_generation_id
+        active.active_generation_id = None
+    paid = provider.calls
+    absent = await call("delivery policy")
+    assert absent == {
+        "chunks": [],
+        "outcome": "not_ready",
+        "error_code": "knowledge_generation_not_ready",
+    }
+    async with factory() as db, db.begin():
+        active = await get_active_knowledge_settings(db, project_id=project)
+        active.active_generation_id = last_generation
+        generation = await db.get(KnowledgeGeneration, last_generation)
+        generation.search_integrity_status = "unavailable"
+    unhealthy = await call("delivery policy")
+    assert unhealthy == {
+        "chunks": [],
+        "outcome": "unavailable",
+        "error_code": "knowledge_index_unhealthy",
+    }
+    async with factory() as db, db.begin():
+        generation = await db.get(KnowledgeGeneration, last_generation)
+        generation.search_integrity_status = "unknown"
+        modern_manifest = dict(generation.manifest)
+        generation.manifest = {
+            k: v for k, v in modern_manifest.items() if k != "search_projection_version"
+        }
+    legacy = await call("delivery policy")
+    assert legacy == {
+        "chunks": [],
+        "outcome": "not_ready",
+        "error_code": "knowledge_projection_not_ready",
+    }
+    assert provider.calls == paid
+    async with factory() as db, db.begin():
+        generation = await db.get(KnowledgeGeneration, last_generation)
+        generation.manifest = modern_manifest
+    monkeypatch.setattr(index, "_request", original_request)
+    print(
+        "PASS: knowledge retrieval modes, relevance fixture, bounds, sources, isolation and races"
+    )
+
+
+async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account, actor, api):
+    """Explicitly approved, bounded vendor probe; all application data stays in the test schema."""
+    import os
+    import ssl
+    from decimal import Decimal
+    from pathlib import Path
+
+    import httpx
+    from sqlalchemy import insert, select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+    from ai_seller_core.dialog.provider_service import run_billed_embedding_call
+    from ai_seller_core.persistence.billing_models import LlmModel
+    from ai_seller_core.persistence.catalog_models import ProjectKnowledgeSettings
+    from ai_seller_core.persistence.models import Agent, AgentTestSession, Project
+
+    if os.environ.get("KNOWLEDGE_REAL_EMBEDDING_CALIBRATION") != "1":
+        return
+    name = "GigaEmbeddings-3B-2025-09"
+    cache_root = Path(os.environ["KNOWLEDGE_REAL_CALIBRATION_CACHE"])
+    prefix = "/tmp/ai-manager-step6-calibration-"
+    assert str(cache_root).startswith(prefix)
+    suffix = str(cache_root)[len(prefix) :]
+    assert len(suffix) == 32 and all(char in "0123456789abcdef" for char in suffix)
+    cache_root.mkdir(mode=0o700, exist_ok=True)
+    ledger_path = cache_root / "ledger.json"
+    ledger = (
+        json.loads(ledger_path.read_text())
+        if ledger_path.exists()
+        else {
+            "submitted_texts": 0,
+            "tokens": 0,
+            "batches": {},
+        }
+    )
+
+    def save_ledger():
+        pending = cache_root / "ledger.tmp"
+        pending.write_text(json.dumps(ledger, ensure_ascii=False, allow_nan=False))
+        pending.chmod(0o600)
+        pending.replace(ledger_path)
+
+    # Read the approved registry entry; do not modify prices or registry from this test.
+    source_engine = create_async_engine(cfg.database_url.get_secret_value())
+    try:
+        async with async_sessionmaker(source_engine)() as source:
+            model = await source.scalar(
+                select(LlmModel).where(
+                    LlmModel.model_id == name,
+                    LlmModel.is_active.is_(True),
+                )
+            )
+            assert model is not None and model.capabilities["context_window_tokens"] == 4096
+            values = {
+                column.name: getattr(model, column.name)
+                for column in LlmModel.__table__.columns
+                if column.name != "id"
+            }
+            version = model.version
+    finally:
+        await source_engine.dispose()
+    project, agent, session_id = (str(uuid4()) for _ in range(3))
+    async with factory() as db, db.begin():
+        await db.execute(insert(LlmModel).values(**values))
+        await db.execute(
+            insert(Project).values(
+                id=project,
+                account_id=account,
+                locale="ru",
+                timezone="Europe/Moscow",
+                settings={},
+                status="active",
+            )
+        )
+        await db.execute(insert(Agent).values(id=agent, project_id=project, status="draft"))
+        await db.execute(
+            insert(AgentTestSession).values(
+                id=session_id,
+                project_id=project,
+                agent_id=agent,
+                created_by_user_id=actor,
+            )
+        )
+    documents = [
+        "Доставка заказов по Москве занимает 3 рабочих дня. Заказ передают курьеру после оплаты.",
+        (
+            "Возврат исправного товара возможен в течение 14 календарных дней после получения. "
+            "Для возврата нужен чек."
         ),
-    )
-    billed = AsyncMock()
-    monkeypatch.setattr(knowledge_search, "run_billed_embedding_call", billed)
-
-    class _VectorStore:
-        async def search_knowledge_documents(self, **_kwargs):
-            pytest.fail("No SearchIndex call expected for a non-active generation")
-
-    executor = knowledge_search.build_knowledge_search_executor(
-        session_factory=lambda: _Session(),
-        embedding_provider_factory=lambda _model_id: pytest.fail("No provider expected"),
-        search_index=_VectorStore(),
-        registry=ToolRegistry(),
-    )
-    executor._audit_sink = _Audit()
-    result = await executor.execute(
-        project_id="project-1",
-        session_id="session-1",
-        call=ToolCall(
-            name="knowledge.search",
-            arguments={"query": "boots"},
-            call_id="call-1",
+        (
+            "Гарантийный срок на оборудование составляет 12 месяцев со дня продажи. "
+            "По гарантии устраняют заводские дефекты."
         ),
-        allowed_names=["knowledge.search"],
-    )
+    ]
+    questions = [
+        "Через сколько дней курьер привезёт оплаченный заказ в Москву?",
+        "Сколько времени у меня есть, чтобы вернуть покупку?",
+        "Как долго действует гарантия на устройство?",
+        "Какой курс евро установлен на сегодня?",
+        "Какая погода будет завтра в Новосибирске?",
+        "Кто написал роман «Война и мир»?",
+    ]
+    received_status = {}
 
-    assert result == {"outcome": "unavailable", "error_code": "tool_not_ready"}
-    billed.assert_not_awaited()
+    async def observe_response(response):
+        if response.request.url.path.endswith("/embeddings"):
+            received_status["embedding"] = response.status_code
+
+    async with httpx.AsyncClient(
+        timeout=cfg.llm_timeout_seconds,
+        verify=ssl.create_default_context(),
+        event_hooks={"response": [observe_response]},
+    ) as client:
+        real = OpenAICompatibleProvider(
+            client=client,
+            base_url=str(cfg.llm_base_url),
+            api_key=cfg.llm_api_key,
+            model_id=name,
+            auth_url=str(cfg.llm_auth_url) if cfg.llm_auth_url else None,
+            auth_scope=cfg.llm_auth_scope,
+            timeout_seconds=cfg.llm_timeout_seconds,
+            tool_protocol=cfg.llm_tool_protocol,
+            structured_output_format=cfg.llm_structured_output_format,
+            token_counter_protocol=cfg.llm_token_counter_protocol,
+        )
+
+        class ApprovedProvider:
+            model_id = name
+
+            async def embed(self, *, texts):
+                key = hashlib.sha256(
+                    json.dumps(
+                        [name, version, texts],
+                        ensure_ascii=False,
+                    ).encode()
+                ).hexdigest()
+                previous = ledger["batches"].get(key)
+                if previous is not None:
+                    assert previous["status"] == "completed", "Previous vendor request is ambiguous"
+                    return EmbeddingResult(
+                        vectors=tuple(tuple(row) for row in previous["vectors"]),
+                        input_tokens=0,
+                    )
+                assert ledger["submitted_texts"] + len(texts) <= 12, (
+                    "Approved vendor budget exhausted"
+                )
+                assert all(len(text.encode()) + 32 <= 4096 for text in texts)
+                ledger["submitted_texts"] += len(texts)
+                ledger["batches"][key] = {"status": "calling"}
+                save_ledger()  # An ambiguous submission is never automatically repeated.
+                received_status.clear()
+                try:
+                    response = await real.embed(texts=texts)
+                except BaseException:
+                    if received_status.get("embedding") == 402:
+                        ledger["submitted_texts"] -= len(texts)
+                        ledger["batches"].pop(key)
+                        ledger.setdefault("rejected_requests", []).append(
+                            {"status": 402, "texts": len(texts)}
+                        )
+                        save_ledger()
+                    raise
+                assert response.input_tokens <= len(texts) * 4096
+                ledger["tokens"] += response.input_tokens
+                ledger["batches"][key] = {"status": "completed", "vectors": response.vectors}
+                save_ledger()
+                return response
+
+        provider = ApprovedProvider()
+        billed = await run_billed_embedding_call(
+            factory,
+            provider=provider,
+            account_id=account,
+            project_id=project,
+            operation_id="knowledge-calibration:" + str(uuid4()),
+            model_id=name,
+            price_version=version,
+            texts=documents + questions,
+        )
+        vectors = billed.response.vectors
+        assert len(vectors) == 9 and all(len(vector) == 2048 for vector in vectors)
+        await admin.provision_space(
+            index=admin.knowledge,
+            model_id=name,
+            model_version=version,
+            dimension=2048,
+        )
+        generation_id = str(uuid4())
+        document_ids, points = [], []
+        async with factory() as db, db.begin():
+            await db.execute(
+                insert(KnowledgeGeneration).values(
+                    id=generation_id,
+                    project_id=project,
+                    model_id=name,
+                    model_version=version,
+                    dimension=2048,
+                    status="active",
+                    total_chunks=3,
+                    indexed_chunks=3,
+                    manifest={"search_projection_version": 1},
+                )
+            )
+            for number, content in enumerate(documents):
+                document_id, chunk_id = str(uuid4()), str(uuid4())
+                document_ids.append(document_id)
+                await db.execute(
+                    insert(KbDocument).values(
+                        id=document_id,
+                        project_id=project,
+                        source_key=document_id,
+                        version=1,
+                        filename=f"calibration-{number}.txt",
+                        format="txt",
+                        content=content,
+                        status="active",
+                        source_metadata={},
+                    )
+                )
+                await db.execute(
+                    insert(KbChunk).values(
+                        id=chunk_id,
+                        project_id=project,
+                        document_id=document_id,
+                        generation_id=generation_id,
+                        chunk_index=0,
+                        content=content,
+                        content_hash=hashlib.sha256(content.encode()).hexdigest(),
+                        source_metadata={"text_start": 0, "text_end": len(content)},
+                    )
+                )
+                points.append(
+                    {
+                        "id": chunk_id,
+                        "vector": list(vectors[number]),
+                        "payload": {
+                            "project_id": project,
+                            "generation_id": generation_id,
+                            "object_type": "kb_chunk",
+                            "document_id": document_id,
+                            "document_version": 1,
+                            "content": content,
+                        },
+                    }
+                )
+            await db.execute(
+                insert(ProjectKnowledgeSettings).values(
+                    project_id=project,
+                    revision=1,
+                    active_generation_id=generation_id,
+                    embedding_model_id=name,
+                    embedding_model_version=version,
+                    created_by=actor,
+                )
+            )
+        await index.upsert_knowledge_documents(
+            project_id=project,
+            generation_id=generation_id,
+            model_id=name,
+            model_version=version,
+            documents=points,
+            session_factory=factory,
+            operation_id="calibration:" + str(uuid4()),
+        )
+        expected = [points[index]["id"] for index in range(3)]
+        thresholds, measurements = {}, {}
+        for mode in ("vector", "hybrid"):
+            readings = []
+            for number, question in enumerate(questions):
+                options = dict(
+                    project_id=project,
+                    generation_id=generation_id,
+                    model_id=name,
+                    model_version=version,
+                    vector=list(vectors[3 + number]),
+                    query=question,
+                    search_type=mode,
+                    document_ids=document_ids,
+                    limit=3,
+                    semantic_ratio=cfg.knowledge_hybrid_semantic_ratio,
+                )
+                hits = await index.search_knowledge_documents(**options, relevance_threshold=0)
+                if number < 3:
+                    assert hits and hits[0][0] == expected[number], (mode, number, hits)
+                readings.append((options, hits[0][1] if hits else 0))
+            positive = min(score for _, score in readings[:3])
+            negative = max(score for _, score in readings[3:])
+            assert negative < positive, (mode, positive, negative)
+            threshold = 0.7 if negative < 0.7 <= positive else round((negative + positive) / 2, 6)
+            thresholds[mode] = threshold
+            measurements[mode] = {"min_positive": positive, "max_negative": negative}
+            for number, (options, _) in enumerate(readings):
+                hits = await index.search_knowledge_documents(
+                    **options, relevance_threshold=threshold
+                )
+                assert (hits and hits[0][0] == expected[number]) if number < 3 else not hits
+
+        path = f"/api/v1/projects/{project}/knowledge/settings"
+        current = await api("GET", path)
+        configured = await api(
+            "PATCH",
+            path,
+            json={"search_type": "vector", "relevance_threshold": thresholds["vector"]},
+            headers={"If-Match": current.headers["etag"], "Idempotency-Key": str(uuid4())},
+        )
+        assert configured.status_code == 200, configured.text
+        executor = knowledge_search.build_knowledge_search_executor(
+            session_factory=factory,
+            embedding_provider_factory=lambda _: provider,
+            search_index=index,
+            registry=ToolRegistry(),
+            hybrid_semantic_ratio=cfg.knowledge_hybrid_semantic_ratio,
+        )
+        actual = await executor.execute(
+            project_id=project,
+            session_id=session_id,
+            allowed_names=["knowledge.search"],
+            call=ToolCall("knowledge.search", {"query": questions[0], "top_k": 1}, str(uuid4())),
+        )
+        assert (
+            actual["outcome"] == "found" and actual["chunks"][0]["document_id"] == document_ids[0]
+        ), actual
+        # Published 14 RUB/million tokens; even the reserved 12*4096 bound is below 1 RUB.
+        cost = Decimal(ledger["tokens"]) * Decimal(14) / Decimal(1_000_000)
+        assert cost <= 1 and ledger["submitted_texts"] <= 12
+        print(
+            "REAL_KNOWLEDGE_CALIBRATION "
+            + json.dumps(
+                {
+                    "model": name,
+                    "dimension": 2048,
+                    "texts": ledger["submitted_texts"],
+                    "tokens": ledger["tokens"],
+                    "estimated_vendor_rub": str(cost),
+                    "thresholds": thresholds,
+                    "measurements": measurements,
+                    "positive_questions": 3,
+                    "negative_questions": 3,
+                }
+            )
+        )

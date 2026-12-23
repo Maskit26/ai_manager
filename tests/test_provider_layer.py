@@ -114,9 +114,6 @@ class _Counter:
         return self.value
 
 
-
-
-
 def test_model_settings_allow_unverified_and_reject_unknown_values() -> None:
     assert validate_model_settings(
         {"temperature": 0.2},
@@ -698,3 +695,38 @@ def test_provider_messages_are_redacted_before_dispatch() -> None:
 
     assert messages[0]["content"] == "Email [REDACTED_EMAIL], token=[REDACTED]"
     assert messages[1]["content"] == {"phone": "[REDACTED]"}
+
+
+def test_gigachat_embedding_usage_is_summed_after_input_validation():
+    from ai_seller_core.dialog.embedding_provider import _parse_embedding
+
+    result = _parse_embedding(
+        {
+            "data": [
+                {"index": 1, "embedding": [0.0, 1.0], "usage": {"prompt_tokens": 4}},
+                {"index": 0, "embedding": [1.0, 0.0], "usage": {"prompt_tokens": 3}},
+            ]
+        },
+        expected_count=2,
+    )
+    assert result.vectors == ((1.0, 0.0), (0.0, 1.0))
+    assert result.input_tokens == 7
+
+
+@pytest.mark.parametrize("usage", [None, {}, {"prompt_tokens": True}, {"prompt_tokens": -1}])
+def test_gigachat_embedding_missing_usage_is_not_estimated(usage):
+    from ai_seller_core.dialog.embedding_provider import (
+        LLMProviderAmbiguousError,
+        _parse_embedding,
+    )
+
+    with pytest.raises(LLMProviderAmbiguousError):
+        _parse_embedding(
+            {
+                "data": [
+                    {"index": 0, "embedding": [1.0], "usage": {"prompt_tokens": 3}},
+                    {"index": 1, "embedding": [2.0], "usage": usage},
+                ]
+            },
+            expected_count=2,
+        )

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 from collections.abc import Callable
 
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.provider_service import run_billed_embedding_call
@@ -18,20 +21,166 @@ from ai_seller_core.dialog.tool_executor import (
     ToolDefinition,
     ToolExecutionError,
     ToolRegistry,
+    require_project_tool_session,
 )
 from ai_seller_core.persistence.catalog_models import KbChunk, KbDocument, KnowledgeGeneration
+from ai_seller_core.persistence.entitlements_service import EntitlementAccessError, check_access
 from ai_seller_core.persistence.knowledge_service import (
+    EmbeddingModelUnavailableError,
     get_active_knowledge_generation,
     get_active_knowledge_settings,
+    require_embedding_model,
 )
 from ai_seller_core.persistence.models import Project
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
-from ai_seller_core.persistence.search_index import ProjectSearchIndex
+from ai_seller_core.persistence.search_index import ProjectSearchIndex, SearchIndexOperationError
 
 
 class KnowledgeSearchArguments(StrictToolArguments):
     query: str = Field(min_length=1, max_length=4000)
     top_k: int = Field(default=5, ge=1, le=5)
+    document_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+
+
+def _visible_chunks(project_id, generation_id, document_id=None):
+    newer = aliased(KbDocument)
+    statement = (
+        select(KbChunk, KbDocument)
+        .select_from(KbChunk)
+        .join(
+            KbDocument,
+            (KbDocument.project_id == KbChunk.project_id) & (KbDocument.id == KbChunk.document_id),
+        )
+        .join(Project, Project.id == KbChunk.project_id)
+        .join(
+            KnowledgeGeneration,
+            (KnowledgeGeneration.project_id == KbChunk.project_id)
+            & (KnowledgeGeneration.id == KbChunk.generation_id),
+        )
+        .where(
+            KbChunk.project_id == project_id,
+            KbChunk.generation_id == generation_id,
+            KbDocument.status == "active",
+            KbDocument.deleted_at.is_(None),
+            Project.status == "active",
+            KnowledgeGeneration.status == "active",
+            ~exists(
+                select(newer.id).where(
+                    newer.project_id == KbDocument.project_id,
+                    newer.source_key == KbDocument.source_key,
+                    newer.version > KbDocument.version,
+                    newer.deleted_at.is_(None),
+                )
+            ),
+        )
+    )
+    if document_id is not None:
+        statement = statement.where(KbDocument.id == document_id)
+    return statement
+
+
+def _source(chunk, document, generation_id):
+    def safe_label(value, limit):
+        value = redact_sensitive_data(value, mask_personal_data=True)
+        return value[:limit] if isinstance(value, str) else ""
+
+    metadata = chunk.source_metadata if isinstance(chunk.source_metadata, dict) else {}
+    filename = document.filename if isinstance(document.filename, str) else ""
+    filename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    source = {
+        "reference_id": f"kb:{generation_id}:{chunk.id}",
+        "filename": safe_label(filename, 255),
+        "title": safe_label(document.title, 160),
+        "format": document.format if document.format in {"pdf", "docx", "txt"} else None,
+    }
+    for key in ("text_start", "text_end"):
+        value = metadata.get(key)
+        if type(value) is int and value >= 0:
+            source[key] = value
+    locations = []
+    spans = metadata.get("spans", [])
+    for span in (spans if isinstance(spans, list) else [])[:8]:
+        if not isinstance(span, dict):
+            continue
+        location = {}
+        for key in (
+            "page",
+            "paragraph",
+            "block",
+            "span_start",
+            "span_end",
+            "char_start",
+            "char_end",
+        ):
+            value = span.get(key)
+            if type(value) is int and value >= 0:
+                location[key] = value
+        if isinstance(span.get("section"), str):
+            location["section"] = safe_label(span["section"], 120)
+        if location:
+            locations.append(location)
+    if locations:
+        source["locations"] = locations
+    return source
+
+
+def _context_size(result):
+    # UTF-8 bytes conservatively bound byte-level tokenization; reserve framing too.
+    return len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) + 32
+
+
+def _bounded_result(ranked, rows, settings, generation_id, top_k, *, legacy=False):
+    by_id = {chunk.id: (chunk, document) for chunk, document in rows}
+    result = {"outcome": "no_relevant_data", "generation_id": generation_id, "chunks": []}
+    seen = set()
+    budget_limited = False
+    for chunk_id, score in ranked:
+        pair = by_id.get(chunk_id)
+        if pair is None:
+            continue
+        chunk, document = pair
+        content = redact_sensitive_data(chunk.content, mask_personal_data=True)
+        if not isinstance(content, str) or not content.strip():
+            continue
+        # Legacy projections may predate engine fingerprints. Preserve exact deduplication.
+        fingerprint = hashlib.sha256(content.encode()).hexdigest()
+        if legacy and fingerprint in seen:
+            continue
+        candidate = {
+            "content": content[: settings.max_chunk_chars],
+            "document_id": document.id,
+            "version": document.version,
+            "chunk_id": chunk.id,
+            "chunk_index": chunk.chunk_index,
+            "score": score,
+            "source": _source(chunk, document, generation_id),
+        }
+        result["outcome"] = "found"
+        low, high = 0, len(candidate["content"])
+        original = candidate["content"]
+        while low < high:
+            middle = (low + high + 1) // 2
+            candidate["content"] = original[:middle]
+            probe = {**result, "chunks": result["chunks"] + [candidate]}
+            if _context_size(probe) <= settings.token_budget:
+                low = middle
+            else:
+                high = middle - 1
+        candidate["content"] = original[:low]
+        if not candidate["content"].strip():
+            budget_limited = True
+            continue
+        result["chunks"].append(candidate)
+        seen.add(fingerprint)
+        if len(result["chunks"]) >= min(top_k, settings.max_chunks):
+            break
+    result["outcome"] = "found" if result["chunks"] else "no_relevant_data"
+    if not result["chunks"] and budget_limited:
+        result.update(outcome="unavailable", error_code="knowledge_context_budget_exhausted")
+    return result
 
 
 def build_knowledge_search_executor(
@@ -40,168 +189,206 @@ def build_knowledge_search_executor(
     embedding_provider_factory: Callable[[str], EmbeddingProvider],
     search_index: ProjectSearchIndex | None,
     registry: ToolRegistry | None = None,
+    hybrid_semantic_ratio: float = 0.5,
 ) -> RegisteredToolExecutor:
+    if not math.isfinite(hybrid_semantic_ratio) or not 0 < hybrid_semantic_ratio < 1:
+        raise ValueError("Knowledge hybrid ratio must be between zero and one")
     selected_registry = registry or ToolRegistry()
+
+    async def authorize(session, context):
+        project = await require_project_tool_session(session, context)
+        await check_access(
+            session,
+            account_id=project.account_id,
+            project_id=context.project_id,
+            action="knowledge_base",
+        )
+        return project
 
     async def ready(context: ToolContext) -> bool:
         if search_index is None:
             return False
         async with session_factory() as session, session.begin():
+            try:
+                await authorize(session, context)
+            except (ToolExecutionError, EntitlementAccessError):
+                return False
             settings = await get_active_knowledge_settings(session, project_id=context.project_id)
             if settings is None or settings.active_generation_id is None:
                 return False
-            generation = await get_active_knowledge_generation(
-                session,
-                project_id=context.project_id,
-                generation_id=settings.active_generation_id,
-            )
-            if (
-                generation is None
-                or generation.status != "active"
-                or getattr(
-                    generation,
-                    "search_integrity_status",
-                    None,
-                )
-                in {"mismatch", "unavailable"}
-            ):
-                return False
-            return (
-                await session.scalar(
-                    select(KbChunk.id)
-                    .join(
-                        KbDocument,
-                        (KbDocument.project_id == KbChunk.project_id)
-                        & (KbDocument.id == KbChunk.document_id),
-                    )
-                    .join(Project, Project.id == KbChunk.project_id)
-                    .where(
-                        KbChunk.project_id == context.project_id,
-                        KbChunk.generation_id == generation.id,
-                        KbDocument.status == "active",
-                        KbDocument.deleted_at.is_(None),
-                        Project.status == "active",
-                    )
-                    .limit(1)
-                )
-                is not None
-            )
-
-    async def search(context: ToolContext, arguments: dict[str, object]) -> dict[str, object]:
-        if search_index is None:
-            return {"chunks": [], "outcome": "unavailable", "error_code": "search_unavailable"}
-        query = arguments["query"]
-        top_k = arguments["top_k"]
-        if not isinstance(query, str) or not isinstance(top_k, int):
-            raise ToolExecutionError("Invalid knowledge search arguments")
-        async with session_factory() as session, session.begin():
-            settings = await get_active_knowledge_settings(session, project_id=context.project_id)
-            if settings is None or settings.active_generation_id is None:
-                return {"chunks": []}
             generation = await get_active_knowledge_generation(
                 session,
                 project_id=context.project_id,
                 generation_id=settings.active_generation_id,
             )
             if generation is None or generation.status != "active":
-                return {"chunks": []}
-            if getattr(generation, "search_integrity_status", None) in {"mismatch", "unavailable"}:
-                return {
-                    "chunks": [],
-                    "outcome": "unavailable",
-                    "error_code": "knowledge_index_unhealthy",
-                }
-            generation_id = generation.id
-            model_id = generation.model_id
-            model_version = generation.model_version
-            dimension = generation.dimension
+                return False
+            if generation.search_integrity_status in {"mismatch", "unavailable"}:
+                return False
+            if (
+                settings.search_type != "vector"
+                and (generation.manifest or {}).get("search_projection_version") != 1
+            ):
+                return False
+            return (
+                await session.scalar(
+                    _visible_chunks(context.project_id, generation.id)
+                    .with_only_columns(KbChunk.id)
+                    .limit(1)
+                )
+                is not None
+            )
 
-        call_key = hashlib.sha256(f"{context.session_id}:{context.call_id}".encode()).hexdigest()
-        provider = embedding_provider_factory(model_id)
-        billed = await run_billed_embedding_call(
-            session_factory,
-            provider=provider,
-            account_id=None,
-            project_id=context.project_id,
-            operation_id=f"knowledge-search:{call_key}",
-            model_id=model_id,
-            price_version=None,
-            texts=[query],
-        )
-        if len(billed.response.vectors) != 1:
-            raise ToolExecutionError("Search requires one query embedding")
-        query_vector = billed.response.vectors[0]
-        if len(query_vector) != dimension:
-            raise ToolExecutionError("Query embedding dimension differs from active generation")
-        ranked_points = await search_index.search_knowledge_documents(
-            project_id=context.project_id,
-            generation_id=generation_id,
-            vector=list(query_vector),
-            model_id=model_id,
-            model_version=model_version,
-            limit=top_k,
-        )
-        if not ranked_points:
-            return {"chunks": []}
+    def empty(outcome, code=None):
+        result = {"chunks": [], "outcome": outcome}
+        if code:
+            result["error_code"] = code
+        return result
 
-        point_ids = [point_id for point_id, _ in ranked_points]
+    async def search(context: ToolContext, arguments: dict[str, object]) -> dict[str, object]:
+        query = redact_sensitive_data(arguments["query"], mask_personal_data=True).strip()
+        top_k, document_id = arguments["top_k"], arguments.get("document_id")
+        if not query:
+            raise ToolExecutionError("Knowledge search query must not be blank")
         async with session_factory() as session, session.begin():
-            chunks = (
+            try:
+                project = await authorize(session, context)
+            except (ToolExecutionError, EntitlementAccessError):
+                return empty("unavailable", "knowledge_access_denied")
+            settings = await get_active_knowledge_settings(session, project_id=context.project_id)
+            if settings is None or settings.active_generation_id is None:
+                return empty("not_ready", "knowledge_generation_not_ready")
+            generation = await get_active_knowledge_generation(
+                session,
+                project_id=context.project_id,
+                generation_id=settings.active_generation_id,
+            )
+            if generation is None or generation.status != "active":
+                return empty("not_ready", "knowledge_generation_not_ready")
+            if generation.search_integrity_status in {"mismatch", "unavailable"}:
+                return empty("unavailable", "knowledge_index_unhealthy")
+            if search_index is None:
+                return empty("unavailable", "search_unavailable")
+            modern = (generation.manifest or {}).get("search_projection_version") == 1
+            if not modern and settings.search_type != "vector":
+                return empty("not_ready", "knowledge_projection_not_ready")
+            generation_id, revision = generation.id, settings.revision
+            model_id, model_version, dimension = (
+                generation.model_id,
+                generation.model_version,
+                generation.dimension,
+            )
+            allowed = list(
                 await session.scalars(
-                    select(KbChunk)
-                    .join(
-                        KbDocument,
-                        (
-                            (KbDocument.project_id == KbChunk.project_id)
-                            & (KbDocument.id == KbChunk.document_id)
-                        ),
-                    )
-                    .join(Project, Project.id == KbChunk.project_id)
-                    .join(
-                        KnowledgeGeneration,
-                        (
-                            (KnowledgeGeneration.project_id == KbChunk.project_id)
-                            & (KnowledgeGeneration.id == KbChunk.generation_id)
-                        ),
-                    )
-                    .where(
-                        KbChunk.project_id == context.project_id,
-                        KbChunk.generation_id == generation_id,
-                        KbChunk.id.in_(point_ids),
-                        KbDocument.status == "active",
-                        KbDocument.deleted_at.is_(None),
-                        Project.status == "active",
-                        KnowledgeGeneration.status == "active",
+                    _visible_chunks(context.project_id, generation_id, document_id)
+                    .with_only_columns(KbDocument.id)
+                    .distinct()
+                )
+            )
+            if not allowed:
+                return empty("no_relevant_data")
+            account_id = project.account_id
+            search_type, threshold = settings.search_type, settings.relevance_threshold
+            if search_type != "keyword":
+                try:
+                    model = await require_embedding_model(session, model_id, model_version)
+                except EmbeddingModelUnavailableError:
+                    return empty("unavailable", "knowledge_embedding_unavailable")
+                window = model.capabilities.get("context_window_tokens")
+                if type(window) is not int or window <= 0:
+                    return empty("unavailable", "knowledge_embedding_unavailable")
+                if len(query.encode()) + 32 > window:
+                    return empty("unavailable", "knowledge_query_too_large")
+            limit = min(top_k, settings.max_chunks)
+        vector = None
+        if search_type != "keyword":
+            call_key = hashlib.sha256(
+                f"{context.session_id}:{context.call_id}".encode()
+            ).hexdigest()
+            try:
+                provider = embedding_provider_factory(model_id)
+                billed = await run_billed_embedding_call(
+                    session_factory,
+                    provider=provider,
+                    account_id=account_id,
+                    project_id=context.project_id,
+                    operation_id=f"knowledge-search:{call_key}",
+                    model_id=model_id,
+                    price_version=model_version,
+                    texts=[query],
+                )
+                vectors = billed.response.vectors
+                if len(vectors) != 1 or len(vectors[0]) != dimension:
+                    return empty("unavailable", "knowledge_embedding_invalid")
+                vector = list(vectors[0])
+            except Exception:
+                return empty("unavailable", "knowledge_embedding_unavailable")
+        try:
+            ranked = await search_index.search_knowledge_documents(
+                project_id=context.project_id,
+                generation_id=generation_id,
+                vector=vector,
+                model_id=model_id,
+                model_version=model_version,
+                query=query,
+                search_type=search_type,
+                relevance_threshold=threshold,
+                semantic_ratio=hybrid_semantic_ratio,
+                limit=limit,
+                document_ids=allowed if modern else None,
+                deduplicate=modern,
+            )
+        except (SearchIndexOperationError, ValueError):
+            return empty("unavailable", "search_unavailable")
+        async with session_factory() as session, session.begin():
+            try:
+                await authorize(session, context)
+            except (ToolExecutionError, EntitlementAccessError):
+                return empty("unavailable", "knowledge_access_denied")
+            current = await get_active_knowledge_settings(session, project_id=context.project_id)
+            if current is None or current.active_generation_id != generation_id:
+                return empty("not_ready", "knowledge_generation_changed")
+            if current.revision != revision:
+                return empty("not_ready", "knowledge_settings_changed")
+            fresh = await get_active_knowledge_generation(
+                session,
+                project_id=context.project_id,
+                generation_id=generation_id,
+            )
+            if fresh is None or fresh.status != "active":
+                return empty("not_ready", "knowledge_generation_changed")
+            if fresh.search_integrity_status in {"mismatch", "unavailable"}:
+                return empty("unavailable", "knowledge_index_unhealthy")
+            rows = (
+                await session.execute(
+                    _visible_chunks(context.project_id, generation_id, document_id).where(
+                        KbChunk.id.in_([chunk_id for chunk_id, _ in ranked])
                     )
                 )
             ).all()
-        by_id = {chunk.id: chunk for chunk in chunks}
-        results: list[dict[str, object]] = []
-        for point_id, score in ranked_points:
-            chunk = by_id.get(point_id)
-            if chunk is None:
-                continue
-            content = redact_sensitive_data(chunk.content, mask_personal_data=True)
-            results.append(
-                {
-                    "content": content[:1200] if isinstance(content, str) else "",
-                    "document_id": chunk.document_id,
-                    "chunk_index": chunk.chunk_index,
-                    "score": score,
-                }
-            )
-        return {"chunks": results}
+        return _bounded_result(ranked, rows, current, generation_id, limit, legacy=not modern)
 
-    definition = ToolDefinition(
-        name="knowledge.search",
-        description="Search the active knowledge generation for relevant text chunks.",
-        arguments_model=KnowledgeSearchArguments,
-        handler=search,
-        timeout_seconds=30,
-        max_result_bytes=32_768,
-        readiness=ready,
+    async def unavailable(context, arguments):
+        # Unready tools stay out of LLM schemas; explicit calls retain domain diagnostics.
+        async with session_factory() as session, session.begin():
+            try:
+                await authorize(session, context)
+            except (ToolExecutionError, EntitlementAccessError):
+                return {"outcome": "unavailable", "error_code": "tool_not_ready"}
+        return await search(context, arguments)
+
+    selected_registry.register(
+        ToolDefinition(
+            name="knowledge.search",
+            description="Search project knowledge with bounded text and source references.",
+            arguments_model=KnowledgeSearchArguments,
+            handler=search,
+            timeout_seconds=30,
+            max_result_bytes=32_768,
+            readiness=ready,
+            on_unavailable=unavailable,
+        )
     )
-    selected_registry.register(definition)
     from ai_seller_core.dialog.catalog_tools import register_catalog_tools
 
     register_catalog_tools(
@@ -211,21 +398,20 @@ def build_knowledge_search_executor(
         search_index=search_index,
     )
     return RegisteredToolExecutor(
-        selected_registry,
-        audit_sink=DatabaseToolAuditSink(session_factory),
+        selected_registry, audit_sink=DatabaseToolAuditSink(session_factory)
     )
 
 
 async def _unconfigured_search(
     _context: ToolContext, _arguments: dict[str, object]
 ) -> dict[str, object]:
-    raise ToolExecutionError("Knowledge search runtime is not configured")
+    return {"chunks": [], "outcome": "unavailable", "error_code": "search_unavailable"}
 
 
 DEFAULT_TOOL_REGISTRY.register(
     ToolDefinition(
         name="knowledge.search",
-        description="Search the active knowledge generation for relevant text chunks.",
+        description="Search project knowledge with bounded text and source references.",
         arguments_model=KnowledgeSearchArguments,
         handler=_unconfigured_search,
         timeout_seconds=30,

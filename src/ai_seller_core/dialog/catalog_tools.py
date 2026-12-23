@@ -3,7 +3,6 @@
 import hashlib
 
 from pydantic import Field, field_validator
-from sqlalchemy import select
 
 from ai_seller_core.dialog.provider_errors import LLMProviderAmbiguousError, LLMProviderCallError
 from ai_seller_core.dialog.provider_service import (
@@ -19,11 +18,13 @@ from ai_seller_core.dialog.tool_executor import (
     ToolExecutionError,
     ToolRegistry,
 )
+from ai_seller_core.dialog.tool_executor import (
+    require_project_tool_session as require_catalog_tool_session,
+)
 from ai_seller_core.persistence import catalog_search
 from ai_seller_core.persistence.billing_service import BillingOperationError
 from ai_seller_core.persistence.catalog_models import Product
 from ai_seller_core.persistence.entitlements_service import EntitlementAccessError
-from ai_seller_core.persistence.models import AgentTestSession, DialogSession, Project
 from ai_seller_core.persistence.price_service import CatalogUploadError
 from ai_seller_core.persistence.search_index import SearchIndexOperationError
 from ai_seller_core.persistence.usage_service import PricingConfigurationError
@@ -47,35 +48,6 @@ class GetProductArguments(StrictToolArguments):
     product_id: str = Field(
         pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     )
-
-
-async def require_catalog_tool_session(session, context):
-    project = await session.scalar(
-        select(Project.id).where(
-            Project.id == context.project_id,
-            Project.status == "active",
-        )
-    )
-    dialog = await session.scalar(
-        select(DialogSession.id).where(
-            DialogSession.project_id == context.project_id,
-            DialogSession.id == context.session_id,
-            DialogSession.state == "active",
-        )
-    )
-    test = (
-        await session.scalar(
-            select(AgentTestSession.id).where(
-                AgentTestSession.project_id == context.project_id,
-                AgentTestSession.id == context.session_id,
-                AgentTestSession.is_paused.is_(False),
-            )
-        )
-        if dialog is None
-        else None
-    )
-    if project is None or (dialog is None and test is None):
-        raise ToolExecutionError("Catalog tool session scope is invalid")
 
 
 def build_catalog_tool_executor(

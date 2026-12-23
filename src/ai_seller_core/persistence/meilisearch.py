@@ -46,7 +46,7 @@ def index_profile(*, products: bool, attributes=()):
             ["active", "category", "currency", "price", "in_stock"]
             + ["attributes." + name for name in attributes]
             if products
-            else []
+            else ["document_id", "document_version", "fingerprint"]
         ),
         "displayedAttributes": [
             "id",
@@ -70,6 +70,8 @@ def index_profile(*, products: bool, attributes=()):
         "sortableAttributes": ["price", "name_sort"] if products else [],
         "pagination": {"maxTotalHits": 1000},
     }
+    if not products:
+        profile["displayedAttributes"] += ["document_id", "document_version"]
     if products:
         profile["typoTolerance"] = {"disableOnAttributes": ["sku", "sku_normalized", "external_id"]}
     return profile
@@ -447,6 +449,26 @@ class MeilisearchIndex:
                 if not isinstance(source_id, str) or not 1 <= len(source_id) <= 36:
                     raise ValueError("Invalid knowledge document identity")
                 output[-1]["document_id"] = source_id
+            content = payload.get("content")
+            if content is not None:
+                from ai_seller_core.persistence.safe_json import redact_sensitive_data
+
+                version = payload.get("document_version")
+                if (
+                    not isinstance(content, str)
+                    or not content.strip()
+                    or "document_id" not in output[-1]
+                    or type(version) is not int
+                    or version < 1
+                ):
+                    raise ValueError("Invalid knowledge text projection")
+                content = redact_sensitive_data(content, mask_personal_data=True)
+                output[-1].update(content=content, document_version=version)
+                fingerprint = hashlib.sha256(content.encode()).hexdigest()
+            else:
+                # Legacy vector-only callers keep a unique identity until explicitly reindexed.
+                fingerprint = identifier
+            output[-1]["fingerprint"] = fingerprint
             if "projection_hash" in payload:
                 projection_hash = payload["projection_hash"]
                 if (
@@ -483,45 +505,96 @@ class MeilisearchIndex:
         *,
         project_id: str,
         generation_id: str,
-        vector: list[float],
+        vector: list[float] | None = None,
         model_id: str,
         model_version: int,
         limit: int,
+        query: str | None = None,
+        search_type: str = "vector",
+        relevance_threshold: float = 0.0,
+        semantic_ratio: float = 0.5,
+        document_ids: list[str] | None = None,
+        deduplicate: bool = True,
     ) -> list[tuple[str, float]]:
         scope = _scope(project_id, generation_id)
-        if isinstance(limit, bool) or not 1 <= limit <= 5:
+        if type(limit) is not int or not 1 <= limit <= 5:
             raise ValueError("Knowledge search limit must be between 1 and 5")
-        vector = _vector(vector)
-        space = embedding_space(model_id, model_version, len(vector))
+        if search_type not in {"keyword", "vector", "hybrid"}:
+            raise ValueError("Invalid knowledge search type")
+        for name, value in (("threshold", relevance_threshold), ("ratio", semantic_ratio)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("Invalid knowledge search " + name)
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError("Invalid knowledge search " + name)
+        if type(deduplicate) is not bool:
+            raise ValueError("Invalid knowledge distinct policy")
+        if document_ids is not None:
+            if not isinstance(document_ids, list) or len(document_ids) > 100:
+                raise ValueError("Invalid knowledge document scope")
+            if any(
+                not isinstance(value, str) or not 1 <= len(value) <= 36 for value in document_ids
+            ):
+                raise ValueError("Invalid knowledge document scope")
+            if not document_ids:
+                return []
+            scope += " AND document_id IN [" + ",".join(json.dumps(v) for v in document_ids) + "]"
+        body = {
+            "filter": scope,
+            "limit": limit,
+            "showRankingScore": True,
+            "rankingScoreThreshold": relevance_threshold,
+            "attributesToRetrieve": [
+                "chunk_id",
+                "project_id",
+                "generation_id",
+                "object_type",
+                "document_id",
+                "document_version",
+            ],
+        }
+        if deduplicate:
+            body["distinct"] = "fingerprint"
+        if search_type in {"keyword", "hybrid"}:
+            if not isinstance(query, str) or not query.strip() or len(query) > 4000:
+                raise ValueError("Knowledge text query is required")
+            body["q"] = query.strip()
+        if search_type != "keyword":
+            selected_vector = _vector(vector)
+            body["vector"] = selected_vector
+            body["hybrid"] = {
+                "embedder": embedding_space(model_id, model_version, len(selected_vector)),
+                "semanticRatio": 1.0 if search_type == "vector" else semantic_ratio,
+            }
         result = await self._request(
             "POST",
             f"indexes/{self.knowledge}/search",
             search=True,
-            body={
-                "vector": vector,
-                "hybrid": {"embedder": space, "semanticRatio": 1},
-                "filter": scope,
-                "limit": limit,
-                "showRankingScore": True,
-                "attributesToRetrieve": ["chunk_id", "project_id", "generation_id", "object_type"],
-            },
+            body=body,
         )
         try:
             hits = result["hits"]
             if not isinstance(hits, list) or len(hits) > limit:
                 raise ValueError
-            output = []
+            output, seen = [], set()
             for hit in hits:
                 if (
                     hit["project_id"] != project_id
                     or hit["generation_id"] != generation_id
                     or hit["object_type"] != "kb_chunk"
+                    or (document_ids is not None and hit.get("document_id") not in document_ids)
                 ):
                     raise ValueError
-                score = float(hit["_rankingScore"])
-                if not math.isfinite(score) or not isinstance(hit["chunk_id"], str):
+                raw_score = hit["_rankingScore"]
+                if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
                     raise ValueError
-                output.append((hit["chunk_id"], score))
+                score = float(raw_score)
+                if not math.isfinite(score) or not 0 <= score <= 1:
+                    raise ValueError
+                chunk_id = hit["chunk_id"]
+                if not isinstance(chunk_id, str) or not chunk_id or chunk_id in seen:
+                    raise ValueError
+                seen.add(chunk_id)
+                output.append((chunk_id, score))
             return output
         except (KeyError, ValueError, TypeError):
             raise SearchIndexOperationError(
@@ -970,20 +1043,27 @@ class MeilisearchIndex:
                     fresh = True
                 else:
                     fresh = False
-                    legacy_digest = hashlib.sha256(
-                        json.dumps(
-                            [
-                                {k: v for k, v in document.items() if k != "document_id"}
-                                for document in documents
-                            ],
-                            sort_keys=True,
-                            separators=(",", ":"),
-                            ensure_ascii=False,
-                            allow_nan=False,
-                        ).encode()
-                    ).hexdigest()
+                    compatible_digests = {digest}
+                    for excluded in (
+                        {"fingerprint", "content", "document_version"},
+                        {"fingerprint", "content", "document_version", "document_id"},
+                    ):
+                        compatible_digests.add(
+                            hashlib.sha256(
+                                json.dumps(
+                                    [
+                                        {k: v for k, v in document.items() if k not in excluded}
+                                        for document in documents
+                                    ],
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                    ensure_ascii=False,
+                                    allow_nan=False,
+                                ).encode()
+                            ).hexdigest()
+                        )
                     if (
-                        operation.request_hash not in {digest, legacy_digest}
+                        operation.request_hash not in compatible_digests
                         or operation.generation_id != generation_id
                     ):
                         raise SearchIndexOperationError("Knowledge search receipt identity changed")

@@ -35,6 +35,7 @@ from ai_seller_core.persistence.dialog_settings_service import (
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.knowledge_service import (
+    RAG_SETTING_DEFAULTS,
     EmbeddingModelUnavailableError,
     KnowledgeDocumentsRequiredError,
     embedding_domain_state,
@@ -57,6 +58,12 @@ class KnowledgeSettingsUpdate(BaseModel):
 
     embedding_model_id: str | None = Field(default=None, max_length=255)
     embedding_model_version: int | None = Field(default=None, ge=1)
+    rag_mode: Literal["always", "auto", "on_demand"] = "auto"
+    search_type: Literal["vector", "keyword", "hybrid"] = "vector"
+    relevance_threshold: float = Field(default=0.7, ge=0, le=1)
+    max_chunks: int = Field(default=5, ge=1, le=5)
+    max_chunk_chars: int = Field(default=1200, ge=1, le=1200)
+    token_budget: int = Field(default=4000, ge=1, le=4000)
 
 
 class SearchIntegrityRead(BaseModel):
@@ -110,6 +117,12 @@ class KnowledgeSettingsRead(BaseModel):
     knowledge_reindex_required: bool = False
     catalog_reindex_required: bool = False
     catalog_active_generation: CatalogGenerationStateRead | None = None
+    rag_mode: Literal["always", "auto", "on_demand"] = "auto"
+    search_type: Literal["vector", "keyword", "hybrid"] = "vector"
+    relevance_threshold: float = Field(default=0.7, ge=0, le=1)
+    max_chunks: int = Field(default=5, ge=1, le=5)
+    max_chunk_chars: int = Field(default=1200, ge=1, le=1200)
+    token_budget: int = Field(default=4000, ge=1, le=4000)
 
 
 class KnowledgeReindexRead(SearchIntegrityRead):
@@ -162,6 +175,10 @@ def _read_model(
             else None
         ),
         updated_at=record.created_at if record is not None else None,
+        **{
+            name: getattr(record, name) if record is not None else default
+            for name, default in RAG_SETTING_DEFAULTS.items()
+        },
     )
 
 
@@ -263,6 +280,12 @@ async def patch_knowledge_settings(
     if_match: str | None = Header(default=None, alias="If-Match"),
 ) -> KnowledgeSettingsRead:
     expected_revision = _parse_if_match(if_match)
+    rag_fields = {
+        name: getattr(body, name) for name in RAG_SETTING_DEFAULTS if name in body.model_fields_set
+    }
+    preserve_embedding = bool(rag_fields) and not (
+        {"embedding_model_id", "embedding_model_version"} & body.model_fields_set
+    )
     try:
         async with session.begin():
             await require_project_access(
@@ -279,6 +302,11 @@ async def patch_knowledge_settings(
                     "embedding_model_id": body.embedding_model_id,
                     "embedding_model_version": body.embedding_model_version,
                     "initialize_default": not body.model_fields_set,
+                    **(
+                        {"rag_settings": rag_fields, "preserve_embedding": preserve_embedding}
+                        if rag_fields
+                        else {}
+                    ),
                 },
                 action=lambda: _update_response(
                     session,
@@ -288,6 +316,8 @@ async def patch_knowledge_settings(
                     embedding_model_id=body.embedding_model_id,
                     embedding_model_version=body.embedding_model_version,
                     initialize_default=not body.model_fields_set,
+                    rag_settings=rag_fields,
+                    preserve_embedding=preserve_embedding,
                 ),
             )
     except EmbeddingModelUnavailableError as exc:
@@ -315,6 +345,8 @@ async def _update_response(
     embedding_model_id: str | None,
     embedding_model_version: int | None,
     initialize_default: bool = False,
+    rag_settings: dict | None = None,
+    preserve_embedding: bool = False,
 ) -> dict[str, object]:
     record = await update_knowledge_settings(
         session,
@@ -324,6 +356,8 @@ async def _update_response(
         embedding_model_id=embedding_model_id,
         embedding_model_version=embedding_model_version,
         initialize_default=initialize_default,
+        rag_settings=rag_settings,
+        preserve_embedding=preserve_embedding,
     )
     generation = await get_active_knowledge_generation(
         session,
