@@ -88,6 +88,7 @@ class ToolDefinition:
     is_available: Callable[[str], bool] = lambda project_id: True
     readiness: Callable[[ToolContext], Awaitable[bool]] | None = None
     on_unavailable: ToolHandler | None = None
+    validate_reference: ToolHandler | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -311,6 +312,35 @@ class RegisteredToolExecutor:
                     continue
             result.append(schema)
         return result
+
+    async def validate_sources(
+        self,
+        *,
+        project_id: str,
+        session_id: str,
+        references: list[dict[str, object]],
+        allowed_names: Collection[str],
+    ) -> list[dict[str, object]] | None:
+        context = ToolContext(project_id=project_id, session_id=session_id)
+        verified = []
+        for reference in references:
+            try:
+                definition = self._registry.get(
+                    reference["tool_name"], project_id=project_id, allowed_names=allowed_names
+                )
+                if definition.validate_reference is None:
+                    return None
+                value = await asyncio.wait_for(
+                    definition.validate_reference(context, reference),
+                    timeout=definition.timeout_seconds,
+                )
+                if not value:
+                    return None
+                verified.append(value)
+            except Exception:
+                # Source checks fail closed; raw database/provider errors stay out of responses.
+                return None
+        return verified
 
     async def execute(
         self,

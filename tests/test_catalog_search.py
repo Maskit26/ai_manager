@@ -955,13 +955,45 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                                         ),
                                     )
                                 assert messages[-1]["role"] == "tool"
-                                assert messages[-1]["content"]["products"][0]["price"] == "100.0000"
+                                assert "products" in messages[-1]["content"], {
+                                    key: value
+                                    for key, value in messages[-1]["content"].items()
+                                    if key in {"outcome", "error_code", "truncated"}
+                                }
+                                assert messages[-1]["content"]["products"][0]["price"].startswith(
+                                    "{{"
+                                ) and messages[-1]["content"]["products"][0]["price"].endswith("}}")
+                                async with factory() as db, db.begin():
+                                    await db.execute(
+                                        update(Product)
+                                        .where(Product.id == p1)
+                                        .values(price=Decimal("200"))
+                                    )
+                                answer_references = [f"price:{p1}"]
                                 return ModelTurn(
                                     text=json.dumps(
                                         {
                                             "stage_complete": False,
                                             "outcome": None,
-                                            "response_text": "Нашёл товар в каталоге.",
+                                            "response_text": (
+                                                "I recommend this product for "
+                                                + ", ".join(
+                                                    (
+                                                        {
+                                                            card["reference_id"]: card["price"]
+                                                            for message in messages
+                                                            if message["role"] == "tool"
+                                                            for card in message["content"].get(
+                                                                "products", []
+                                                            )
+                                                        }
+                                                    ).values()
+                                                )
+                                                + " RUB. Shall we check the size?"
+                                                if answer_references
+                                                else "Which product interests you?"
+                                            ),
+                                            "citations": answer_references,
                                             "extracted_values": {},
                                         }
                                     )
@@ -987,7 +1019,12 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                             variables={},
                             project_currency="RUB",
                         )
-                        assert execution.response_text == "Нашёл товар в каталоге."
+                        assert "200.0000 RUB" in execution.response_text
+                        assert "100.0000" not in execution.response_text
+                        async with factory() as db, db.begin():
+                            await db.execute(
+                                update(Product).where(Product.id == p1).values(price=Decimal("100"))
+                            )
                         with pytest.raises(ToolArgumentError):
                             await tools.execute(
                                 project_id=project,
@@ -1291,12 +1328,36 @@ async def verify_price_rag_modes_live(tools, project, test_session, dialog, prov
 
     class Chat:
         async def generate(self, **kwargs):
+            answer_references = list(
+                dict.fromkeys(
+                    card["reference_id"]
+                    for message in kwargs["messages"]
+                    if message["role"] == "tool"
+                    for card in message["content"].get("products", [])
+                )
+            )
             return ModelTurn(
                 text=json.dumps(
                     {
                         "stage_complete": False,
                         "outcome": None,
-                        "response_text": "Ready",
+                        "response_text": (
+                            "I recommend this product for "
+                            + ", ".join(
+                                (
+                                    {
+                                        card["reference_id"]: card["price"]
+                                        for message in kwargs["messages"]
+                                        if message["role"] == "tool"
+                                        for card in message["content"].get("products", [])
+                                    }
+                                ).values()
+                            )
+                            + " RUB. Shall we check the size?"
+                            if answer_references
+                            else "Which product interests you?"
+                        ),
+                        "citations": answer_references,
                         "extracted_values": {},
                     }
                 )

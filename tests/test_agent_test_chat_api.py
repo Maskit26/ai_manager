@@ -279,9 +279,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     "get_session_factory",
                     lambda: session_factory,
                 )
-                identity = await realtime_api._consume_ticket(
-                    ticket.json()["ticket"]
-                )
+                identity = await realtime_api._consume_ticket(ticket.json()["ticket"])
                 assert identity == (str(account_id), str(user_id))
                 assert await realtime_api._has_realtime_access(*identity)
 
@@ -307,9 +305,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     headers={"Idempotency-Key": "send-too-soon"},
                 )
                 assert overlapping.status_code == 409
-                assert overlapping.json()["error"]["code"] == (
-                    "test_chat_operation_pending"
-                )
+                assert overlapping.json()["error"]["code"] == ("test_chat_operation_pending")
                 replace_pending = await client.patch(
                     f"{prefix}/{test_session_id}/messages/{first.json()['message_id']}",
                     json={"content": "first question"},
@@ -325,14 +321,10 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 assert second.status_code == 202
                 await run_worker()
 
-                before_edit = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                before_edit = await client.get(f"{prefix}/{test_session_id}/messages")
                 before_items = before_edit.json()["items"]
                 original_user_id = next(
-                    item["message_id"]
-                    for item in reversed(before_items)
-                    if item["role"] == "user"
+                    item["message_id"] for item in reversed(before_items) if item["role"] == "user"
                 )
                 edited = await client.patch(
                     f"{prefix}/{test_session_id}/messages/{original_user_id}",
@@ -342,9 +334,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 assert edited.status_code == 202
                 await run_worker()
 
-                transcript = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                transcript = await client.get(f"{prefix}/{test_session_id}/messages")
                 items = transcript.json()["items"]
                 assert [(item["role"], item["content"]) for item in items] == [
                     ("user", "first question"),
@@ -369,15 +359,11 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 )
                 assert unmatched.status_code == 202
                 await run_worker()
-                transcript = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                transcript = await client.get(f"{prefix}/{test_session_id}/messages")
                 items = transcript.json()["items"]
                 assert items[-1]["role"] == "assistant"
                 assert items[-1]["content"] == ""
-                assert items[-1]["handoff_preview"] == {
-                    "reason": "unmatched_scenario"
-                }
+                assert items[-1]["handoff_preview"] == {"reason": "unmatched_scenario"}
 
                 earlier_edit = await client.patch(
                     f"{prefix}/{test_session_id}/messages/{items[0]['message_id']}",
@@ -385,9 +371,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     headers={"Idempotency-Key": "edit-earlier"},
                 )
                 assert earlier_edit.status_code == 409
-                assert earlier_edit.json()["error"]["code"] == (
-                    "test_message_not_editable"
-                )
+                assert earlier_edit.json()["error"]["code"] == ("test_message_not_editable")
 
                 stale_draft_message = await client.post(
                     f"{prefix}/{test_session_id}/messages",
@@ -402,13 +386,9 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                         .values(revision=8)
                     )
                 await run_worker()
-                transcript = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                transcript = await client.get(f"{prefix}/{test_session_id}/messages")
                 assert transcript.json()["items"][-1]["status"] == "failed"
-                assert transcript.json()["items"][-1]["failure_code"] == (
-                    "draft_revision_changed"
-                )
+                assert transcript.json()["items"][-1]["failure_code"] == ("draft_revision_changed")
 
                 current_draft_message = await client.post(
                     f"{prefix}/{test_session_id}/messages",
@@ -417,9 +397,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 )
                 assert current_draft_message.status_code == 202
                 await run_worker()
-                transcript = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                transcript = await client.get(f"{prefix}/{test_session_id}/messages")
                 assert transcript.json()["items"][-1]["role"] == "assistant"
                 assert transcript.json()["items"][-1]["status"] == "succeeded"
                 assert transcript.json()["items"][-1]["draft_revision"] == 8
@@ -436,10 +414,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     headers={"Idempotency-Key": "pause-test-chat"},
                 )
                 assert pause_replay.status_code == 202
-                assert (
-                    pause_replay.json()["operation_id"]
-                    == pause.json()["operation_id"]
-                )
+                assert pause_replay.json()["operation_id"] == pause.json()["operation_id"]
                 paused_send = await client.post(
                     f"{prefix}/{test_session_id}/messages",
                     json={"content": "blocked while paused"},
@@ -448,9 +423,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 assert paused_send.status_code == 409
                 assert paused_send.json()["error"]["code"] == "test_session_paused"
                 await run_worker()
-                paused_state = await client.get(
-                    f"{prefix}/{test_session_id}"
-                )
+                paused_state = await client.get(f"{prefix}/{test_session_id}")
                 assert paused_state.json()["is_paused"] is True
                 pause_operation = await client.get(
                     f"/api/v1/operations/{pause.json()['operation_id']}"
@@ -464,9 +437,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 )
                 assert resume.status_code == 202
                 await run_worker()
-                resumed_state = await client.get(
-                    f"{prefix}/{test_session_id}"
-                )
+                resumed_state = await client.get(f"{prefix}/{test_session_id}")
                 assert resumed_state.json()["is_paused"] is False
                 resume_operation = await client.get(
                     f"/api/v1/operations/{resume.json()['operation_id']}"
@@ -495,9 +466,7 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     "test_chat_operation_pending"
                 )
                 await run_worker()
-                new_chat = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                new_chat = await client.get(f"{prefix}/{test_session_id}/messages")
                 assert new_chat.json()["items"] == []
                 new_state = await client.get(f"{prefix}/{test_session_id}")
                 assert new_state.json()["current_run_id"] != old_run_id
@@ -512,29 +481,19 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                 assert "test.message.created" in event_types
                 assert "test.operation.updated" in event_types
                 assert not any(
-                    event.get("data", {}).get("message", {}).get("content")
-                    == "removed by new chat"
+                    event.get("data", {}).get("message", {}).get("content") == "removed by new chat"
                     for event in websocket.messages
                 )
 
             async with session_factory() as session:
-                assert await session.scalar(
-                    select(func.count()).select_from(DialogSession)
-                ) == 0
-                assert await session.scalar(
-                    select(func.count()).select_from(ChatMessage)
-                ) == 0
-                assert await session.scalar(
-                    select(func.count()).select_from(OutboxMessage)
-                ) == 0
-                assert await session.scalar(
-                    text("SELECT count(*) FROM escalations")
-                ) == 0
+                assert await session.scalar(select(func.count()).select_from(DialogSession)) == 0
+                assert await session.scalar(select(func.count()).select_from(ChatMessage)) == 0
+                assert await session.scalar(select(func.count()).select_from(OutboxMessage)) == 0
+                assert await session.scalar(text("SELECT count(*) FROM escalations")) == 0
                 job_payloads = (
                     await session.scalars(
                         select(BackgroundJob.payload).where(
-                            BackgroundJob.kind
-                            == "process_agent_test_chat_message"
+                            BackgroundJob.kind == "process_agent_test_chat_message"
                         )
                     )
                 ).all()
@@ -554,24 +513,19 @@ def test_isolated_test_chat_send_edit_and_history(monkeypatch) -> None:
                     "first question" not in str(payload)
                     and "second question" not in str(payload)
                     and "original question" not in str(payload)
-                    and                     "edited question" not in str(payload)
+                    and "edited question" not in str(payload)
                     and "unmatched question" not in str(payload)
                     and "stale first question" not in str(payload)
                     and "removed by new chat" not in str(payload)
                     for payload in job_payloads
                 )
+                assert await session.scalar(select(func.count()).select_from(AgentTestMessage)) == 0
                 assert (
-                    await session.scalar(
-                        select(func.count()).select_from(AgentTestMessage)
-                    )
-                    == 0
+                    await session.scalar(select(func.count()).select_from(AgentTestChatEvent)) > 0
                 )
-                assert (
-                    await session.scalar(
-                        select(func.count()).select_from(AgentTestChatEvent)
-                    )
-                    > 0
-                )
+            await _verify_cursor_resume(
+                app, session_factory, project_id, agent_id, handlers, run_worker
+            )
         finally:
             await engine.dispose()
             async with admin_engine.begin() as connection:
@@ -610,9 +564,7 @@ def test_test_chat_edit_history_excludes_replaced_turn(monkeypatch) -> None:
             user_id = str(uuid4())
             agent_id = str(uuid4())
             async with session_factory() as session, session.begin():
-                await session.execute(
-                    insert(Account).values(id=account_id, status="active")
-                )
+                await session.execute(insert(Account).values(id=account_id, status="active"))
                 await session.execute(insert(User).values(id=user_id))
                 await session.execute(
                     insert(AccountMembership).values(
@@ -746,9 +698,7 @@ def test_test_chat_edit_history_excludes_replaced_turn(monkeypatch) -> None:
                                 )
                             ).all()
                         if "dead_letter" in states:
-                            raise AssertionError(
-                                "test-chat worker dead-lettered a job"
-                            )
+                            raise AssertionError("test-chat worker dead-lettered a job")
                         if states and all(state == "completed" for state in states):
                             return
                         await asyncio.sleep(0.01)
@@ -796,14 +746,9 @@ def test_test_chat_edit_history_excludes_replaced_turn(monkeypatch) -> None:
                 assert second.status_code == 202
                 await run_worker()
 
-                transcript = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                transcript = await client.get(f"{prefix}/{test_session_id}/messages")
                 items = transcript.json()["items"]
-                assert [
-                    (item["role"], item["content"])
-                    for item in items
-                ] == [
+                assert [(item["role"], item["content"]) for item in items] == [
                     ("user", "first question"),
                     ("assistant", "first answer"),
                     ("user", "second question"),
@@ -811,9 +756,7 @@ def test_test_chat_edit_history_excludes_replaced_turn(monkeypatch) -> None:
                 ]
 
                 last_user_id = next(
-                    item["message_id"]
-                    for item in reversed(items)
-                    if item["role"] == "user"
+                    item["message_id"] for item in reversed(items) if item["role"] == "user"
                 )
                 edited = await client.patch(
                     f"{prefix}/{test_session_id}/messages/{last_user_id}",
@@ -828,14 +771,9 @@ def test_test_chat_edit_history_excludes_replaced_turn(monkeypatch) -> None:
                     {"role": "assistant", "content": "first answer"},
                 )
 
-                transcript = await client.get(
-                    f"{prefix}/{test_session_id}/messages"
-                )
+                transcript = await client.get(f"{prefix}/{test_session_id}/messages")
                 items = transcript.json()["items"]
-                assert [
-                    (item["role"], item["content"])
-                    for item in items
-                ] == [
+                assert [(item["role"], item["content"]) for item in items] == [
                     ("user", "first question"),
                     ("assistant", "first answer"),
                     ("user", "edited second question"),
@@ -855,12 +793,210 @@ def test_test_chat_edit_history_excludes_replaced_turn(monkeypatch) -> None:
                         )
                         try:
                             async with cleanup_engine.begin() as connection:
-                                await connection.execute(
-                                    text(f'DROP SCHEMA "{schema}" CASCADE')
-                                )
+                                await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
                         finally:
                             await cleanup_engine.dispose()
                 finally:
                     await admin_engine.dispose()
 
     asyncio.run(run())
+
+
+def test_test_chat_cursor_migration_roundtrip():
+    from alembic import command
+    from alembic.config import Config
+
+    database_url = Settings().database_url.get_secret_value()
+
+    async def verify():
+        schema = "test_chat_cursor_" + uuid4().hex
+        admin = create_async_engine(database_url)
+        engine = create_async_engine(
+            database_url, connect_args={"server_settings": {"search_path": schema}}
+        )
+        try:
+            async with admin.begin() as connection:
+                await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            async with engine.begin() as connection:
+                await connection.run_sync(_upgrade_head)
+                column = await connection.scalar(
+                    text(
+                        "SELECT data_type FROM information_schema.columns "
+                        "WHERE table_schema=:schema AND table_name='agent_test_messages' "
+                        "AND column_name='llm_cursor'"
+                    ),
+                    {"schema": schema},
+                )
+                assert column == "jsonb"
+
+                def downgrade(sync_connection):
+                    root = Path(__file__).resolve().parents[1]
+                    cfg = Config(str(root / "alembic.ini"))
+                    cfg.set_main_option("script_location", str(root / "migrations"))
+                    cfg.attributes["connection"] = sync_connection
+                    command.downgrade(cfg, "20270113_knowledge_deletion")
+
+                await connection.run_sync(downgrade)
+                exists = await connection.scalar(
+                    text(
+                        "SELECT count(*) FROM information_schema.columns "
+                        "WHERE table_schema=:schema AND table_name='agent_test_messages' "
+                        "AND column_name='llm_cursor'"
+                    ),
+                    {"schema": schema},
+                )
+                assert exists == 0
+                await connection.run_sync(_upgrade_head)
+                assert (
+                    await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                    == "20270114_test_chat_cursor"
+                )
+        finally:
+            await engine.dispose()
+            async with admin.begin() as connection:
+                await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            await admin.dispose()
+
+    asyncio.run(verify())
+
+
+def _cursor_test_config():
+    scenario = _scenario("cursor start", "unused", 1)
+    action = next(node for node in scenario["nodes"] if node["type"] == "action")
+    node_id = action["id"]
+    scenario["nodes"] = [node for node in scenario["nodes"] if node["id"] != node_id] + [
+        {
+            "id": node_id,
+            "type": "llm",
+            "goal": "Answer from sources",
+            "completion_condition": "Sources confirm the answer",
+            "outcomes": [{"id": "done", "description": "Done"}],
+            "allowed_tools": ["knowledge.search"],
+        }
+    ]
+    for edge in scenario["edges"]:
+        if edge["source"] == node_id:
+            edge["branch"] = "done"
+    return {
+        "response_settings": {"unmatched_action": "handoff_to_operator"},
+        "rag": {"mode": "always"},
+        "scenario_graph": {
+            "schema_version": 2,
+            "groups": [{"id": "default", "name": "Default"}],
+            "scenarios": [scenario],
+        },
+    }, {"scenario_id": scenario["id"], "node_id": node_id}
+
+
+async def _verify_cursor_resume(app, factory, project, agent, handlers, run_worker):
+    import json
+
+    from sqlalchemy import update
+    from sqlalchemy.exc import IntegrityError
+
+    from ai_seller_core.dialog.knowledge_search import build_knowledge_search_executor
+    from ai_seller_core.dialog.llm_node_executor import ProviderLLMNodeExecutor
+    from ai_seller_core.dialog.runtime import ModelTurn
+    from ai_seller_core.jobs.agent_test_chat_handler import build_agent_test_chat_handler
+    from ai_seller_core.persistence.models import AgentTestSession
+
+    config, expected = _cursor_test_config()
+    async with factory() as db, db.begin():
+        draft = await db.scalar(select(AgentDraft).where(AgentDraft.agent_id == agent))
+        draft.config = config
+        draft.revision += 1
+        current = await db.scalar(
+            select(AgentTestSession).where(
+                AgentTestSession.project_id == project, AgentTestSession.agent_id == agent
+            )
+        )
+        assert current is not None
+        current.is_paused = False
+        session_id = current.id
+
+    class Provider:
+        async def generate(self, **kwargs):
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": True,
+                        "outcome": "done",
+                        "extracted_values": {},
+                        "response_text": "According to documents, delivery is confirmed.",
+                        "citations": [],
+                    }
+                )
+            )
+
+    tools = build_knowledge_search_executor(
+        session_factory=factory,
+        embedding_provider_factory=lambda _: None,
+        search_index=None,
+    )
+    handlers["process_agent_test_chat_message"] = build_agent_test_chat_handler(
+        session_factory=factory,
+        llm_node_executor_factory=lambda _: ProviderLLMNodeExecutor(Provider(), tools=tools),
+    )
+    prefix = f"/api/v1/projects/{project}/agent/test-sessions"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+
+        async def latest():
+            async with factory() as db:
+                return await db.scalar(
+                    select(AgentTestMessage)
+                    .where(
+                        AgentTestMessage.test_session_id == session_id,
+                        AgentTestMessage.role == "assistant",
+                    )
+                    .order_by(AgentTestMessage.created_at.desc(), AgentTestMessage.id.desc())
+                    .limit(1)
+                )
+
+        for content in ("cursor start", "continue without matching the trigger"):
+            sent = await client.post(
+                prefix + f"/{session_id}/messages",
+                headers={"Idempotency-Key": str(uuid4())},
+                json={"content": content},
+            )
+            assert sent.status_code == 202, sent.text
+            await run_worker()
+            answer = await latest()
+            assert answer.llm_cursor == expected and answer.handoff_preview_reason is None
+            assert "According to documents" not in answer.content
+
+        edited = await client.patch(
+            prefix + f"/{session_id}/messages/" + sent.json()["message_id"],
+            headers={"Idempotency-Key": str(uuid4())},
+            json={"content": "edited continuation"},
+        )
+        assert edited.status_code == 202, edited.text
+        await run_worker()
+        assert (await latest()).llm_cursor == expected
+        async with factory() as db:
+            with pytest.raises(IntegrityError):
+                async with db.begin():
+                    await db.execute(
+                        update(AgentTestMessage)
+                        .where(AgentTestMessage.id == edited.json()["message_id"])
+                        .values(llm_cursor=expected)
+                    )
+            with pytest.raises(IntegrityError):
+                async with db.begin():
+                    await db.execute(
+                        update(AgentTestMessage)
+                        .where(AgentTestMessage.id == (await latest()).id)
+                        .values(llm_cursor={"scenario_id": expected["scenario_id"]})
+                    )
+        # A new draft must not resume a cursor belonging to the older revision.
+        async with factory() as db, db.begin():
+            draft = await db.scalar(select(AgentDraft).where(AgentDraft.agent_id == agent))
+            draft.revision += 1
+        sent = await client.post(
+            prefix + f"/{session_id}/messages",
+            headers={"Idempotency-Key": str(uuid4())},
+            json={"content": "new draft, unmatched trigger"},
+        )
+        assert sent.status_code == 202, sent.text
+        await run_worker()
+        answer = await latest()
+        assert answer.llm_cursor is None and answer.handoff_preview_reason is not None

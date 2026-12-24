@@ -440,6 +440,41 @@ def build_knowledge_search_executor(
                 return {"outcome": "unavailable", "error_code": "tool_not_ready"}
         return await search(context, arguments)
 
+    async def validate_reference(context, reference):
+        async with session_factory() as session, session.begin():
+            await authorize(session, context)
+            current = await get_active_knowledge_settings(session, project_id=context.project_id)
+            if current is None or current.active_generation_id != reference["generation_id"]:
+                return {}
+            generation = await get_active_knowledge_generation(
+                session, project_id=context.project_id, generation_id=reference["generation_id"]
+            )
+            if (
+                generation is None
+                or generation.status != "active"
+                or (generation.search_integrity_status in {"mismatch", "unavailable"})
+            ):
+                return {}
+            pair = (
+                await session.execute(
+                    _visible_chunks(
+                        context.project_id, reference["generation_id"], reference["document_id"]
+                    ).where(
+                        KbChunk.id == reference["chunk_id"],
+                        KbDocument.version == reference["version"],
+                    )
+                )
+            ).first()
+            if pair is None:
+                return {}
+            chunk, document = pair
+            return {
+                **_source(chunk, document, reference["generation_id"]),
+                "kind": "knowledge",
+                "document_id": document.id,
+                "version": document.version,
+            }
+
     selected_registry.register(
         ToolDefinition(
             name="knowledge.search",
@@ -450,6 +485,7 @@ def build_knowledge_search_executor(
             max_result_bytes=32_768,
             readiness=ready,
             on_unavailable=unavailable,
+            validate_reference=validate_reference,
         )
     )
     from ai_seller_core.dialog.catalog_tools import register_catalog_tools

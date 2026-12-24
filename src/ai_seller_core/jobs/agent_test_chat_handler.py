@@ -144,13 +144,24 @@ def build_agent_test_chat_handler(
                         AgentTestMessage.run_id == run_id,
                         AgentTestMessage.created_at < user_message.created_at,
                         AgentTestMessage.status == "succeeded",
-                        AgentTestMessage.handoff_preview_reason.is_(None),
                     )
                     .order_by(AgentTestMessage.created_at, AgentTestMessage.id)
                 )
             ).all()
             history = tuple(
-                {"role": message.role, "content": message.content} for message in previous_messages
+                {"role": message.role, "content": message.content}
+                for message in previous_messages
+                if message.handoff_preview_reason is None
+            )
+            previous_assistant = next(
+                (message for message in reversed(previous_messages) if message.role == "assistant"),
+                None,
+            )
+            cursor = (
+                previous_assistant.llm_cursor
+                if previous_assistant is not None
+                and previous_assistant.draft_revision == draft.revision
+                else None
             )
             try:
                 llm_node_executor = (
@@ -185,6 +196,8 @@ def build_agent_test_chat_handler(
                         text=user_message.content,
                         correlation_id=(f"test-chat:{test_session.id}:{user_message.id}"),
                         history=history,
+                        active_scenario_id=cursor["scenario_id"] if cursor else None,
+                        active_node_id=cursor["node_id"] if cursor else None,
                     )
                 )
             except (ValidationError, ValueError, RuntimeError):
@@ -215,6 +228,14 @@ def build_agent_test_chat_handler(
                     content="\n".join(result.outbound_texts),
                     status="succeeded",
                     draft_revision=draft.revision,
+                    llm_cursor=(
+                        {"scenario_id": result.active_scenario_id, "node_id": result.active_node_id}
+                        if result.stage_complete is False
+                        and result.active_scenario_id
+                        and result.active_node_id
+                        and result.handoff_reason is None
+                        else None
+                    ),
                     handoff_preview_reason=result.handoff_reason,
                     input_tokens=(
                         result.llm_usage.input_tokens if result.llm_usage is not None else None

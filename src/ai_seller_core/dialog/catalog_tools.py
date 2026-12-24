@@ -106,6 +106,22 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
             await require_catalog_tool_session(session, context)
         return {"outcome": "unavailable", "error_code": "tool_not_ready"}
 
+    async def validate_reference(context, reference):
+        async with session_factory() as session:
+            await require_catalog_tool_session(session, context)
+            card = await catalog_search.get_product(
+                session, context.project_id, reference["product_id"], tool=True
+            )
+        if card is None:
+            return {}
+        return {
+            "reference_id": reference["reference_id"],
+            "kind": "prices",
+            "product_id": card["id"],
+            "title": card.get("name", "Товар"),
+            "card": card,
+        }
+
     async def search(context, arguments):
         async with session_factory() as session:
             await require_catalog_tool_session(session, context)
@@ -228,6 +244,7 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
                 max_result_bytes=32_768,
                 readiness=ready,
                 on_unavailable=unavailable,
+                validate_reference=validate_reference,
             )
         )
 

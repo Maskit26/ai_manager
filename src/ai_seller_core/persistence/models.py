@@ -780,6 +780,16 @@ class AgentTestMessage(Base):
     __tablename__ = "agent_test_messages"
     __table_args__ = (
         CheckConstraint(
+            "llm_cursor IS NULL OR (role = 'assistant' AND "
+            "jsonb_typeof(llm_cursor) = 'object' AND "
+            "llm_cursor ?& ARRAY['scenario_id', 'node_id'] AND "
+            "llm_cursor - ARRAY['scenario_id', 'node_id'] = '{}'::jsonb AND "
+            "jsonb_typeof(llm_cursor->'scenario_id') = 'string' AND "
+            "jsonb_typeof(llm_cursor->'node_id') = 'string' AND "
+            "length(llm_cursor->>'scenario_id') > 0 AND length(llm_cursor->>'node_id') > 0)",
+            name="ck_agent_test_messages_llm_cursor",
+        ),
+        CheckConstraint(
             "role IN ('user', 'assistant')",
             name="ck_agent_test_messages_role",
         ),
@@ -823,6 +833,7 @@ class AgentTestMessage(Base):
         String(24), nullable=False, default="pending", server_default="pending"
     )
     draft_revision: Mapped[int | None] = mapped_column(Integer)
+    llm_cursor: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
     handoff_preview_reason: Mapped[str | None] = mapped_column(Text)
     failure_code: Mapped[str | None] = mapped_column(String(100))
     input_tokens: Mapped[int | None] = mapped_column(BigInteger)

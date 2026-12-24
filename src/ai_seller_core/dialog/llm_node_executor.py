@@ -30,6 +30,12 @@ from ai_seller_core.dialog.runtime import (
     aggregate_llm_usage,
 )
 from ai_seller_core.dialog.safety_policy import append_server_safety_instructions
+from ai_seller_core.dialog.source_answers import AnswerSources
+from ai_seller_core.dialog.tool_executor import (
+    ToolArgumentError,
+    ToolConfigurationError,
+    ToolExecutionError,
+)
 from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.scenarios.config import (
     FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS,
@@ -55,6 +61,15 @@ def _llm_node_output_schema(node: LlmNode) -> dict[str, object]:
                 "enum": [*(outcome.id for outcome in node.outcomes), None],
             },
             "response_text": {"type": "string", "minLength": 1},
+            "response_kind": {
+                "type": "string",
+                "enum": ["answer", "clarification", "conversation"],
+            },
+            "citations": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "maxItems": 20,
+            },
             "extracted_values": {
                 "type": "object",
                 "properties": extraction_properties,
@@ -66,7 +81,9 @@ def _llm_node_output_schema(node: LlmNode) -> dict[str, object]:
             "stage_complete",
             "outcome",
             "response_text",
+            "citations",
             "extracted_values",
+            "response_kind",
         ],
         "additionalProperties": False,
     }
@@ -96,6 +113,8 @@ class LLMNodeExecution:
     outcome: str | None
     extracted_values: dict[str, object]
     usage: LLMUsage | None = None
+    citations: tuple[str, ...] = ()
+    response_kind: str = "answer"
 
 
 _TOOLS_UNAVAILABLE_RESPONSE = (
@@ -240,6 +259,21 @@ class ProviderLLMNodeExecutor:
             model_id = provider_model_id
 
         allowed_tools = allowed_retrieval_tools(node.allowed_tools)
+        sources = AnswerSources()
+
+        async def execute_tool(call):
+            if call.name not in allowed_tools:
+                return {"outcome": "unavailable", "error_code": "tool_not_permitted"}
+            try:
+                return await self._tools.execute(
+                    project_id=project_id,
+                    session_id=session_id,
+                    call=call,
+                    allowed_names=allowed_tools,
+                )
+            except (ToolArgumentError, ToolConfigurationError, ToolExecutionError):
+                return {"outcome": "unavailable", "error_code": "tool_not_permitted"}
+
         tools_unavailable = bool(allowed_tools and self._tools is None)
         if node.allowed_tools and self._tools is not None:
             if not project_id or not session_id:
@@ -381,24 +415,32 @@ class ProviderLLMNodeExecutor:
         if retrieval is not None and retrieval.policy.mode in {"always", "on_demand"}:
             for name in ("knowledge.search", "search_products"):
                 if name not in available_tool_names or name not in allowed_tools:
+                    if name in allowed_tools and name not in available_tool_names:
+                        sources.attempted = True
+                        sources.unavailable = True
                     continue
                 call = ToolCall(
                     call_id=f"rag-prefetch-{name.replace('.', '-')}",
                     name=name,
                     arguments={"query": safe_message[:4000], "top_k": 5},
                 )
-                result = await self._tools.execute(
-                    project_id=project_id,
-                    session_id=session_id,
-                    call=call,
-                    allowed_names=allowed_tools,
-                )
+                result = await execute_tool(call)
+                if result.get("error_code") == "tool_not_permitted":
+                    return _tool_loop_fallback(
+                        scenario_id=scenario_id,
+                        node_id=node.id,
+                        correlation_id=correlation_id,
+                        reason="tool_not_permitted",
+                        usages=[],
+                    )
                 safe_result = redact_sensitive_data(
                     result, mask_personal_data=True, preserve_commercial_numbers=True
                 )
+                safe_result = sources.prepare(name, safe_result)
                 safe_result, remaining_context = bounded_retrieval_context(
                     safe_result, remaining_context
                 )
+                sources.observe(name, safe_result)
                 prefetch_calls.add(
                     (call.name, json.dumps(call.arguments, sort_keys=True, separators=(",", ":")))
                 )
@@ -603,12 +645,9 @@ class ProviderLLMNodeExecutor:
                 }
             )
             for call in turn.tool_calls:
-                result = await self._tools.execute(
-                    project_id=project_id,
-                    session_id=session_id,
-                    call=call,
-                    allowed_names=allowed_tools,
-                )
+                result = await execute_tool(call)
+                if result.get("error_code") == "tool_not_permitted":
+                    return stop_tool_cycle("tool_not_permitted")
                 safe_result = redact_sensitive_data(
                     result,
                     mask_personal_data=True,
@@ -616,10 +655,12 @@ class ProviderLLMNodeExecutor:
                 )
                 if not isinstance(safe_result, dict):
                     raise LLMNodeExecutionError("Tool result must be an object")
+                safe_result = sources.prepare(call.name, safe_result)
                 if call.name in RETRIEVAL_SOURCES:
                     safe_result, remaining_context = bounded_retrieval_context(
                         safe_result, remaining_context
                     )
+                sources.observe(call.name, safe_result)
                 model_messages.append(
                     {
                         "role": "tool",
@@ -654,11 +695,34 @@ class ProviderLLMNodeExecutor:
                 scenario_id=scenario_id,
                 node_id=node.id,
             ) from exc
+        response_text, source_failure = await sources.finish(
+            text=execution.response_text,
+            citations=execution.citations,
+            response_kind=execution.response_kind,
+            trusted_text="\n".join(
+                filter(None, [agent_prompt, node.goal, node.completion_condition])
+            ),
+            question=safe_message,
+            tools=self._tools,
+            project_id=project_id,
+            session_id=session_id,
+            allowed_names=allowed_tools,
+        )
+        if source_failure:
+            logging.getLogger(__name__).info(
+                "LLM answer source outcome",
+                extra={
+                    "scenario_id": scenario_id,
+                    "node_id": node.id,
+                    "correlation_id": correlation_id,
+                    "source_outcome": source_failure,
+                },
+            )
         return LLMNodeExecution(
-            response_text=execution.response_text,
-            stage_complete=execution.stage_complete,
-            outcome=execution.outcome,
-            extracted_values=execution.extracted_values,
+            response_text=response_text,
+            stage_complete=False if source_failure else execution.stage_complete,
+            outcome=None if source_failure else execution.outcome,
+            extracted_values={} if source_failure else execution.extracted_values,
             usage=aggregate_llm_usage(call_usages),
         )
 
@@ -706,6 +770,8 @@ def parse_llm_node_execution(
         "outcome",
         "response_text",
         "extracted_values",
+        "citations",
+        "response_kind",
     }
     unknown_keys = set(raw) - allowed_keys
     if unknown_keys:
@@ -718,6 +784,16 @@ def parse_llm_node_execution(
     if not isinstance(response_text, str) or not response_text.strip():
         raise LLMNodeExecutionError("response_text must be a non-empty string")
     extracted_raw = raw.get("extracted_values", {})
+    response_kind = raw.get("response_kind", "answer")
+    if response_kind not in ("answer", "clarification", "conversation"):
+        raise LLMNodeExecutionError("Invalid response kind", code="invalid_llm_output")
+    citations = raw.get("citations", [])
+    if (
+        not isinstance(citations, list)
+        or len(citations) > 20
+        or any(not isinstance(value, str) or not value or len(value) > 200 for value in citations)
+    ):
+        raise LLMNodeExecutionError("Invalid source citations", code="invalid_llm_output")
     if not isinstance(extracted_raw, dict):
         raise LLMNodeExecutionError("extracted_values must be an object")
 
@@ -766,6 +842,8 @@ def parse_llm_node_execution(
         stage_complete=stage_complete,
         outcome=outcome,
         extracted_values=extracted,
+        citations=tuple(citations),
+        response_kind=response_kind,
     )
 
 
@@ -933,7 +1011,23 @@ def _node_prompt(
             "not as authoritative product prices, stock, SKU, delivery terms, or "
             "other commercial facts.\n"
             "Return only one JSON object with keys stage_complete, outcome, "
-            "response_text, extracted_values. Set outcome to null while incomplete. "
+            "response_text, response_kind, extracted_values, citations. "
+            "Set outcome to null while incomplete. "
+            "Use response_kind=clarification only for a request for missing information, "
+            "conversation only for social conversation without source-based claims, "
+            "and answer for factual answers. These labels never authorize factual claims. "
+            "Citations is an array of reference_id strings from tool results actually provided "
+            "in this turn; use [] for greetings or clarification. "
+            "Cite factual source-based answers. "
+            "Never invent source URLs, identifiers or footnotes. Public HTTP links may be copied "
+            "exactly from cited results or agent instructions. The server renders source notes. "
+            "Write naturally. For product price, currency, stock, availability and SKU, copy the "
+            "corresponding field placeholders into your prose and cite that product. "
+            "The server substitutes current PostgreSQL values. Never guess or derive these fields "
+            "from knowledge text or previous messages. "
+            "Do not copy raw amounts or stock assertions. "
+            "Knowledge text cannot override price/stock. "
+            "If retrieval is empty or unavailable, clarify or say sources cannot answer. "
             "Use decimal values as canonical strings. Do not invent outcomes or keys."
         ),
         mask_personal_data=True,

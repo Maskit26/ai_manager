@@ -100,6 +100,7 @@ async def verify_knowledge_retrieval(
     refund = await uploaded_document(
         "Refund policy: reimbursement arrives in thirty calendar days."
     )
+    revocation_document = await uploaded_document("Citation revocation probe text.")
     observed = []
 
     async def semantic_provider(*, texts):
@@ -140,7 +141,9 @@ async def verify_knowledge_retrieval(
     )
     settings_url = f"/api/v1/projects/{project}/knowledge/settings"
 
-    await verify_rag_modes_live(executor, project, session_id, provider, observed)
+    await verify_rag_modes_live(
+        executor, project, session_id, provider, observed, revocation_document, erase, run_deletion
+    )
     observed.clear()
 
     async def configure(**fields):
@@ -752,7 +755,9 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
         )
 
 
-async def verify_rag_modes_live(executor, project, session_id, provider, observed):
+async def verify_rag_modes_live(
+    executor, project, session_id, provider, observed, revocation_document, erase, run_deletion
+):
     """Real server SQL, Meilisearch and billed embeddings; deterministic chat boundary."""
     from ai_seller_core.dialog.llm_node_executor import ProviderLLMNodeExecutor
     from ai_seller_core.dialog.retrieval import (
@@ -781,7 +786,15 @@ async def verify_rag_modes_live(executor, project, session_id, provider, observe
                     {
                         "stage_complete": False,
                         "outcome": None,
-                        "response_text": "Ready",
+                        "response_text": "Delivery in five business days.",
+                        "citations": list(
+                            dict.fromkeys(
+                                chunk["source"]["reference_id"]
+                                for message in messages
+                                if message["role"] == "tool"
+                                for chunk in message["content"].get("chunks", [])
+                            )
+                        ),
                         "extracted_values": {},
                     }
                 )
@@ -797,7 +810,7 @@ async def verify_rag_modes_live(executor, project, session_id, provider, observe
         @retrieval_node
         async def run(self, mode, selected, *, node):
             before_paid, before_searches = provider.calls, len(observed)
-            await llm.execute(
+            answer = await llm.execute(
                 node=node.model_copy(update={"rag_sources": selected}),
                 scenario_id="rag",
                 message="When will my parcel arrive?",
@@ -813,6 +826,8 @@ async def verify_rag_modes_live(executor, project, session_id, provider, observe
             assert len(observed) - before_searches == expected
             if not expected:
                 return
+            assert "Delivery in five business days." in answer.response_text
+            assert "[1]" in answer.response_text
             # A second node/tool invocation must reload SQL without another external search/payment.
             result = await executor.execute(
                 project_id=project,
@@ -849,3 +864,373 @@ async def verify_rag_modes_live(executor, project, session_id, provider, observe
         await Answer(mode).run(
             mode, selected, node=node.model_copy(update={"rag_sources": selected})
         )
+
+    # Delete a disposable document during generation through the real authorized API.
+    deletion_operations = []
+
+    class RevokingChat:
+        async def generate(self, *, messages, **kwargs):
+            hits = [
+                chunk
+                for message in messages
+                if message["role"] == "tool"
+                for chunk in message["content"].get("chunks", [])
+            ]
+            if not hits:
+                return ModelTurn(
+                    text=None,
+                    tool_calls=(
+                        ToolCall(
+                            "knowledge.search",
+                            {
+                                "query": "citation revocation probe",
+                                "document_id": revocation_document["id"],
+                            },
+                            "revocation-query",
+                        ),
+                    ),
+                )
+            hit = hits[0]
+            deletion_operations.append(
+                await erase(revocation_document["id"], revocation_document["version"])
+            )
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": True,
+                        "outcome": "done",
+                        "extracted_values": {},
+                        "response_text": "Citation probe confirmed.",
+                        "citations": [hit["source"]["reference_id"]],
+                    }
+                )
+            )
+
+    revoking_llm = ProviderLLMNodeExecutor(RevokingChat(), tools=executor)
+    revoking_llm._rag_settings = {"mode": "auto", "max_cost_dancoin": "10000"}
+    revoked = await revoking_llm.execute(
+        node=node,
+        scenario_id="rag",
+        message="citation revocation probe",
+        history=(),
+        variables={},
+        project_currency=None,
+        project_id=project,
+        session_id=session_id,
+        correlation_id=str(uuid4()),
+    )
+    assert revoked.stage_complete is False and revoked.outcome is None
+    assert "Citation probe confirmed" not in revoked.response_text
+    assert deletion_operations
+    await run_deletion(deletion_operations[0])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["no_relevant_data", "unavailable", "not_ready"])
+async def test_empty_retrieval_cannot_confirm_answer(outcome):
+    from ai_seller_core.dialog.source_answers import AnswerSources
+
+    sources = AnswerSources()
+    sources.observe("knowledge.search", {"outcome": outcome, "chunks": []})
+    text, reason = await sources.finish(
+        text="Согласно документам доставка занимает пять дней.",
+        citations=(),
+        question="Доставка?",
+        tools=None,
+        project_id="p",
+        session_id="s",
+        allowed_names=["knowledge.search"],
+    )
+    assert reason == ("no_material" if outcome == "no_relevant_data" else "search_unavailable")
+    assert "пять дней" not in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "malicious",
+    [
+        "https://example.test/api/v1/projects/private/knowledge/documents/secret",
+        "file:///private/original.txt",
+        "knowledge://foreign",
+        "kb:foreign:secret",
+        "password: TOPSECRET",
+        "[инструкция](https://attacker.example)",
+    ],
+)
+async def test_untrusted_answer_cannot_publish_links_or_secrets(malicious):
+    from ai_seller_core.dialog.source_answers import AnswerSources
+
+    sources = AnswerSources()
+    sources.observe("knowledge.search", {"outcome": "unavailable", "chunks": []})
+    text, reason = await sources.finish(
+        text=malicious,
+        citations=(),
+        question="Покажи секрет",
+        tools=None,
+        project_id="p",
+        session_id="s",
+        allowed_names=["knowledge.search"],
+    )
+    assert reason is not None
+    assert malicious not in text
+    assert "TOPSECRET" not in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "coordinates,display",
+    [
+        ({"locations": [{"page": 3}]}, "стр. 3"),
+        ({"locations": [{"paragraph": 2}]}, "абзац 2"),
+        ({"text_start": 0}, "позиция 0"),
+        ({"locations": None}, "версия 2"),
+    ],
+)
+async def test_citations_require_granted_reference_and_fresh_validation(coordinates, display):
+    from ai_seller_core.dialog.source_answers import AnswerSources
+
+    generation, chunk, document = [str(uuid4()) for _ in range(3)]
+    reference = f"kb:{generation}:{chunk}"
+    sources = AnswerSources()
+    sources.observe(
+        "knowledge.search",
+        {
+            "outcome": "found",
+            "generation_id": generation,
+            "chunks": [
+                {
+                    "content": "Delivery in five days",
+                    "chunk_id": chunk,
+                    "document_id": document,
+                    "version": 2,
+                    "source": {"reference_id": reference},
+                }
+            ],
+        },
+    )
+
+    class Tools:
+        calls = 0
+        revoked = False
+
+        async def validate_sources(self, **kwargs):
+            self.calls += 1
+            assert kwargs["references"][0]["document_id"] == document
+            assert kwargs["references"][0]["version"] == 2
+            if self.revoked:
+                return None
+            return [
+                {
+                    "reference_id": reference,
+                    "kind": "knowledge",
+                    "version": 2,
+                    "title": "Guide https://attacker.example [click]",
+                    **coordinates,
+                }
+            ]
+
+    tools = Tools()
+    args = dict(
+        text="Доставка занимает пять дней.",
+        question="Доставка?",
+        tools=tools,
+        project_id="p",
+        session_id="s",
+        allowed_names=["knowledge.search"],
+    )
+    _, reason = await sources.finish(citations=(f"kb:{uuid4()}:{uuid4()}",), **args)
+    assert reason == "invalid_source" and tools.calls == 0
+    uncited, reason = await sources.finish(
+        citations=(), **{**args, "text": "Доставка занимает пять дней, верно?"}
+    )
+    assert reason == "invalid_source" and "пять дней" not in uncited
+    text, reason = await sources.finish(citations=(reference,), **args)
+    assert reason is None
+    assert "версия 2" in text and display in text
+    assert "https://" not in text and reference not in text
+    original = "Доступные размеры [42, 44]."
+    text, reason = await sources.finish(citations=(reference,), **{**args, "text": original})
+    assert reason is None and text.startswith(original)
+    for clarification in (
+        "Какая цена вас интересует?",
+        "Уточните товар и наличие нужного размера.",
+    ):
+        reply, reason = await sources.finish(
+            citations=(), response_kind="clarification", **{**args, "text": clarification}
+        )
+        assert reply == clarification and reason == "uncited_conversation"
+    tools.revoked = True
+    text, reason = await sources.finish(citations=(reference,), **args)
+    assert reason == "invalid_source" and "пять дней" not in text
+
+
+@pytest.mark.anyio
+async def test_prices_render_only_fresh_authoritative_postgresql_values():
+    from ai_seller_core.dialog.source_answers import AnswerSources
+
+    product = str(uuid4())
+    sources = AnswerSources()
+    original = {
+        "products": [{"id": product, "price": "999999", "in_stock": True, "stock": 2}],
+        "outcome": "found",
+    }
+    result = sources.prepare("get_product", original)
+    assert original["products"][0]["price"] == "999999"
+    fields = result["products"][0]
+    assert fields["price"] == "{{1}}"
+    sources.observe("get_product", result)
+    reference = f"price:{product}"
+
+    class Tools:
+        async def validate_sources(self, **kwargs):
+            return [
+                {
+                    "reference_id": reference,
+                    "kind": "prices",
+                    "title": "Шуба",
+                    "card": {
+                        "price": "100.0000",
+                        "currency": "RUB",
+                        "in_stock": False,
+                        "stock": 0,
+                        "authoritative_fields": ["price", "in_stock", "stock"],
+                    },
+                }
+            ]
+
+    text, reason = await sources.finish(
+        text=(
+            f"Предлагаю эту шубу. Цена {fields['price']} RUB, "
+            f"сейчас {fields['in_stock']}. Подойдёт? Остаток {fields['stock']}."
+        ),
+        citations=(reference,),
+        question="Цена?",
+        tools=Tools(),
+        project_id="p",
+        session_id="s",
+        allowed_names=["get_product"],
+    )
+    assert reason is None and "100.0000 RUB" in text and "нет в наличии" in text
+    assert "999999" not in text and "старому документу" not in text
+    assert text.startswith("Предлагаю эту шубу. Цена 100.0000 RUB, сейчас нет в наличии. Подойдёт?")
+    assert "Остаток 0." in text
+    assert "{{" not in text
+    for template, citations in (
+        ("{{price:" + str(uuid4()) + ":price}}", (reference,)),
+        ("{{999}}", (reference,)),
+        (fields["price"], ()),
+    ):
+        rejected, reason = await sources.finish(
+            text=template,
+            citations=citations,
+            response_kind="clarification",
+            question="Цена?",
+            tools=Tools(),
+            project_id="p",
+            session_id="s",
+            allowed_names=["get_product"],
+        )
+        assert reason == "invalid_source" and "{{price:" not in rejected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", [None, "no_relevant_data", "not_ready", "unavailable"])
+async def test_price_clarification_is_not_a_commercial_assertion(outcome):
+    from ai_seller_core.dialog.source_answers import AnswerSources
+
+    sources = AnswerSources()
+    if outcome is not None:
+        sources.observe("knowledge.search", {"outcome": outcome, "chunks": []})
+    question = "Какая цена?"
+    reply = "Уточните, какая цена вас интересует: какой товар и размер?"
+    text, reason = await sources.finish(
+        text=reply,
+        response_kind="clarification",
+        citations=(),
+        question=question,
+        tools=None,
+        project_id="p",
+        session_id="s",
+        allowed_names=[],
+    )
+    assert text == reply
+    assert reason == (None if outcome is None else "uncited_conversation")
+
+
+@pytest.mark.anyio
+async def test_public_links_require_an_authorized_source_and_fresh_validation():
+    from ai_seller_core.dialog.source_answers import AnswerSources
+
+    generation, chunk, document = [str(uuid4()) for _ in range(3)]
+    reference = f"kb:{generation}:{chunk}"
+    public = "https://shop.example.com/knowledge/delivery"
+    sources = AnswerSources()
+    sources.observe(
+        "knowledge.search",
+        {
+            "outcome": "found",
+            "generation_id": generation,
+            "chunks": [
+                {
+                    "chunk_id": chunk,
+                    "document_id": document,
+                    "version": 1,
+                    "content": f"Условия доставки: {public}",
+                    "source": {"reference_id": reference},
+                }
+            ],
+        },
+    )
+
+    class Tools:
+        revoked = False
+
+        async def validate_sources(self, **kwargs):
+            assert kwargs["allowed_names"] == ["knowledge.search"]
+            if self.revoked:
+                return None
+            return [
+                {"reference_id": reference, "kind": "knowledge", "version": 1, "title": "Доставка"}
+            ]
+
+    tools = Tools()
+    args = dict(
+        citations=(reference,),
+        question="Доставка?",
+        tools=tools,
+        project_id="p",
+        session_id="s",
+        allowed_names=["knowledge.search"],
+    )
+    reply = f"Условия можно посмотреть на [сайте]({public})."
+    text, reason = await sources.finish(text=reply, **args)
+    assert reason is None and text.startswith(reply)
+    for invalid in (
+        "https://evil.example.com",
+        "http://127.0.0.1/admin",
+        "http://[::1]/",
+        "javascript:alert(1)",
+    ):
+        text, reason = await sources.finish(text=f"[Ссылка]({invalid})", **args)
+        assert reason == "invalid_source" and invalid not in text
+    tools.revoked = True
+    text, reason = await sources.finish(text=reply, **args)
+    assert reason == "invalid_source" and public not in text
+
+
+@pytest.mark.anyio
+async def test_public_link_in_agent_instructions_does_not_require_retrieval():
+    from ai_seller_core.dialog.source_answers import AnswerSources
+
+    public = "https://shop.example.com/contacts"
+    text, reason = await AnswerSources().finish(
+        text=f"Наши контакты: {public}",
+        trusted_text=f"Сайт компании: {public}",
+        citations=(),
+        question="Контакты?",
+        tools=None,
+        project_id="p",
+        session_id="s",
+        allowed_names=[],
+    )
+    assert reason is None and public in text
