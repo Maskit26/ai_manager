@@ -28,6 +28,7 @@ from ai_seller_core.persistence.models import (
 )
 from ai_seller_core.scenarios.config import (
     LlmNode,
+    RagSettings,
     ResponseSettings,
     ScenarioGraph,
     ScenarioGraphValidationError,
@@ -79,9 +80,10 @@ RELEASE_CONFIG_KEYS = frozenset(
         "response_settings",
         "scenario_graph",
         "skills",
+        "rag",
     }
 )
-OPTIONAL_RELEASE_CONFIG_KEYS = frozenset({"skills"})
+OPTIONAL_RELEASE_CONFIG_KEYS = frozenset({"skills", "rag"})
 EXCLUDED_CONFIG_KEYS = frozenset(
     {
         "api_key",
@@ -372,6 +374,20 @@ def _validate_config(config: dict[str, Any], *, published: bool = False) -> None
             ],
         )
     _reject_excluded_fields(config)
+    if "rag" in config:
+        try:
+            RagSettings.model_validate(config["rag"])
+        except ValidationError as exc:
+            raise AgentConfigValidationError(
+                "Invalid retrieval settings",
+                details=[
+                    ValidationIssue(
+                        field=format_field_path("config", ("rag", *error["loc"])),
+                        reason=error["msg"],
+                    )
+                    for error in exc.errors(include_input=False)
+                ],
+            ) from exc
     parsed_model_settings: AgentModelSettings | None = None
     model_settings = config.get("model_settings")
     if model_settings is not None:

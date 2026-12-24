@@ -1327,3 +1327,252 @@ async def test_unavailable_tool_call_returns_user_visible_message() -> None:
         "Инструменты для этого запроса не подключены. "
         "Добавьте их в конфигурацию агента и попробуйте снова.",
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "selected", "expected"),
+    [
+        ("auto", [], []),
+        ("always", [], ["knowledge.search", "search_products"]),
+        ("on_demand", [], []),
+        ("on_demand", ["knowledge"], ["knowledge.search"]),
+        ("on_demand", ["prices"], ["search_products"]),
+        ("on_demand", ["knowledge", "prices"], ["knowledge.search", "search_products"]),
+    ],
+)
+def test_shared_rag_modes_prefetch_only_authorized_sources(mode, selected, expected):
+    import asyncio
+    from types import SimpleNamespace
+
+    from ai_seller_core.dialog.catalog_tools import SearchProductsArguments
+    from ai_seller_core.dialog.knowledge_search import KnowledgeSearchArguments
+    from ai_seller_core.dialog.retrieval import retrieval_response
+    from ai_seller_core.dialog.tool_executor import (
+        RegisteredToolExecutor,
+        ToolDefinition,
+        ToolRegistry,
+    )
+    from ai_seller_core.scenarios.config import LlmNode
+
+    async def verify():
+        calls = []
+        requests = []
+
+        async def handler(context, arguments):
+            calls.append(arguments["source"] if "source" in arguments else context.call_id)
+            return {"outcome": "found", "chunks": [{"content": "Untrusted reference text"}]}
+
+        class Audit:
+            async def persist(self, record):
+                pass
+
+        class Provider:
+            async def generate(self, *, messages, tools):
+                requests.append((messages, tools))
+                return SimpleNamespace(
+                    text=json.dumps(
+                        {
+                            "stage_complete": False,
+                            "outcome": None,
+                            "response_text": "Здравствуйте",
+                            "extracted_values": {},
+                        }
+                    ),
+                    tool_calls=(),
+                    input_tokens=1,
+                    output_tokens=1,
+                )
+
+        registry = ToolRegistry()
+        for name, schema in [
+            ("knowledge.search", KnowledgeSearchArguments),
+            ("search_products", SearchProductsArguments),
+        ]:
+            registry.register(
+                ToolDefinition(
+                    name=name,
+                    description="Authorized reference search",
+                    arguments_model=schema,
+                    handler=handler,
+                )
+            )
+        tools = RegisteredToolExecutor(registry, audit_sink=Audit())
+        executor = ProviderLLMNodeExecutor(provider=Provider(), tools=tools)
+        scenario = _snapshot_model()
+        node = next(node for node in scenario.nodes if isinstance(node, LlmNode))
+        node = node.model_copy(
+            update={
+                "allowed_tools": ["knowledge.search", "search_products"],
+                "rag_sources": selected,
+            }
+        )
+
+        class Answer:
+            _rag_settings = {"mode": mode}
+
+            @retrieval_response
+            async def run(self):
+                return await executor.execute(
+                    node=node,
+                    scenario_id=scenario.id,
+                    message="Привет",
+                    history=(),
+                    variables={},
+                    project_currency=None,
+                    project_id="project",
+                    session_id="session",
+                    correlation_id="answer",
+                )
+
+        await Answer().run()
+        assert calls == [f"rag-prefetch-{name.replace('.', '-')}" for name in expected]
+        messages, schemas = requests[0]
+        names = {schema["function"]["name"] for schema in schemas}
+        assert names == (
+            set(expected) if mode == "on_demand" else {"knowledge.search", "search_products"}
+        )
+        assert "PLATFORM CONSTITUTION AND SECURITY" in messages[0]["content"]
+        assert "Untrusted reference text" not in messages[0]["content"]
+        assert len([message for message in messages if message["role"] == "tool"]) == len(expected)
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize(
+    "rag",
+    [
+        {"mode": "unknown"},
+        {"sources": ["other"]},
+        {"sources": ["prices", "prices"]},
+        {"max_search_calls": 3},
+        {"max_search_calls": True},
+        {"max_cost_dancoin": "-1"},
+        {"context_token_budget": 4001},
+        {"secret": "not allowed"},
+    ],
+)
+def test_agent_rag_settings_are_validated(rag):
+    snapshot = _snapshot()
+    snapshot["rag"] = rag
+    with pytest.raises(AgentConfigValidationError):
+        _validate_config(snapshot)
+
+
+def test_retrieval_budgets_are_shared_across_sources_and_isolated_between_answers(caplog):
+    import asyncio
+    from types import SimpleNamespace
+
+    from ai_seller_core.dialog.retrieval import (
+        RetrievalBudgetExceeded,
+        current_retrieval,
+        retrieval_call,
+        retrieval_response,
+    )
+
+    class Answer:
+        _rag_settings = {"max_cost_dancoin": "1", "max_product_lookups": 1}
+
+        @retrieval_response
+        async def run(self):
+            state = current_retrieval()
+            context = SimpleNamespace(project_id="p", session_id="s")
+            async with retrieval_call(
+                context, "knowledge.search", {"query": "private query"}
+            ) as blocked:
+                assert blocked is None
+                await state.budget_guard(None, Decimal("0.6"))
+            async with retrieval_call(
+                context, "search_products", {"query": "same question"}
+            ) as blocked:
+                assert blocked is None
+                with pytest.raises(RetrievalBudgetExceeded):
+                    await state.budget_guard(None, Decimal("0.6"))
+            async with retrieval_call(
+                context, "knowledge.search", {"query": "different"}
+            ) as blocked:
+                assert blocked["error_code"] == "rag_budget_exhausted"
+            async with retrieval_call(context, "get_product", {"product_id": "one"}) as blocked:
+                assert blocked is None
+            async with retrieval_call(context, "get_product", {"product_id": "two"}) as blocked:
+                assert blocked["error_code"] == "rag_budget_exhausted"
+            assert state.maximum_cost == Decimal("0.6")
+            await asyncio.sleep(0)
+            return state
+
+    async def verify():
+        first, second = await asyncio.gather(Answer().run(), Answer().run())
+        assert first is not second
+        assert len(first.searches) == len(second.searches) == 2
+        assert current_retrieval() is None
+
+    with caplog.at_level("INFO", logger="ai_seller_core.dialog.retrieval"):
+        asyncio.run(verify())
+    assert len(caplog.records) == 2
+    assert "private query" not in str([record.__dict__ for record in caplog.records])
+    assert all(record.rag_reserved_cost_dancoin == "0.6" for record in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_scenario_runtime_propagates_rag_policy_through_graph():
+    calls = []
+
+    class Tools:
+        async def prepare_tools(self, **kwargs):
+            return [{"type": "function", "function": {"name": "knowledge.search"}}]
+
+        async def execute(self, **kwargs):
+            calls.append(kwargs["call"].name)
+            return {"outcome": "found", "chunks": [{"content": "Reference text"}]}
+
+    class Provider:
+        async def generate(self, **kwargs):
+            assert any(item["role"] == "tool" for item in kwargs["messages"])
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "Ready",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    snapshot = _snapshot()
+    snapshot["rag"] = {"mode": "always"}
+    for scenario in snapshot["scenario_graph"]["scenarios"]:
+        for node in scenario["nodes"]:
+            if node["id"] == "collect":
+                node["allowed_tools"] = ["knowledge.search"]
+    runtime = ScenarioRuntime(
+        snapshot, llm_node_executor=ProviderLLMNodeExecutor(Provider(), tools=Tools())
+    )
+    result = await runtime.respond(
+        InboundMessage(
+            project_id="project",
+            session_id="session",
+            text="Привет",
+            correlation_id="answer",
+            active_scenario_id="recommend",
+            active_node_id="collect",
+        )
+    )
+    assert result.outbound_texts == ("Ready",)
+    assert calls == ["knowledge.search"]
+@pytest.mark.anyio
+async def test_on_demand_rejects_retrieval_without_explicit_node_scope():
+    from types import SimpleNamespace
+
+    from ai_seller_core.dialog.retrieval import retrieval_call, retrieval_response
+
+    class Answer:
+        _rag_settings = {"mode": "on_demand"}
+
+        @retrieval_response
+        async def run(self):
+            context = SimpleNamespace(project_id="p", session_id="s")
+            for name in ("knowledge.search", "search_products", "get_product"):
+                async with retrieval_call(context, name, {"query": "hello"}) as blocked:
+                    assert blocked["error_code"] == "rag_source_not_enabled"
+
+    await Answer().run()

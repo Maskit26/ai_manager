@@ -961,7 +961,14 @@ def test_agent_editor_schema_is_backend_owned(
     assert response.status_code == 200
     body = response.json()
     assert body["schema_version"] == 2
-    assert body["agent_fields"] == [
+    rag_field = next(field for field in body["agent_fields"] if field["path"] == "rag.mode")
+    assert rag_field["default"] == "auto"
+    assert [option["value"] for option in rag_field["options"]] == ["auto", "always", "on_demand"]
+    assert body["rag_json_schema"]["properties"]["mode"]["default"] == "auto"
+    assert "rag_sources" in body["graph_json_schema"]["$defs"]["LlmNode"]["properties"]
+    assert [
+        field for field in body["agent_fields"] if field["path"] == "model_settings.model_id"
+    ] == [
         {
             "path": "model_settings.model_id",
             "label": "LLM model",
@@ -973,7 +980,12 @@ def test_agent_editor_schema_is_backend_owned(
     assert llm["outputs"] == "outcomes"
     assert llm["fields"]["outcomes"]["control"] == "outcome-list"
     assert llm["fields"]["allowed_tools"]["options_source"] == "tool_catalog"
-    assert body["tool_catalog"] == []
+    assert isinstance(body["tool_catalog"], list)
+    assert all(
+        {"id", "name", "description", "arguments", "timeout_seconds", "max_result_bytes"}
+        <= tool.keys()
+        for tool in body["tool_catalog"]
+    )
     assert "extraction_schema" in llm["json_schema"]["properties"]
     assert body["edge"]["branch"]["rules"]["llm"] == {
         "required": True,

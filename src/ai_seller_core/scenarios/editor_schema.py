@@ -5,7 +5,7 @@ from typing import Any
 from ai_seller_core.dialog import catalog_tools as _catalog_tools  # noqa: F401
 from ai_seller_core.dialog import knowledge_search as _knowledge_search  # noqa: F401
 from ai_seller_core.dialog.tool_executor import DEFAULT_TOOL_REGISTRY, ToolRegistry
-from ai_seller_core.scenarios.config import ScenarioGraph
+from ai_seller_core.scenarios.config import RagSettings, ScenarioGraph
 from ai_seller_core.scenarios.migration import CURRENT_SCENARIO_GRAPH_VERSION
 
 NODE_UI_METADATA: dict[str, dict[str, Any]] = {
@@ -73,6 +73,16 @@ NODE_UI_METADATA: dict[str, dict[str, Any]] = {
                 "options_source": "tool_catalog",
             },
             "extraction_schema": {"control": "extraction-list"},
+            "rag_sources": {
+                "control": "multiselect",
+                "label": "Поиск перед ответом",
+                "options": [
+                    {"value": "knowledge", "label": "База знаний"},
+                    {"value": "prices", "label": "Прайсы"},
+                ],
+                "visible_when": {"rag.mode": "on_demand"},
+                "description": "Источники должны быть готовы и разрешены в allowed_tools.",
+            },
         },
         "inputs": 1,
         "outputs": "outcomes",
@@ -106,12 +116,24 @@ def build_editor_schema(tool_registry: ToolRegistry | None = None) -> dict[str, 
         },
         "agent_fields": [
             {
+                "path": "rag.mode",
+                "label": "Когда использовать БЗ и прайсы",
+                "control": "select",
+                "default": "auto",
+                "options": [
+                    {"value": "auto", "label": "Автоматически"},
+                    {"value": "always", "label": "Перед каждым ответом"},
+                    {"value": "on_demand", "label": "В выбранных LLM-нодах"},
+                ],
+            },
+            {
                 "path": "model_settings.model_id",
                 "label": "LLM model",
                 "control": "select",
                 "options_source": "llm_model_catalog",
-            }
+            },
         ],
+        "rag_json_schema": RagSettings.model_json_schema(),
         "nodes": [
             {
                 "type": node_type,
@@ -197,7 +219,7 @@ def build_editor_schema(tool_registry: ToolRegistry | None = None) -> dict[str, 
                         },
                     },
                 },
-            }
+            },
         },
         "graph_json_schema": json_schema,
     }

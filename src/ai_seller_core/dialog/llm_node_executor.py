@@ -13,10 +13,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.model_contract import TokenCounterRegistry
 from ai_seller_core.dialog.provider_service import run_billed_llm_call
+from ai_seller_core.dialog.retrieval import (
+    RETRIEVAL_SOURCES,
+    allowed_retrieval_tools,
+    bounded_retrieval_context,
+    current_retrieval,
+    retrieval_node,
+    retrieval_response,
+)
 from ai_seller_core.dialog.runtime import (
     DialogVariableUpdate,
     LLMProvider,
     LLMUsage,
+    ToolCall,
     ToolExecutor,
     aggregate_llm_usage,
 )
@@ -191,6 +200,8 @@ class ProviderLLMNodeExecutor:
         self._legacy_unpinned_prices = legacy_unpinned_prices
         self._model_settings = dict(model_settings) if model_settings is not None else None
 
+    @retrieval_response
+    @retrieval_node
     async def execute(
         self,
         *,
@@ -228,7 +239,8 @@ class ProviderLLMNodeExecutor:
                 raise LLMNodeExecutionError("LLM provider has no model_id")
             model_id = provider_model_id
 
-        tools_unavailable = bool(node.allowed_tools and self._tools is None)
+        allowed_tools = allowed_retrieval_tools(node.allowed_tools)
+        tools_unavailable = bool(allowed_tools and self._tools is None)
         if node.allowed_tools and self._tools is not None:
             if not project_id or not session_id:
                 raise LLMNodeExecutionError(
@@ -239,12 +251,12 @@ class ProviderLLMNodeExecutor:
                 available_tools = await prepare_tools(
                     project_id=project_id,
                     session_id=session_id,
-                    allowed_names=node.allowed_tools,
+                    allowed_names=allowed_tools,
                 )
             else:
                 available_tools = self._tools.available_tools(
                     project_id=project_id,
-                    allowed_names=node.allowed_tools,
+                    allowed_names=allowed_tools,
                 )
         else:
             available_tools = []
@@ -363,6 +375,48 @@ class ProviderLLMNodeExecutor:
             *safe_history,
             {"role": "user", "content": safe_message},
         ]
+        retrieval = current_retrieval()
+        remaining_context = retrieval.policy.context_token_budget if retrieval is not None else 4000
+        prefetch_calls: set[tuple[str, str]] = set()
+        if retrieval is not None and retrieval.policy.mode in {"always", "on_demand"}:
+            for name in ("knowledge.search", "search_products"):
+                if name not in available_tool_names or name not in allowed_tools:
+                    continue
+                call = ToolCall(
+                    call_id=f"rag-prefetch-{name.replace('.', '-')}",
+                    name=name,
+                    arguments={"query": safe_message[:4000], "top_k": 5},
+                )
+                result = await self._tools.execute(
+                    project_id=project_id,
+                    session_id=session_id,
+                    call=call,
+                    allowed_names=allowed_tools,
+                )
+                safe_result = redact_sensitive_data(
+                    result, mask_personal_data=True, preserve_commercial_numbers=True
+                )
+                safe_result, remaining_context = bounded_retrieval_context(
+                    safe_result, remaining_context
+                )
+                prefetch_calls.add(
+                    (call.name, json.dumps(call.arguments, sort_keys=True, separators=(",", ":")))
+                )
+                model_messages.extend(
+                    [
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {"id": call.call_id, "name": name, "arguments": call.arguments}
+                            ],
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.call_id,
+                            "content": safe_result,
+                        },
+                    ]
+                )
         response_format = None
         if getattr(provider, "supports_structured_output", False):
             output_schema = _llm_node_output_schema(node)
@@ -376,7 +430,7 @@ class ProviderLLMNodeExecutor:
             )
         call_usages: list[LLMUsage] = []
         tool_call_count = 0
-        seen_calls: set[tuple[str, str]] = set()
+        seen_calls: set[tuple[str, str]] = set(prefetch_calls)
         finalize_next = False
 
         def stop_tool_cycle(reason: str) -> LLMNodeExecution:
@@ -553,7 +607,7 @@ class ProviderLLMNodeExecutor:
                     project_id=project_id,
                     session_id=session_id,
                     call=call,
-                    allowed_names=node.allowed_tools,
+                    allowed_names=allowed_tools,
                 )
                 safe_result = redact_sensitive_data(
                     result,
@@ -562,6 +616,10 @@ class ProviderLLMNodeExecutor:
                 )
                 if not isinstance(safe_result, dict):
                     raise LLMNodeExecutionError("Tool result must be an object")
+                if call.name in RETRIEVAL_SOURCES:
+                    safe_result, remaining_context = bounded_retrieval_context(
+                        safe_result, remaining_context
+                    )
                 model_messages.append(
                     {
                         "role": "tool",

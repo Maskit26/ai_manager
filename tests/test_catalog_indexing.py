@@ -371,10 +371,10 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                             worker_id="index-test",
                         )
                         if execute:
-                            claimed = await worker._claim()
+                            claimed = await _claim_ready(worker)
                             while claimed is not None and claimed.id != job.id:
                                 await worker._execute(claimed)
-                                claimed = await worker._claim()
+                                claimed = await _claim_ready(worker)
                             assert claimed.id == job.id
                             await worker._execute(claimed)
                         return worker, job.id
@@ -456,7 +456,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
 
                     index.submit_catalog_operation = stop_after_receipt
                     worker, job_id = await run(execute=False)
-                    claimed = await worker._claim()
+                    claimed = await _claim_ready(worker)
                     with pytest.raises(asyncio.CancelledError):
                         await worker._execute(claimed)
                     paid = provider.calls
@@ -468,7 +468,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                             .where(BackgroundJob.id == job_id)
                             .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
                         )
-                    claimed = await worker._claim()
+                    claimed = await _claim_ready(worker)
                     assert claimed.attempts == 2
                     await worker._execute(claimed)
                     assert provider.calls == paid and (await active()).id != second.id
@@ -526,7 +526,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                     )
                     worker, job_id = await run(execute=False)
                     with pytest.raises(asyncio.CancelledError):
-                        await worker._execute(await worker._claim())
+                        await worker._execute(await _claim_ready(worker))
                     paid = provider.calls
                     monkeypatch.setattr(indexing, "run_billed_embedding_call", original_billed)
                     async with factory() as db, db.begin():
@@ -535,7 +535,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                             .where(BackgroundJob.id == job_id)
                             .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
                         )
-                    await worker._execute(await worker._claim())
+                    await worker._execute(await _claim_ready(worker))
                     assert provider.calls == paid
 
                     # An accepted mutation with a lost receipt never becomes a blind resend.
@@ -589,14 +589,14 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                             )
                         )
                         generation.cancel_requested = True
-                    await worker._execute(await worker._claim())
+                    await worker._execute(await _claim_ready(worker))
                     assert (await active()).id == old_active and provider.calls == calls
 
                     # Superseded queued revisions cannot write or incur embedding charges.
                     worker, _ = await run(execute=False)
                     await revision(price=Decimal("300"))
                     old_active = (await active()).id
-                    await worker._execute(await worker._claim())
+                    await worker._execute(await _claim_ready(worker))
                     assert (await active()).id == old_active and provider.calls == calls
                     await run()
 
@@ -644,7 +644,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                         raise RuntimeError("test transient transport failure")
 
                     worker.handlers["reindex_catalog"] = transport_failure
-                    await worker._execute(await worker._claim())
+                    await worker._execute(await _claim_ready(worker))
                     async with factory() as db:
                         generation = await db.scalar(
                             select(CatalogGeneration).where(
@@ -819,13 +819,13 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                             )
                         )
                         generation.cancel_requested = True
-                    await manual_worker._execute(await manual_worker._claim())
+                    await manual_worker._execute(await _claim_ready(manual_worker))
                     await run(keyword_project)
                     assert (await active(keyword_project)).model_id is None
                     assert (await active(keyword_project)).indexed_products == 1
                     assert provider.calls == calls
                     await _verify_knowledge_lifecycle(
-                        factory, cfg, index, admin, account, project, monkeypatch
+                        factory, cfg, index, admin, account, project, monkeypatch, tmp_path
                     )
                     # Purge deletes paid cache across all generations, retaining billing facts.
                     from ai_seller_core.persistence.access_policy import AccountRole, Principal
@@ -851,7 +851,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                         session_factory=factory,
                         worker_id="keyword-rebuild",
                     )
-                    claimed = await rebuild_worker._claim()
+                    claimed = await _claim_ready(rebuild_worker)
                     assert claimed and claimed.id == rebuild["job_id"]
                     await rebuild_worker._execute(claimed)
                     assert (await active(keyword_project)).id == rebuild["id"]
@@ -915,7 +915,9 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
     asyncio.run(verify())
 
 
-async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, project, monkeypatch):
+async def _verify_knowledge_lifecycle(
+    factory, cfg, index, admin, account, project, monkeypatch, tmp_path
+):
     from ai_seller_core.jobs import knowledge_reindex as knowledge
     from ai_seller_core.persistence.catalog_models import (
         KbDocument,
@@ -929,11 +931,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
 
     actor = str(uuid4())
     cfg = cfg.model_copy(
-        update={
-            "catalog_upload_storage_root": str(
-                Path(__file__).resolve().parents[1] / "knowledge-upload-storage"
-            )
-        }
+        update={"catalog_upload_storage_root": str(tmp_path / "knowledge-upload-storage")}
     )
     from fastapi import FastAPI, HTTPException
     from httpx import ASGITransport, AsyncClient
@@ -1019,7 +1017,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
             session_factory=factory,
             handlers=build_catalog_upload_handlers(session_factory=factory, settings=cfg),
         )
-        await upload_worker._execute(await upload_worker._claim())
+        await upload_worker._execute(await _claim_ready(upload_worker))
         base = f"/api/v1/projects/{project}/knowledge/documents"
         body = {"upload_id": state["upload_id"]}
         version = 0
@@ -1057,7 +1055,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
                 )
             },
         )
-        await doc_worker._execute(await doc_worker._claim())
+        await doc_worker._execute(await _claim_ready(doc_worker))
         card = await api("GET", base + "/" + attached.json()["document_id"])
         assert card.json()["status"] == "active", card.text
         return card.json()
@@ -1187,7 +1185,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
             worker_id="knowledge-lifecycle",
         )
         if execute:
-            claimed = await worker._claim()
+            claimed = await _claim_ready(worker)
             assert claimed and claimed.id == job.id
             await worker._execute(claimed)
         return worker, job.id, generation.id
@@ -1220,7 +1218,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
                     available_at=datetime.now(UTC),
                 )
             )
-        claimed = await worker._claim()
+        claimed = await _claim_ready(worker)
         assert claimed and claimed.id == job_id
         await worker._execute(claimed)
 
@@ -1243,7 +1241,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
     monkeypatch.setattr(knowledge, "run_billed_embedding_call", stop_after_settlement)
     worker, job_id, first = await request(execute=False)
     with pytest.raises(asyncio.CancelledError):
-        await worker._execute(await worker._claim())
+        await worker._execute(await _claim_ready(worker))
     async with factory() as db:
         manifest = (await db.get(KnowledgeGeneration, first)).manifest
         assert manifest["sources"][0]["version"] == 1
@@ -1321,7 +1319,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
     async with factory() as db, db.begin():
         row = await db.get(BackgroundJob, failed_job)
         row.max_attempts = 1
-    await failed_worker._execute(await failed_worker._claim())
+    await failed_worker._execute(await _claim_ready(failed_worker))
     assert await status(terminal) == ("failed", "knowledge_indexing_attempts_exhausted")
     assert await active_knowledge() == reused and provider.calls == paid
     monkeypatch.setattr(index, "upsert_knowledge_documents", original_write)
@@ -1392,7 +1390,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
         handlers=handlers,
         worker_id="knowledge-cancel",
     )
-    await cancel_worker._execute(await cancel_worker._claim())
+    await cancel_worker._execute(await _claim_ready(cancel_worker))
     assert (await status(cancelled))[0] == "cancelled" and await active_knowledge() == reused
 
     await source(5, "Budget constrained new source five.")
@@ -1559,7 +1557,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
         async with factory() as db, db.begin():
             row = await db.get(BackgroundJob, job_id)
             row.available_at = datetime.now(UTC) - timedelta(seconds=1)
-        claimed = await delete_worker._claim()
+        claimed = await _claim_ready(delete_worker)
         assert claimed and claimed.id == job_id
         await delete_worker._execute(claimed)
         response = await api("GET", "/api/v1/operations/" + job_id)
@@ -1674,7 +1672,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
     stage_worker, stage_job, stage = await request(execute=False)
     try:
         with pytest.raises(asyncio.CancelledError):
-            await stage_worker._execute(await stage_worker._claim())
+            await stage_worker._execute(await _claim_ready(stage_worker))
     finally:
         monkeypatch.setattr(index, "upsert_knowledge_documents", original_upsert)
     points = await index._request(
@@ -1731,7 +1729,7 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
         },
         worker_id="late-extraction",
     )
-    extraction_claim = await extraction_worker._claim()
+    extraction_claim = await _claim_ready(extraction_worker)
     assert extraction_claim and extraction_claim.payload["document_id"] == replacement["id"]
     pending_delete = await erase(replacement["id"], replacement["version"])
     assert (await run_deletion(pending_delete))["status"] == "queued"
@@ -1806,3 +1804,15 @@ async def _verify_knowledge_lifecycle(factory, cfg, index, admin, account, proje
         api=api,
     )
     print("PASS: knowledge snapshots, resume, receipts, cache, sources, cancel, budget, ambiguity")
+
+
+async def _claim_ready(worker):
+    # Enqueued timestamps use the server clock. Poll like a real worker
+    # when the client clock is slightly behind the database server.
+    deadline = asyncio.get_running_loop().time() + 10
+    claimed = await worker._claim()
+    while claimed is None and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.1)
+        claimed = await worker._claim()
+    assert claimed is not None, "Expected a queued job within ten seconds"
+    return claimed

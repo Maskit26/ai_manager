@@ -18,6 +18,7 @@ from ai_seller_core.dialog.llm_node_executor import (
     to_variable_updates,
 )
 from ai_seller_core.dialog.provider_service import run_billed_embedding_call
+from ai_seller_core.dialog.retrieval import retrieval_response
 from ai_seller_core.dialog.runtime import (
     DialogRuntimeResult,
     DialogVariableUpdate,
@@ -139,7 +140,9 @@ class ScenarioRuntime:
         self._skills = skills
         self._agent_prompt = agent_prompt
         self._agent_tone = agent_tone
+        self._rag_settings = release_snapshot.get("rag")
 
+    @retrieval_response
     async def respond(self, message: InboundMessage) -> DialogRuntimeResult:
         if (message.active_scenario_id is None) != (message.active_node_id is None):
             return DialogRuntimeResult(handoff_reason="invalid_llm_cursor")

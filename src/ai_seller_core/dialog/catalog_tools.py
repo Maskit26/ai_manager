@@ -9,6 +9,11 @@ from ai_seller_core.dialog.provider_service import (
     ProviderConfigurationError,
     run_billed_embedding_call,
 )
+from ai_seller_core.dialog.retrieval import (
+    RetrievalSearchIndex,
+    current_retrieval,
+    reuse_retrieval,
+)
 from ai_seller_core.dialog.tool_executor import (
     DEFAULT_TOOL_REGISTRY,
     DatabaseToolAuditSink,
@@ -67,8 +72,9 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
     async def ready(context):
         async with session_factory() as session:
             try:
+                await require_catalog_tool_session(session, context)
                 source, _, _ = await catalog_search.catalog_context(session, context.project_id)
-            except CatalogUploadError:
+            except (CatalogUploadError, ToolExecutionError, EntitlementAccessError):
                 return False
             if source is None:
                 return False
@@ -95,6 +101,11 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
             )
         return catalog_search.result_envelope([card] if card else [], tool=True)
 
+    async def unavailable(context, _arguments):
+        async with session_factory() as session:
+            await require_catalog_tool_session(session, context)
+        return {"outcome": "unavailable", "error_code": "tool_not_ready"}
+
     async def search(context, arguments):
         async with session_factory() as session:
             await require_catalog_tool_session(session, context)
@@ -111,36 +122,61 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
                 if current is None or current.id != active.id:
                     raise CatalogUploadError(409, "catalog_generation_changed")
 
-            key = hashlib.sha256(
-                catalog_search.canonical(
-                    [
-                        context.project_id,
-                        context.session_id,
-                        context.call_id,
-                        active.id,
-                        query,
-                    ]
-                ).encode()
-            ).hexdigest()
-            billed = await run_billed_embedding_call(
-                session_factory,
-                provider=embedding_provider_factory(active.model_id),
-                account_id=None,
-                project_id=context.project_id,
-                operation_id=f"catalog-tool-search:{key}",
-                model_id=active.model_id,
-                price_version=None,
-                texts=[query],
-                before_reserve=guard,
+            async def load_vector():
+                key = hashlib.sha256(
+                    catalog_search.canonical(
+                        [
+                            context.project_id,
+                            context.session_id,
+                            context.call_id,
+                            active.id,
+                            query,
+                        ]
+                    ).encode()
+                ).hexdigest()
+                retrieval = current_retrieval()
+                if retrieval is not None:
+                    key = retrieval.operation_id(
+                        "prices", f"{context.project_id}:{context.session_id}"
+                    )
+                billed = await run_billed_embedding_call(
+                    session_factory,
+                    provider=embedding_provider_factory(active.model_id),
+                    account_id=None,
+                    project_id=context.project_id,
+                    operation_id=f"catalog-tool-search:{key}",
+                    model_id=active.model_id,
+                    price_version=None,
+                    texts=[query],
+                    before_reserve=guard,
+                    budget_guard=retrieval.budget_guard_for("prices")
+                    if retrieval is not None
+                    else None,
+                )
+                if retrieval is not None:
+                    retrieval.actual_cost += billed.usage_record.dancoin_cost
+                if len(billed.response.vectors) != 1:
+                    raise CatalogUploadError(409, "query_embedding_dimension_invalid")
+                return list(billed.response.vectors[0])
+
+            return await reuse_retrieval(
+                [
+                    "prices-embedding",
+                    context.project_id,
+                    context.session_id,
+                    active.id,
+                    active.model_id,
+                    active.model_version,
+                    " ".join(query.split()).casefold(),
+                ],
+                load_vector,
+                source="prices-embedding",
             )
-            if len(billed.response.vectors) != 1:
-                raise CatalogUploadError(409, "query_embedding_dimension_invalid")
-            return list(billed.response.vectors[0])
 
         try:
             return await catalog_search.search_products(
                 session_factory,
-                search_index,
+                RetrievalSearchIndex(search_index) if search_index is not None else None,
                 context.project_id,
                 arguments["query"],
                 ProductFilters.model_validate(arguments.get("filters", {})),
@@ -191,6 +227,7 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
                 timeout_seconds=30,
                 max_result_bytes=32_768,
                 readiness=ready,
+                on_unavailable=unavailable,
             )
         )
 

@@ -1067,7 +1067,7 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                         assert (await start("другой", key="paid-one")).status_code == 409
                         before = await client.get("/api/v1/operations/" + operation)
                         assert before.status_code == 200 and before.json()["status"] == "queued"
-                        await worker._execute(await worker._claim())
+                        await worker._execute(await _claim_ready(worker))
                         completed = await client.get("/api/v1/operations/" + operation)
                         assert completed.status_code == 200, completed.text
                         assert completed.json()["status"] == "succeeded", completed.text
@@ -1142,7 +1142,7 @@ def test_catalog_search_live(tmp_path, monkeypatch):
 
                         index.search_catalog_documents = stop_after_embedding
                         with pytest.raises(asyncio.CancelledError):
-                            await worker._execute(await worker._claim())
+                            await worker._execute(await _claim_ready(worker))
                         calls = provider.calls
                         index.search_catalog_documents = original_search
                         async with factory() as db, db.begin():
@@ -1151,7 +1151,7 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                                 .where(BackgroundJob.id == op2)
                                 .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
                             )
-                        await worker._execute(await worker._claim())
+                        await worker._execute(await _claim_ready(worker))
                         assert provider.calls == calls
                         assert (await client.get("/api/v1/operations/" + op2)).json()[
                             "status"
@@ -1171,11 +1171,14 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                         )
                         assert all(len(c["description"]) <= 1200 for c in searched["products"])
                         assert other_product not in str(searched)
+                        await verify_price_rag_modes_live(
+                            tools, project, test, dialog, provider, index
+                        )
                         # Unknown provider outcome is failed publicly and never blindly resubmitted.
                         provider.ambiguous = True
                         accepted = await start("неоднозначный вызов")
                         failed_id = accepted.json()["operation_id"]
-                        await worker._execute(await worker._claim())
+                        await worker._execute(await _claim_ready(worker))
                         failed = (await client.get("/api/v1/operations/" + failed_id)).json()
                         assert (
                             failed["status"] == "failed"
@@ -1188,7 +1191,7 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                                 .where(BackgroundJob.id == failed_id)
                                 .values(status="pending", available_at=now - timedelta(days=1))
                             )
-                        await worker._execute(await worker._claim())
+                        await worker._execute(await _claim_ready(worker))
                         assert provider.calls == calls
                         provider.ambiguous = False
                         # Runtime billing preflight blocks the provider when subscription is parked.
@@ -1197,7 +1200,7 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                         async with factory() as db, db.begin():
                             subscription = await db.scalar(select(Subscription))
                             subscription.status = "parking"
-                        await worker._execute(await worker._claim())
+                        await worker._execute(await _claim_ready(worker))
                         revoked = await client.get(
                             "/api/v1/operations/" + queued.json()["operation_id"]
                         )
@@ -1208,7 +1211,9 @@ def test_catalog_search_live(tmp_path, monkeypatch):
                             subscription = await db.scalar(select(Subscription))
                             subscription.status = "active"
                         # Limit is per user/project; idempotent replay doesn't consume a new start.
-                        for i in range(7):
+                        # Earlier requests may have left the minute window during this live test.
+                        # Eleven starts also verify the ten-operation limit from an empty window.
+                        for i in range(11):
                             response = await start("лимит " + str(i))
                             if response.status_code == 429:
                                 assert response.headers["retry-after"] == "60"
@@ -1268,3 +1273,108 @@ def test_catalog_search_live(tmp_path, monkeypatch):
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+async def verify_price_rag_modes_live(tools, project, test_session, dialog, provider, index):
+    from ai_seller_core.dialog.retrieval import (
+        current_retrieval,
+        retrieval_node,
+        retrieval_response,
+    )
+
+    observed = []
+    original = index.search_catalog_documents
+
+    async def trace(**kwargs):
+        observed.append(True)
+        return await original(**kwargs)
+
+    class Chat:
+        async def generate(self, **kwargs):
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "Ready",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    llm = ProviderLLMNodeExecutor(Chat(), tools=tools)
+    node = LlmNode(
+        id="rag",
+        type="llm",
+        goal="Find products",
+        completion_condition="Ready",
+        outcomes=[{"id": "done", "description": "Done"}],
+        allowed_tools=["search_products"],
+    )
+
+    class Answer:
+        def __init__(self, mode):
+            self._rag_settings = {"mode": mode, "max_cost_dancoin": "10000"}
+
+        @retrieval_response
+        @retrieval_node
+        async def run(self, mode, selected, session_id, *, node):
+            before, before_searches = provider.calls, len(observed)
+            await llm.execute(
+                node=node.model_copy(update={"rag_sources": selected}),
+                scenario_id="rag",
+                message="пылесос",
+                history=(),
+                variables={},
+                project_currency="RUB",
+                project_id=project,
+                session_id=session_id,
+                correlation_id=str(uuid4()),
+            )
+            expected = int(mode == "always" or (mode == "on_demand" and bool(selected)))
+            assert provider.calls - before == expected
+            assert bool(len(observed) - before_searches) == bool(expected)
+            if expected:
+                paid, searches = provider.calls, len(observed)
+                repeated = await tools.execute(
+                    project_id=project,
+                    session_id=session_id,
+                    allowed_names=["search_products"],
+                    call=ToolCall(
+                        "search_products", {"query": "пылесос", "top_k": 5}, str(uuid4())
+                    ),
+                )
+                assert repeated["products"]
+                assert provider.calls == paid
+                assert len(observed) == searches
+                assert current_retrieval().cache_hits >= 2
+
+    index.search_catalog_documents = trace
+    try:
+        for session_id in (test_session, dialog):
+            for mode, selected in [
+                ("auto", []),
+                ("always", []),
+                ("on_demand", []),
+                ("on_demand", ["prices"]),
+            ]:
+                await Answer(mode).run(
+                    mode,
+                    selected,
+                    session_id,
+                    node=node.model_copy(update={"rag_sources": selected}),
+                )
+    finally:
+        index.search_catalog_documents = original
+
+
+async def _claim_ready(worker):
+    # Enqueued timestamps use the server clock. Poll like a real worker
+    # when the client clock is slightly behind the database server.
+    deadline = asyncio.get_running_loop().time() + 10
+    claimed = await worker._claim()
+    while claimed is None and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.1)
+        claimed = await worker._claim()
+    assert claimed is not None, "Expected a queued job within ten seconds"
+    return claimed

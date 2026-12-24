@@ -371,6 +371,7 @@ class AgentEditorSchemaRead(BaseModel):
     scenario: dict[str, Any]
     nodes: list[dict[str, Any]]
     agent_fields: list[dict[str, Any]]
+    rag_json_schema: dict[str, Any]
     edge: dict[str, Any]
     layout: dict[str, Any]
     definitions: dict[str, Any]

@@ -140,6 +140,9 @@ async def verify_knowledge_retrieval(
     )
     settings_url = f"/api/v1/projects/{project}/knowledge/settings"
 
+    await verify_rag_modes_live(executor, project, session_id, provider, observed)
+    observed.clear()
+
     async def configure(**fields):
         before = await api("GET", settings_url)
         assert before.status_code == 200, before.text
@@ -746,4 +749,103 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
                     "negative_questions": 3,
                 }
             )
+        )
+
+
+async def verify_rag_modes_live(executor, project, session_id, provider, observed):
+    """Real server SQL, Meilisearch and billed embeddings; deterministic chat boundary."""
+    from ai_seller_core.dialog.llm_node_executor import ProviderLLMNodeExecutor
+    from ai_seller_core.dialog.retrieval import (
+        current_retrieval,
+        retrieval_node,
+        retrieval_response,
+    )
+    from ai_seller_core.dialog.runtime import ModelTurn
+    from ai_seller_core.scenarios.config import LlmNode
+
+    node = LlmNode.model_validate(
+        {
+            "id": "rag",
+            "type": "llm",
+            "goal": "Answer using authorized sources",
+            "completion_condition": "Answer is prepared",
+            "outcomes": [{"id": "done", "description": "Done"}],
+            "allowed_tools": ["knowledge.search"],
+        }
+    )
+
+    class Chat:
+        async def generate(self, *, messages, tools):
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_text": "Ready",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    llm = ProviderLLMNodeExecutor(Chat(), tools=executor)
+
+    class Answer:
+        def __init__(self, mode):
+            self._rag_settings = {"mode": mode, "max_cost_dancoin": "10000"}
+
+        @retrieval_response
+        @retrieval_node
+        async def run(self, mode, selected, *, node):
+            before_paid, before_searches = provider.calls, len(observed)
+            await llm.execute(
+                node=node.model_copy(update={"rag_sources": selected}),
+                scenario_id="rag",
+                message="When will my parcel arrive?",
+                history=(),
+                variables={},
+                project_currency=None,
+                project_id=project,
+                session_id=session_id,
+                correlation_id=str(uuid4()),
+            )
+            expected = int(mode == "always" or (mode == "on_demand" and bool(selected)))
+            assert provider.calls - before_paid == expected
+            assert len(observed) - before_searches == expected
+            if not expected:
+                return
+            # A second node/tool invocation must reload SQL without another external search/payment.
+            result = await executor.execute(
+                project_id=project,
+                session_id=session_id,
+                allowed_names=["knowledge.search"],
+                call=ToolCall(
+                    "knowledge.search",
+                    {
+                        "query": "When will my parcel arrive?",
+                        "top_k": 5,
+                    },
+                    str(uuid4()),
+                ),
+            )
+            assert result["outcome"] == "found"
+            assert provider.calls - before_paid == expected
+            assert len(observed) - before_searches == expected
+            assert current_retrieval().cache_hits >= 1
+            denied = await executor.execute(
+                project_id=project,
+                session_id=session_id,
+                allowed_names=["knowledge.search"],
+                call=ToolCall("knowledge.search", {"query": "A different question"}, str(uuid4())),
+            )
+            assert denied["error_code"] == "rag_budget_exhausted"
+            assert provider.calls - before_paid == expected
+
+    for mode, selected in [
+        ("auto", []),
+        ("always", []),
+        ("on_demand", []),
+        ("on_demand", ["knowledge"]),
+    ]:
+        await Answer(mode).run(
+            mode, selected, node=node.model_copy(update={"rag_sources": selected})
         )

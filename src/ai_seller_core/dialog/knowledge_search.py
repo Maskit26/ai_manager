@@ -12,6 +12,11 @@ from sqlalchemy.orm import aliased
 
 from ai_seller_core.dialog.embedding_provider import EmbeddingProvider
 from ai_seller_core.dialog.provider_service import run_billed_embedding_call
+from ai_seller_core.dialog.retrieval import (
+    RetrievalBudgetExceeded,
+    current_retrieval,
+    reuse_retrieval,
+)
 from ai_seller_core.dialog.tool_executor import (
     DEFAULT_TOOL_REGISTRY,
     DatabaseToolAuditSink,
@@ -300,46 +305,104 @@ def build_knowledge_search_executor(
                 if len(query.encode()) + 32 > window:
                     return empty("unavailable", "knowledge_query_too_large")
             limit = min(top_k, settings.max_chunks)
-        vector = None
-        if search_type != "keyword":
-            call_key = hashlib.sha256(
-                f"{context.session_id}:{context.call_id}".encode()
-            ).hexdigest()
-            try:
-                provider = embedding_provider_factory(model_id)
-                billed = await run_billed_embedding_call(
-                    session_factory,
-                    provider=provider,
-                    account_id=account_id,
-                    project_id=context.project_id,
-                    operation_id=f"knowledge-search:{call_key}",
-                    model_id=model_id,
-                    price_version=model_version,
-                    texts=[query],
-                )
-                vectors = billed.response.vectors
-                if len(vectors) != 1 or len(vectors[0]) != dimension:
-                    return empty("unavailable", "knowledge_embedding_invalid")
-                vector = list(vectors[0])
-            except Exception:
-                return empty("unavailable", "knowledge_embedding_unavailable")
-        try:
-            ranked = await search_index.search_knowledge_documents(
-                project_id=context.project_id,
-                generation_id=generation_id,
-                vector=vector,
-                model_id=model_id,
-                model_version=model_version,
-                query=query,
-                search_type=search_type,
-                relevance_threshold=threshold,
-                semantic_ratio=hybrid_semantic_ratio,
-                limit=limit,
-                document_ids=allowed if modern else None,
-                deduplicate=modern,
+        retrieval = current_retrieval()
+
+        async def guard(session):
+            await authorize(session, context)
+            current = await get_active_knowledge_settings(session, project_id=context.project_id)
+            fresh = await get_active_knowledge_generation(
+                session, project_id=context.project_id, generation_id=generation_id
             )
-        except (SearchIndexOperationError, ValueError):
-            return empty("unavailable", "search_unavailable")
+            if (
+                current is None
+                or current.revision != revision
+                or current.active_generation_id != generation_id
+                or fresh is None
+                or fresh.status != "active"
+                or fresh.search_integrity_status in {"mismatch", "unavailable"}
+                or await session.scalar(
+                    _visible_chunks(context.project_id, generation_id, document_id)
+                    .with_only_columns(KbChunk.id)
+                    .limit(1)
+                )
+                is None
+            ):
+                raise ToolExecutionError("Knowledge snapshot changed before reservation")
+
+        cache_key = [
+            "knowledge",
+            context.project_id,
+            context.session_id,
+            generation_id,
+            revision,
+            " ".join(query.split()).casefold(),
+            document_id,
+            limit,
+        ]
+
+        async def retrieve_ranked():
+            vector = None
+            if search_type != "keyword":
+                call_key = hashlib.sha256(
+                    f"{context.project_id}:{context.session_id}:{context.call_id}".encode()
+                ).hexdigest()
+                if retrieval is not None:
+                    call_key = retrieval.operation_id(
+                        "knowledge", f"{context.project_id}:{context.session_id}"
+                    )
+                try:
+                    provider = embedding_provider_factory(model_id)
+                    billed = await run_billed_embedding_call(
+                        session_factory,
+                        provider=provider,
+                        account_id=account_id,
+                        project_id=context.project_id,
+                        operation_id=f"knowledge-search:{call_key}",
+                        model_id=model_id,
+                        price_version=model_version,
+                        texts=[query],
+                        before_reserve=guard,
+                        budget_guard=(
+                            current_retrieval().budget_guard_for("knowledge")
+                            if current_retrieval()
+                            else None
+                        ),
+                    )
+                    if current_retrieval() is not None:
+                        current_retrieval().actual_cost += billed.usage_record.dancoin_cost
+                    vectors = billed.response.vectors
+                    if len(vectors) != 1 or len(vectors[0]) != dimension:
+                        return empty("unavailable", "knowledge_embedding_invalid")
+                    vector = list(vectors[0])
+                except RetrievalBudgetExceeded as exc:
+                    return empty("unavailable", exc.code)
+                except Exception:
+                    return empty("unavailable", "knowledge_embedding_unavailable")
+            try:
+                ranked = await search_index.search_knowledge_documents(
+                    project_id=context.project_id,
+                    generation_id=generation_id,
+                    vector=vector,
+                    model_id=model_id,
+                    model_version=model_version,
+                    query=query,
+                    search_type=search_type,
+                    relevance_threshold=threshold,
+                    semantic_ratio=hybrid_semantic_ratio,
+                    limit=limit,
+                    document_ids=allowed if modern else None,
+                    deduplicate=modern,
+                )
+            except (SearchIndexOperationError, ValueError):
+                return empty("unavailable", "search_unavailable")
+            return ranked
+
+        try:
+            ranked = await reuse_retrieval(cache_key, retrieve_ranked, source="knowledge")
+        except RetrievalBudgetExceeded as exc:
+            return empty("unavailable", exc.code)
+        if isinstance(ranked, dict):
+            return ranked
         async with session_factory() as session, session.begin():
             try:
                 await authorize(session, context)
@@ -397,9 +460,23 @@ def build_knowledge_search_executor(
         embedding_provider_factory=embedding_provider_factory,
         search_index=search_index,
     )
-    return RegisteredToolExecutor(
+
+    async def load_rag_mode(project_id: str, session_id: str) -> str:
+        async with session_factory() as session, session.begin():
+            try:
+                await require_project_tool_session(
+                    session, ToolContext(project_id=project_id, session_id=session_id)
+                )
+            except ToolExecutionError:
+                return "auto"
+            current = await get_active_knowledge_settings(session, project_id=project_id)
+            return current.rag_mode if current is not None else "auto"
+
+    executor = RegisteredToolExecutor(
         selected_registry, audit_sink=DatabaseToolAuditSink(session_factory)
     )
+    executor.rag_mode_loader = load_rag_mode
+    return executor
 
 
 async def _unconfigured_search(

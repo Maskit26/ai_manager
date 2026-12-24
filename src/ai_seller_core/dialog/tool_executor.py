@@ -355,10 +355,20 @@ class RegisteredToolExecutor:
             if handler is None:
                 result = {"outcome": "unavailable", "error_code": "tool_not_ready"}
             else:
-                result = await asyncio.wait_for(
-                    handler(context, validated_arguments),
-                    timeout=definition.timeout_seconds,
-                )
+                from ai_seller_core.dialog.retrieval import RetrievalBudgetExceeded, retrieval_call
+
+                async with retrieval_call(context, call.name, validated_arguments) as blocked:
+                    try:
+                        result = (
+                            blocked
+                            if blocked is not None
+                            else await asyncio.wait_for(
+                                handler(context, validated_arguments),
+                                timeout=definition.timeout_seconds,
+                            )
+                        )
+                    except RetrievalBudgetExceeded as exc:
+                        result = {"outcome": "unavailable", "error_code": exc.code}
             if not isinstance(result, dict):
                 raise ToolExecutionError(f"Tool {call.name!r} returned a non-object result")
             if _json_size(result) > definition.max_result_bytes:

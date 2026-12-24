@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -117,6 +118,24 @@ class ExtractionField(_StrictModel):
         return value
 
 
+class RagSettings(_StrictModel):
+    mode: Literal["always", "auto", "on_demand"] = "auto"
+    sources: list[Literal["knowledge", "prices"]] = Field(
+        default_factory=lambda: ["knowledge", "prices"]
+    )
+    max_search_calls: Annotated[int, Field(strict=True, ge=0, le=2)] = 2
+    max_product_lookups: Annotated[int, Field(strict=True, ge=0, le=5)] = 5
+    max_cost_dancoin: Annotated[Decimal, Field(strict=False, ge=0, le=10000)] = Decimal("1")
+    context_token_budget: Annotated[int, Field(strict=True, ge=1, le=4000)] = 4000
+
+    @field_validator("sources")
+    @classmethod
+    def unique_sources(cls, values: list[str]) -> list[str]:
+        if len(values) != len(set(values)):
+            raise ValueError("RAG sources must be unique")
+        return values
+
+
 class LlmNode(_StrictModel):
     id: NonEmptyString
     type: Literal["llm"]
@@ -125,6 +144,7 @@ class LlmNode(_StrictModel):
     completion_condition: NonEmptyString
     outcomes: Annotated[list[LlmOutcome], Field(min_length=1)]
     allowed_tools: list[NonEmptyString] = Field(default_factory=list)
+    rag_sources: list[Literal["knowledge", "prices"]] = Field(default_factory=list)
     extraction_schema: list[ExtractionField] = Field(default_factory=list)
 
     @field_validator("goal", "completion_condition")
@@ -134,7 +154,7 @@ class LlmNode(_StrictModel):
             raise ValueError("LLM node text fields must not be blank")
         return value
 
-    @field_validator("allowed_tools")
+    @field_validator("allowed_tools", "rag_sources")
     @classmethod
     def validate_allowed_tools(cls, values: list[str]) -> list[str]:
         if any(not value.strip() for value in values):

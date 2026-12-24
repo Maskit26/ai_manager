@@ -15,6 +15,7 @@ from ai_seller_core.jobs import cli, production_handlers
 )
 async def test_production_provider_factory_uses_resilience_per_model(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
     tool_protocol,
     structured_output_format,
     token_counter_protocol,
@@ -33,6 +34,7 @@ async def test_production_provider_factory_uses_resilience_per_model(
     )
     settings = Settings.model_construct(
         app_env="production",
+        catalog_upload_storage_root=str(tmp_path / "uploads"),
         llm_base_url="https://llm.example/v1",
         llm_api_key=SecretStr("test-key"),
         llm_auth_url=None,
