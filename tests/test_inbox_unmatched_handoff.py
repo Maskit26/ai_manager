@@ -55,12 +55,14 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
         )
         release = SimpleNamespace(snapshot={})
         project = SimpleNamespace(account_id="account-1")
+        customer = SimpleNamespace(id="customer-card-1", project_id="project-1")
+        dialog = SimpleNamespace(
+            project_id="project-1", customer_id="customer-1", customer_record_id=None
+        )
 
         first_session = SimpleNamespace(
-            scalar=AsyncMock(
-                side_effect=[event, release, False, False, "UTC", None, None]
-            ),
-            get=AsyncMock(),
+            scalar=AsyncMock(side_effect=[event, release, False, False, "UTC", None, None]),
+            get=AsyncMock(return_value=dialog),
         )
         second_session = SimpleNamespace(
             scalar=AsyncMock(),
@@ -78,12 +80,8 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
         async def session_context(session):
             yield session
 
-        sessions = iter(
-            [session_context(first_session), session_context(second_session)]
-        )
-        handoff_result = DialogRuntimeResult(
-            handoff_reason="No scenario matched"
-        )
+        sessions = iter([session_context(first_session), session_context(second_session)])
+        handoff_result = DialogRuntimeResult(handoff_reason="No scenario matched")
         decoder = SimpleNamespace(decode=lambda _: command)
         sanitizer = SimpleNamespace(sanitize=lambda text: text)
         handler = inbox_handler.build_inbound_event_handler(
@@ -108,6 +106,11 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
             ),
             patch.object(
                 inbox_handler,
+                "resolve_inbound_customer",
+                new=AsyncMock(return_value=customer),
+            ) as resolve_customer,
+            patch.object(
+                inbox_handler,
                 "get_verified_release_runtime_snapshot",
                 new=AsyncMock(return_value={}),
             ),
@@ -116,8 +119,9 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
                 "get_active_dialog_settings",
                 new=AsyncMock(return_value=SimpleNamespace(settings=dialog_settings)),
             ) as get_dialog_settings,
-            patch.object(inbox_handler, "_load_history", new=AsyncMock(return_value=()))
-            as load_history,
+            patch.object(
+                inbox_handler, "_load_history", new=AsyncMock(return_value=())
+            ) as load_history,
             patch.object(
                 inbox_handler,
                 "_respond_with_heartbeat",
@@ -134,9 +138,7 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
                 new=AsyncMock(),
             ) as commit_turn,
         ):
-            await handler(
-                {"inbox_event_id": "event-1", "project_id": "project-1"}
-            )
+            await handler({"inbox_event_id": "event-1", "project_id": "project-1"})
 
         handoff.assert_awaited_once()
         assert handoff.await_args.args[0] is second_session
@@ -151,5 +153,7 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
         assert load_history.await_args.kwargs["limit"] == 3
         assert load_history.await_args.kwargs["max_age_seconds"] == 3600
         assert event.status == "processed"
+        resolve_customer.assert_awaited_once()
+        assert dialog.customer_record_id == customer.id
 
     asyncio.run(run())

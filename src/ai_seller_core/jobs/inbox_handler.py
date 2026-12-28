@@ -32,6 +32,12 @@ from ai_seller_core.persistence.agent_release_projection_service import (
 )
 from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.base import SessionFactory
+from ai_seller_core.persistence.customer_service import (
+    CustomerIdentityMismatch,
+    CustomerLimitExceeded,
+    bind_session_customer,
+    resolve_inbound_customer,
+)
 from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
 from ai_seller_core.persistence.escalation_service import (
     handoff_dialog_to_operator,
@@ -300,6 +306,31 @@ def build_inbound_event_handler(
             event.status = "processing"
             event.processed_at = None
             event.last_error = None
+            customer = None
+            customer_limit_exceeded = False
+            try:
+                customer = await resolve_inbound_customer(
+                    db,
+                    project_id=command.project_id,
+                    channel_id=command.channel_id,
+                    external_customer_id=command.customer_id,
+                    external_chat_id=command.external_chat_id,
+                )
+            except CustomerLimitExceeded:
+                customer_limit_exceeded = True
+                logging.getLogger(__name__).info(
+                    "Customer capacity reached",
+                    extra={
+                        "project_id": command.project_id,
+                        "inbox_event_id": inbox_event_id,
+                        "error_code": "customer_limit_exceeded",
+                    },
+                )
+            except CustomerIdentityMismatch:
+                event.status = "failed"
+                event.last_error = "customer_identity_mismatch"
+                event.processed_at = datetime.now(UTC)
+                return
             context: SessionContext | None = await open_or_resume_session(
                 db,
                 project_id=command.project_id,
@@ -313,6 +344,13 @@ def build_inbound_event_handler(
             if context is None:
                 raise RuntimeError("Dialog session is currently leased by another worker")
             event.session_id = context.session_id
+            if customer is not None:
+                dialog = await db.get(DialogSession, context.session_id)
+                if dialog is None:
+                    raise RuntimeError("Dialog session could not be loaded")
+                bind_session_customer(
+                    dialog, customer=customer, external_customer_id=command.customer_id
+                )
             release = await db.scalar(
                 select(AgentRelease).where(
                     AgentRelease.id == context.release_id,
@@ -354,9 +392,11 @@ def build_inbound_event_handler(
                         InboxEvent.status == "queued",
                         InboxEvent.normalized_event["external_chat_id"].as_string()
                         == command.external_chat_id,
+                        InboxEvent.normalized_event["customer_id"].as_string()
+                        == command.customer_id,
                     )
                     .order_by(InboxEvent.received_at, InboxEvent.id)
-                    .with_for_update()
+                    .with_for_update(skip_locked=True)
                 )
                 buffered_messages = [(event.received_at, event.id, sanitized_text)]
                 sibling_ids: list[str] = []
@@ -482,6 +522,12 @@ def build_inbound_event_handler(
         try:
             if response_suppressed:
                 response_text = DialogRuntimeResult(outbound_texts=())
+            elif customer_limit_exceeded:
+                response_text = DialogRuntimeResult(
+                    outbound_texts=(
+                        "Сейчас не удаётся начать новое обращение. Пожалуйста, попробуйте позже.",
+                    )
+                )
             elif media_fallback_reply and not sanitized_text.strip():
                 response_text = DialogRuntimeResult(outbound_texts=(media_fallback_reply,))
             else:
@@ -647,16 +693,24 @@ def build_inbound_event_handler(
                 )
                 event.status = "processed"
                 event.processed_at = datetime.now(UTC)
+                event.last_error = "customer_limit_exceeded" if customer_limit_exceeded else None
                 if buffered_sibling_ids:
                     await db.execute(
                         update(InboxEvent)
                         .where(
                             InboxEvent.id.in_(buffered_sibling_ids),
+                            InboxEvent.project_id == context.project_id,
+                            InboxEvent.channel_id == command.channel_id,
+                            InboxEvent.normalized_event["external_chat_id"].as_string()
+                            == command.external_chat_id,
+                            InboxEvent.normalized_event["customer_id"].as_string()
+                            == command.customer_id,
                             InboxEvent.status == "queued",
                         )
                         .values(
                             status="processed",
                             processed_at=event.processed_at,
+                            last_error=event.last_error,
                         )
                     )
         except asyncio.CancelledError:

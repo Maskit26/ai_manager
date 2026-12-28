@@ -23,6 +23,13 @@ from ai_seller_core.persistence.billing_service import (
 from ai_seller_core.persistence.models import Account, AccountEntitlement, Project
 
 ENTITLEMENT_TTL = timedelta(seconds=60)
+BASE_CUSTOMER_CAPACITY = 50
+
+
+def customer_capacity_limit() -> int:
+    """Base project capacity; purchased packages are introduced with their ledger."""
+    return BASE_CUSTOMER_CAPACITY
+
 
 _CURRENT_SUBSCRIPTION_STATUSES = ("trial", "active", "grace_period", "parking")
 _FEATURE_KEYS = (

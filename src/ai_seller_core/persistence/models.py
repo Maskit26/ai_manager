@@ -1168,6 +1168,13 @@ class DialogSession(Base):
             name="ck_dialog_sessions_active_node_cursor_pair",
         ),
         ForeignKeyConstraint(
+            ["project_id", "customer_record_id"],
+            ["customers.project_id", "customers.id"],
+            name="fk_dialog_sessions_project_customer_record",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_dialog_sessions_customer_record", "project_id", "customer_record_id"),
+        ForeignKeyConstraint(
             ["project_id", "release_id"],
             ["agent_releases.project_id", "agent_releases.id"],
             name="fk_dialog_sessions_project_release",
@@ -1201,6 +1208,7 @@ class DialogSession(Base):
     channel_id: Mapped[str] = mapped_column(String(100), nullable=False)
     customer_id: Mapped[str] = mapped_column(String(100), nullable=False)
     external_chat_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    customer_record_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     release_id: Mapped[str] = mapped_column(String(100), nullable=False)
     state: Mapped[str] = mapped_column(
         String(32), nullable=False, default="active", server_default="active"
