@@ -63,7 +63,7 @@ def test_batches_count_actual_utf8_and_vector_json_bytes():
         list(indexing.document_batches(docs, byte_limit=2))
 
 
-def test_catalog_generations_live(tmp_path, monkeypatch):
+def test_catalog_generations_live(tmp_path, monkeypatch, knowledge_file_factory):
     """Set MEILISEARCH_TEST_MASTER_KEY_FILE to opt in to private engine integration."""
     credentials = os.environ.get("MEILISEARCH_TEST_MASTER_KEY_FILE")
     if not credentials:
@@ -825,7 +825,15 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                     assert (await active(keyword_project)).indexed_products == 1
                     assert provider.calls == calls
                     await _verify_knowledge_lifecycle(
-                        factory, cfg, index, admin, account, project, monkeypatch, tmp_path
+                        factory,
+                        cfg,
+                        index,
+                        admin,
+                        account,
+                        project,
+                        monkeypatch,
+                        tmp_path,
+                        knowledge_file_factory=knowledge_file_factory,
                     )
                     # Purge deletes paid cache across all generations, retaining billing facts.
                     from ai_seller_core.persistence.access_policy import AccountRole, Principal
@@ -891,16 +899,16 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
                 finally:
                     for name in (products_index, kb_index):
                         try:
-                            await admin._wait(
-                                await admin._request(
-                                    "DELETE",
-                                    f"indexes/{name}",
-                                    admin=True,
-                                ),
-                                admin=True,
+                            response = await admin.client.delete(
+                                f"indexes/{name}",
+                                headers={"Authorization": "Bearer " + master},
                             )
-                        except Exception:
-                            raise AssertionError("Temporary catalog index cleanup failed") from None
+                            if response.status_code == 404:
+                                continue
+                            response.raise_for_status()
+                            await admin._wait(response.json(), admin=True)
+                        except Exception as exc:
+                            raise AssertionError("Temporary catalog index cleanup failed") from exc
                     for key in keys:
                         response = await admin.client.delete(
                             f"keys/{key['uid']}",
@@ -916,7 +924,7 @@ def test_catalog_generations_live(tmp_path, monkeypatch):
 
 
 async def _verify_knowledge_lifecycle(
-    factory, cfg, index, admin, account, project, monkeypatch, tmp_path
+    factory, cfg, index, admin, account, project, monkeypatch, tmp_path, knowledge_file_factory
 ):
     from ai_seller_core.jobs import knowledge_reindex as knowledge
     from ai_seller_core.persistence.catalog_models import (
@@ -970,17 +978,17 @@ async def _verify_knowledge_lifecycle(
     source_key = "lifecycle-guide"
     first_document_id = None
 
-    async def uploaded_document(content, replaces=None, *, process=True):
+    async def uploaded_document(content, replaces=None, *, process=True, filename="guide.txt"):
         import hashlib
 
-        data = content.encode()
+        data = content if isinstance(content, bytes) else content.encode()
         uploads = f"/api/v1/projects/{project}/uploads"
         key = str(uuid4())
         created = await api(
             "POST",
             uploads,
             json={
-                "filename": "guide.txt",
+                "filename": filename,
                 "size_bytes": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "content_type": "application/octet-stream",
@@ -1782,6 +1790,7 @@ async def _verify_knowledge_lifecycle(
         factory=factory,
         cfg=cfg,
         index=index,
+        admin=admin,
         provider=provider,
         api=api,
         uploaded_document=uploaded_document,
@@ -1791,17 +1800,7 @@ async def _verify_knowledge_lifecycle(
         project=project,
         session_id=knowledge_session_id,
         monkeypatch=monkeypatch,
-    )
-    from test_knowledge_search import verify_real_embedding_relevance
-
-    await verify_real_embedding_relevance(
-        factory=factory,
-        cfg=cfg,
-        index=index,
-        admin=admin,
-        account=account,
-        actor=actor,
-        api=api,
+        knowledge_file_factory=knowledge_file_factory,
     )
     print("PASS: knowledge snapshots, resume, receipts, cache, sources, cancel, budget, ambiguity")
 

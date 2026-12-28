@@ -45,6 +45,7 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
             connect_args={"server_settings": {"search_path": schema}},
         )
         factory = async_sessionmaker(engine, expire_on_commit=False)
+
         account, project, other_account, other, user, plan = [str(uuid4()) for _ in range(6)]
         try:
             async with engine.begin() as connection:
@@ -206,6 +207,12 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
                         assert completed.status_code == 202, completed.text
                     async with worker_lock:
                         job = await worker._claim()
+                        if state["status"] == "uploading":
+                            deadline = asyncio.get_running_loop().time() + 60
+                            while job is None and asyncio.get_running_loop().time() < deadline:
+                                await asyncio.sleep(0.05)
+                                job = await worker._claim()
+                            assert job is not None, "Upload finalization job was not claimed"
                         if job is not None:
                             await worker._execute(job)
                     return await client.post(
@@ -334,7 +341,7 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
                             text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
                             {"key": f"knowledge-document:{project}:{slot}"},
                         )
-                    busy = await processor._claim()
+                    busy = await _claim_ready(processor)
                     assert busy is not None
                     await processor._execute(busy)
                     queued = await client.get("/api/v1/operations/" + busy.id)
@@ -344,7 +351,7 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
                     assert deferred.attempts == 0
                     deferred.available_at = datetime.now(UTC)
                 for _ in range(4):
-                    job = await processor._claim()
+                    job = await _claim_ready(processor)
                     assert job is not None
                     await processor._execute(job)
                     operation = await client.get("/api/v1/operations/" + job.id)
@@ -365,7 +372,7 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
                     first_job = await db.get(BackgroundJob, documents[0].operation_id)
                     first_job.status = "pending"
                     first_job.available_at = datetime.now(UTC)
-                retried = await processor._claim()
+                retried = await _claim_ready(processor)
                 assert retried is not None
                 await processor._execute(retried)
                 async with factory() as db:
@@ -380,7 +387,7 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
                         headers={"If-Match": f'"{previous["version"]}"'},
                     )
                     assert accepted.status_code == 202, accepted.text
-                    job = await processor._claim()
+                    job = await _claim_ready(processor)
                     assert job is not None and job.id == accepted.json()["operation_id"]
                     await processor._execute(job)
                     operation = await client.get("/api/v1/operations/" + job.id)
@@ -432,3 +439,13 @@ def test_document_intake_real_database(tmp_path, knowledge_file_factory):
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+async def _claim_ready(worker):
+    deadline = asyncio.get_running_loop().time() + 60
+    job = await worker._claim()
+    while job is None and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.05)
+        job = await worker._claim()
+    assert job is not None, "Expected a queued document job within sixty seconds"
+    return job

@@ -117,7 +117,7 @@ def test_project_deletion_postgresql_is_retryable_and_removes_orphans(monkeypatc
         "get_settings",
         lambda: SimpleNamespace(activity_retention_days=30),
     )
-    configured_test_url = os.environ.pop("DATABASE_URL", None)
+    configured_test_url = os.environ.get("DATABASE_URL")
     try:
         try:
             database_url = Settings().database_url.get_secret_value()
@@ -372,7 +372,7 @@ def test_explicit_project_purge_can_remove_recent_immutable_domain_events() -> N
     )
     from ai_seller_core.persistence.project_deletion import _delete_project_rows
 
-    previous_url = os.environ.pop("DATABASE_URL", None)
+    previous_url = os.environ.get("DATABASE_URL")
     try:
         try:
             database_url = Settings().database_url.get_secret_value()

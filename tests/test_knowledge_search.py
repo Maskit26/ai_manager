@@ -81,6 +81,7 @@ async def verify_knowledge_retrieval(
     factory,
     cfg,
     index,
+    admin,
     provider,
     api,
     uploaded_document,
@@ -90,6 +91,7 @@ async def verify_knowledge_retrieval(
     project,
     session_id,
     monkeypatch,
+    knowledge_file_factory,
 ):
     """Called by the live lifecycle fixture; no mocked database/search/billing path."""
     shipping_text = (
@@ -112,18 +114,86 @@ async def verify_knowledge_retrieval(
             # Earlier lifecycle fixtures also mention delivery. Keep synthetic
             # relevance specific to these policies instead of creating score ties.
             if "refund policy" in value:
-                vectors.append((0.0, 1.0))
+                vectors.append((0.0, 1.0, 0.0))
             elif "delivery policy" in value or value == "when will my parcel arrive?":
-                vectors.append((1.0, 0.0))
+                vectors.append((1.0, 0.0, 0.0))
+            elif value == "quantum orbital theorem":
+                vectors.append((-1.0, -1.0, -1.0))
             else:
-                vectors.append((-1.0, -1.0))
+                vectors.append((0.0, 0.0, 1.0))
         return EmbeddingResult(vectors=tuple(vectors), input_tokens=3 * len(texts))
 
     monkeypatch.setattr(provider, "embed", semantic_provider)
-    _, _, generation_id = await request()
+    # This deterministic provider has different semantics from the lifecycle
+    # provider. Give it its own identity so compatible-cache reuse stays truthful.
+    from sqlalchemy import insert, select
+
+    from ai_seller_core.persistence.billing_models import LlmModel
+    from ai_seller_core.persistence.catalog_pipeline_models import CatalogGeneration
+
+    async with factory() as db, db.begin():
+        selected = await get_active_knowledge_settings(db, project_id=project)
+        model = await db.scalar(
+            select(LlmModel).where(
+                LlmModel.model_id == selected.embedding_model_id,
+                LlmModel.version == selected.embedding_model_version,
+            )
+        )
+        assert model is not None
+        values = {
+            column.name: getattr(model, column.name)
+            for column in LlmModel.__table__.columns
+            if column.name != "id"
+        }
+        catalog_before = await db.scalar(
+            select(CatalogGeneration.id).where(
+                CatalogGeneration.project_id == project, CatalogGeneration.status == "active"
+            )
+        )
+    values["model_id"] = "retrieval-fixture-" + uuid4().hex
+    values["is_active"] = True
+    monkeypatch.setattr(provider, "model_id", values["model_id"])
+    async with factory() as db, db.begin():
+        await db.execute(insert(LlmModel).values(**values))
+    shared_path = f"/api/v1/projects/{project}/agent/embedding-settings"
+    current = await api("GET", shared_path)
+    selected = await api(
+        "PATCH",
+        shared_path,
+        json={
+            "embedding_model_id": values["model_id"],
+            "embedding_model_version": values["version"],
+        },
+        headers={"If-Match": current.headers["etag"], "Idempotency-Key": str(uuid4())},
+    )
+    assert selected.status_code == 200, selected.text
+    await admin.provision_space(
+        model_id=values["model_id"],
+        model_version=values["version"],
+        dimension=3,
+        index=admin.knowledge,
+    )
+    _, _, generation_id = await request(budget="1000")
     async with factory() as db:
-        assert (await db.get(KnowledgeGeneration, generation_id)).status == "active"
+        generation = await db.get(KnowledgeGeneration, generation_id)
+        assert generation.status == "active", {
+            "status": generation.status,
+            "error_code": generation.error_code,
+            "dimension": generation.dimension,
+            "chunks": generation.total_chunks,
+            "indexed_chunks": generation.indexed_chunks,
+        }
+        assert (await db.get(KnowledgeGeneration, generation_id)).dimension == 3
+        assert (
+            await db.scalar(
+                select(CatalogGeneration.id).where(
+                    CatalogGeneration.project_id == project, CatalogGeneration.status == "active"
+                )
+            )
+            == catalog_before
+        )
     original_request = index._request
+    print("PASS: knowledge model switch to dimension 3; catalog generation preserved")
 
     async def trace_request(method, path, **kwargs):
         response = await original_request(method, path, **kwargs)
@@ -144,6 +214,7 @@ async def verify_knowledge_retrieval(
     await verify_rag_modes_live(
         executor, project, session_id, provider, observed, revocation_document, erase, run_deletion
     )
+    print("PASS: RAG modes, response cache and source revocation on real SQL/search")
     observed.clear()
 
     async def configure(**fields):
@@ -379,6 +450,418 @@ async def verify_knowledge_retrieval(
         "PASS: knowledge retrieval modes, relevance fixture, bounds, sources, isolation and races"
     )
 
+    # Full API -> durable extraction -> generation -> retrieval -> source answer -> deletion.
+    from io import BytesIO
+
+    from docx import Document
+
+    from ai_seller_core.dialog.llm_node_executor import ProviderLLMNodeExecutor
+    from ai_seller_core.dialog.runtime import ModelTurn
+    from ai_seller_core.persistence.catalog_models import KbDocument
+    from ai_seller_core.scenarios.config import LlmNode
+
+    await configure(
+        search_type="keyword",
+        relevance_threshold=0.1,
+        max_chunks=5,
+        max_chunk_chars=1200,
+        token_budget=4000,
+    )
+    for file_format in ("pdf", "docx", "txt"):
+        marker = "TOKEN-" + "".join(chr(65 + int(char, 16)) for char in uuid4().hex[:8])
+        query = "acceptanceformat" + file_format
+        content = f"{query} marker: {marker}."
+        if file_format == "pdf":
+            payload = knowledge_file_factory["pdf"](content)
+        elif file_format == "docx":
+            document_file = Document()
+            document_file.add_paragraph(content)
+            stream = BytesIO()
+            document_file.save(stream)
+            payload = stream.getvalue()
+        else:
+            payload = content.encode()
+        document = await uploaded_document(payload, filename=f"acceptance.{file_format}")
+        assert document["format"] == file_format
+        paid = provider.calls
+        _, _, format_generation = await request()
+        assert provider.calls > paid
+        async with factory() as db:
+            assert (await db.get(KnowledgeGeneration, format_generation)).status == "active"
+        found = await call(query, document["id"], top_k=1)
+        assert found["outcome"] == "found", found
+        assert marker in found["chunks"][0]["content"]
+        assert found["chunks"][0]["source"]["format"] == file_format
+
+        class SourceChat:
+            def __init__(self, query, document_id):
+                self.calls = 0
+                self.query = query
+                self.document_id = document_id
+
+            async def generate(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return ModelTurn(
+                        text=None,
+                        input_tokens=3,
+                        output_tokens=3,
+                        tool_calls=(
+                            ToolCall(
+                                "knowledge.search",
+                                {
+                                    "query": self.query,
+                                    "document_id": self.document_id,
+                                    "top_k": 1,
+                                },
+                                str(uuid4()),
+                            ),
+                        ),
+                    )
+                actual = kwargs["messages"][-1]["content"]
+                assert actual["outcome"] == "found", actual
+                chunk = actual["chunks"][0]
+                return ModelTurn(
+                    text=json.dumps(
+                        {
+                            "response_text": chunk["content"],
+                            "response_kind": "answer",
+                            "citations": [chunk["source"]["reference_id"]],
+                            "stage_complete": False,
+                            "outcome": None,
+                            "extracted_values": {},
+                        }
+                    ),
+                    input_tokens=3,
+                    output_tokens=3,
+                )
+
+        node = LlmNode.model_validate(
+            {
+                "id": "format-answer",
+                "type": "llm",
+                "goal": "Answer using authorized documents",
+                "completion_condition": "The question is answered",
+                "outcomes": [{"id": "done", "description": "Done"}],
+                "allowed_tools": ["knowledge.search"],
+            }
+        )
+        answer = await ProviderLLMNodeExecutor(
+            SourceChat(query, document["id"]), tools=executor
+        ).execute(
+            node=node,
+            scenario_id="format-acceptance",
+            project_id=project,
+            session_id=session_id,
+            message=f"What is the marker for {query}?",
+            history=(),
+            variables={},
+            project_currency="RUB",
+            correlation_id=str(uuid4()),
+        )
+        assert marker in answer.response_text
+        assert "acceptance." + file_format in answer.response_text
+        assert "[1]" in answer.response_text
+        assert found["chunks"][0]["source"]["reference_id"] not in answer.response_text
+        operation_id = await erase(document["id"], document["version"])
+        assert (await call(query, document["id"]))["outcome"] == "no_relevant_data"
+        operation = await run_deletion(operation_id)
+        for _ in range(5):
+            if operation["status"] == "succeeded":
+                break
+            operation = await run_deletion(operation_id)
+        assert operation["status"] == "succeeded", operation
+        async with factory() as db:
+            assert not (
+                await db.scalars(
+                    select(KbDocument.id).where(
+                        KbDocument.project_id == project,
+                        KbDocument.source_key == document["source_key"],
+                    )
+                )
+            ).all()
+        remaining = await index._request(
+            "POST",
+            f"indexes/{index.knowledge}/documents/fetch",
+            body={
+                "filter": f'project_id = "{project}" AND document_id = "{document["id"]}"',
+                "limit": 1,
+            },
+        )
+        assert not remaining["results"], remaining
+        print(f"PASS: {file_format.upper()} upload to source answer and confirmed deletion")
+    # Fault injection is restricted to this fixture's disposable knowledge index.
+    import asyncio
+    import re
+
+    recovery_document = await uploaded_document(
+        "Index recovery probe: this source must survive loss of the search index.",
+        filename="recovery.txt",
+    )
+    await request()
+    assert (await call("index recovery probe", recovery_document["id"]))["outcome"] == "found"
+    catalog_projection = await index._request(
+        "POST", f"indexes/{index.products}/documents/fetch", body={"limit": 1000}
+    )
+    catalog_spaces = await admin._request(
+        "GET", f"indexes/{index.products}/settings/embedders", admin=True
+    )
+    assert re.fullmatch(r"test_knowledge_[0-9a-f]{32}", index.knowledge)
+    dropped = await admin._request("DELETE", f"indexes/{index.knowledge}", admin=True)
+    deadline = asyncio.get_running_loop().time() + 30
+    task = await admin._request("GET", f"tasks/{dropped['taskUid']}", admin=True)
+    while task["status"] not in {"succeeded", "failed", "canceled"}:
+        assert asyncio.get_running_loop().time() < deadline, task
+        await asyncio.sleep(0.1)
+        task = await admin._request("GET", f"tasks/{dropped['taskUid']}", admin=True)
+    assert task["status"] == "succeeded", task
+    outage = await call("index recovery probe", recovery_document["id"])
+    assert outage["outcome"] in {"unavailable", "not_ready"}, outage
+    # Infrastructure recovery precedes replay by the unprivileged runtime writer.
+    await admin.provision()
+    await admin.provision_space(
+        model_id=values["model_id"],
+        model_version=values["version"],
+        dimension=3,
+        index=admin.knowledge,
+    )
+    paid = provider.calls
+    _, _, restored_generation = await request(budget="0")
+    assert provider.calls == paid, "Recovering an index must reuse compatible cached vectors"
+    async with factory() as db:
+        assert (await db.get(KnowledgeGeneration, restored_generation)).status == "active"
+        assert (
+            await db.scalar(
+                select(CatalogGeneration.id).where(
+                    CatalogGeneration.project_id == project, CatalogGeneration.status == "active"
+                )
+            )
+            == catalog_before
+        )
+    restored = await call("index recovery probe", recovery_document["id"])
+    assert restored["outcome"] == "found", restored
+    assert restored["generation_id"] == restored_generation
+    assert catalog_projection == await index._request(
+        "POST", f"indexes/{index.products}/documents/fetch", body={"limit": 1000}
+    )
+    assert catalog_spaces == await admin._request(
+        "GET", f"indexes/{index.products}/settings/embedders", admin=True
+    )
+    print(
+        "PASS: PDF/DOCX/TXT API, extraction, chunks, billed embeddings, tasks, "
+        "activation, source answer, deletion, lost-index recovery without paid recomputation"
+    )
+
+
+def test_real_knowledge_provider_smoke(monkeypatch):
+    """Opt-in external providers through normal billing, independently of fault regressions."""
+    import asyncio
+    import os
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from dotenv import dotenv_values
+    from fastapi import FastAPI, HTTPException
+    from fastapi.security import SecurityScopes
+    from httpx import ASGITransport, AsyncClient
+    from pydantic import SecretStr
+    from sqlalchemy import insert, text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from ai_seller_core.api.auth import get_current_principal
+    from ai_seller_core.api.error_handlers import register_exception_handlers
+    from ai_seller_core.api.v1.router import router
+    from ai_seller_core.core.config import Settings
+    from ai_seller_core.persistence.access_policy import AccountRole, Principal, missing_scopes
+    from ai_seller_core.persistence.base import get_session
+    from ai_seller_core.persistence.meilisearch import (
+        INDEX_ACTIONS,
+        SEARCH_ACTIONS,
+        MeilisearchIndex,
+        search_index_lifespan,
+    )
+    from ai_seller_core.persistence.models import (
+        Account,
+        DancoinBalance,
+        Subscription,
+        TariffPlan,
+        User,
+    )
+
+    if os.environ.get("KNOWLEDGE_REAL_EMBEDDING_CALIBRATION") != "1":
+        pytest.skip(
+            "External provider smoke requires explicit opt-in and a persistent budget journal"
+        )
+    monkeypatch.setenv("APP_ENV", "production")
+    credentials = os.environ.get("MEILISEARCH_TEST_MASTER_KEY_FILE")
+    assert credentials, "Configure the existing Meilisearch test credentials file"
+    master = dotenv_values(credentials).get("MEILI_MASTER_KEY")
+    assert master, "The test credentials file must contain MEILI_MASTER_KEY"
+    cfg = Settings()
+    suffix = uuid4().hex
+    schema = "test_knowledge_smoke_" + suffix
+    cfg = cfg.model_copy(
+        update={
+            "meilisearch_index_products": "test_smoke_products_" + suffix,
+            "meilisearch_index_kb_chunks": "test_smoke_knowledge_" + suffix,
+        }
+    )
+
+    async def verify():
+        engine = create_async_engine(
+            cfg.database_url.get_secret_value(),
+            connect_args={
+                "timeout": 10,
+                "command_timeout": 45,
+                "server_settings": {"search_path": schema},
+            },
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        root = Path(__file__).resolve().parents[1]
+        migration = Config(str(root / "alembic.ini"))
+        migration.set_main_option("script_location", str(root / "migrations"))
+
+        def upgrade(connection):
+            migration.attributes["connection"] = connection
+            command.upgrade(migration, "head")
+
+        account, actor, plan = (str(uuid4()) for _ in range(3))
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+                await conn.run_sync(upgrade)
+            features = {
+                "llm_calls_enabled": True,
+                "knowledge_base_enabled": True,
+                "catalog_import_enabled": True,
+                "multi_channel_enabled": False,
+            }
+            now = datetime.now(UTC)
+            async with factory() as db, db.begin():
+                await db.execute(insert(Account).values(id=account, status="active"))
+                await db.execute(insert(User).values(id=actor))
+                await db.execute(
+                    insert(TariffPlan).values(
+                        id=plan,
+                        code=plan,
+                        version=1,
+                        name="External knowledge smoke",
+                        is_active=True,
+                        included_agents=1,
+                        max_agents=3,
+                        features=features,
+                        limits={},
+                    )
+                )
+                await db.execute(
+                    insert(Subscription).values(
+                        account_id=account,
+                        tariff_plan_id=plan,
+                        status="active",
+                        current_period_start=now - timedelta(days=1),
+                        current_period_end=now + timedelta(days=30),
+                        snapshot={
+                            "schema_version": 1,
+                            "features": features,
+                            "limits": {},
+                            "included_agents": 1,
+                            "max_agents": 3,
+                        },
+                    )
+                )
+                await db.execute(
+                    insert(DancoinBalance).values(
+                        account_id=account, purchased_balance=Decimal("10000")
+                    )
+                )
+            app = FastAPI()
+            app.state.settings = cfg
+            register_exception_handlers(app)
+            app.include_router(router)
+            principal = Principal(
+                actor, account, AccountRole.OWNER, frozenset({"projects:read", "projects:write"})
+            )
+
+            async def session_override():
+                async with factory() as db:
+                    yield db
+
+            async def auth(scopes: SecurityScopes):
+                if missing_scopes(principal, scopes.scopes):
+                    raise HTTPException(403)
+                return principal
+
+            app.dependency_overrides[get_session] = session_override
+            app.dependency_overrides[get_current_principal] = auth
+
+            async def api(method, path, **kwargs):
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    return await client.request(method, path, **kwargs)
+
+            async with search_index_lifespan(cfg, admin_key=SecretStr(master)) as admin:
+                keys = []
+                try:
+                    await admin.provision()
+                    for role, actions in (("read", SEARCH_ACTIONS), ("write", INDEX_ACTIONS)):
+                        keys.append(
+                            await admin._request(
+                                "POST",
+                                "keys",
+                                admin=True,
+                                body={
+                                    "name": f"temporary-knowledge-smoke-{role}-{suffix}",
+                                    "actions": actions,
+                                    "indexes": [admin.products, admin.knowledge],
+                                    "expiresAt": None,
+                                },
+                            )
+                        )
+                    index = MeilisearchIndex(
+                        admin.client,
+                        cfg.model_copy(
+                            update={
+                                "meilisearch_search_api_key": SecretStr(keys[0]["key"]),
+                                "meilisearch_api_key": SecretStr(keys[1]["key"]),
+                            }
+                        ),
+                    )
+                    await verify_real_embedding_relevance(
+                        factory=factory,
+                        cfg=cfg,
+                        index=index,
+                        admin=admin,
+                        account=account,
+                        actor=actor,
+                        api=api,
+                    )
+                finally:
+                    for name in (admin.products, admin.knowledge):
+                        response = await admin.client.delete(
+                            f"indexes/{name}", headers={"Authorization": "Bearer " + master}
+                        )
+                        if response.status_code != 404:
+                            response.raise_for_status()
+                            await admin._wait(response.json(), admin=True)
+                    for key in keys:
+                        response = await admin.client.delete(
+                            f"keys/{key['uid']}", headers={"Authorization": "Bearer " + master}
+                        )
+                        assert response.status_code in {204, 404}
+        finally:
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(text("SET LOCAL lock_timeout='10s'"))
+                    await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+            finally:
+                await engine.dispose()
+
+    asyncio.run(verify())
+
 
 async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account, actor, api):
     """Explicitly approved, bounded vendor probe; all application data stays in the test schema."""
@@ -410,13 +893,20 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
     assert vendor_budget.is_finite() and vendor_budget > 0
     cache_root = Path(os.environ["KNOWLEDGE_REAL_CALIBRATION_CACHE"])
     prefix = "/tmp/ai-manager-step6-calibration-"
-    assert str(cache_root).startswith(prefix)
-    suffix = str(cache_root)[len(prefix) :]
+    local_prefix = "part8-real-smoke-"
+    runtime_root = Path(__file__).resolve().parents[1] / ".runtime"
+    local_cache = (
+        cache_root.is_absolute()
+        and cache_root.resolve().parent == runtime_root.resolve()
+        and cache_root.name.startswith(local_prefix)
+    )
+    assert str(cache_root).startswith(prefix) or local_cache
+    suffix = cache_root.name[len(local_prefix) :] if local_cache else str(cache_root)[len(prefix) :]
     assert len(suffix) == 32 and all(char in "0123456789abcdef" for char in suffix)
     cache_root.mkdir(mode=0o700, exist_ok=True)
     ledger_path = cache_root / "ledger.json"
     ledger = (
-        json.loads(ledger_path.read_text())
+        json.loads(ledger_path.read_text(encoding="utf-8"))
         if ledger_path.exists()
         else {
             "submitted_texts": 0,
@@ -427,7 +917,9 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
 
     def save_ledger():
         pending = cache_root / "ledger.tmp"
-        pending.write_text(json.dumps(ledger, ensure_ascii=False, allow_nan=False))
+        pending.write_text(
+            json.dumps(ledger, ensure_ascii=False, allow_nan=False), encoding="utf-8"
+        )
         pending.chmod(0o600)
         pending.replace(ledger_path)
 
@@ -451,6 +943,8 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
                     LlmModel.model_id == name,
                     LlmModel.is_active.is_(True),
                 )
+                .order_by(LlmModel.version.desc())
+                .limit(1)
             )
             assert model is not None
             context_window = model.capabilities["context_window_tokens"]
@@ -497,6 +991,14 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
             "По гарантии устраняют заводские дефекты."
         ),
     ]
+    real_chat_smoke = os.environ.get("KNOWLEDGE_REAL_LLM_SMOKE") == "1"
+    if real_chat_smoke:
+        if "answer_marker" not in ledger:
+            ledger["answer_marker"] = "TOKEN-" + "".join(
+                chr(65 + int(char, 16)) for char in uuid4().hex[:8]
+            )
+            save_ledger()
+        documents[2] += f" Controlmarker: {ledger['answer_marker']}."
     questions = [
         "Через сколько дней курьер привезёт оплаченный заказ в Москву?",
         "Сколько времени у меня есть, чтобы вернуть покупку?",
@@ -555,6 +1057,7 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
                 assert all(len(text.encode()) + 32 <= context_window for text in texts)
                 assert (
                     Decimal(ledger["tokens"] + len(texts) * context_window) * input_rub_per_token
+                    + Decimal(ledger.get("chat_liability_rub", "0"))
                     <= vendor_budget
                 ), "Approved vendor money budget exhausted"
                 ledger["submitted_texts"] += len(texts)
@@ -590,6 +1093,26 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
             texts=documents + questions,
         )
         vectors = billed.response.vectors
+        from ai_seller_core.persistence.billing_models import UsageRecord
+
+        async with factory() as db:
+            charged = sum(
+                (
+                    await db.scalars(
+                        select(UsageRecord.dancoin_cost).where(
+                            UsageRecord.project_id == project,
+                            UsageRecord.model_id == name,
+                        )
+                    )
+                ).all()
+            )
+        ledger["embedding_dancoin_cost"] = str(
+            max(
+                Decimal(ledger.get("embedding_dancoin_cost", "0")),
+                charged,
+            )
+        )
+        save_ledger()
         dimension = len(vectors[0])
         assert dimension > 0
         assert len(vectors) == 9 and all(len(vector) == dimension for vector in vectors)
@@ -734,25 +1257,291 @@ async def verify_real_embedding_relevance(*, factory, cfg, index, admin, account
         assert (
             actual["outcome"] == "found" and actual["chunks"][0]["document_id"] == document_ids[0]
         ), actual
-        cost = Decimal(ledger["tokens"]) * input_rub_per_token
-        assert cost <= vendor_budget and ledger["submitted_texts"] <= 12
-        print(
-            "REAL_KNOWLEDGE_CALIBRATION "
-            + json.dumps(
-                {
-                    "model": name,
-                    "dimension": dimension,
-                    "texts": ledger["submitted_texts"],
-                    "tokens": ledger["tokens"],
-                    "estimated_vendor_rub": str(cost),
-                    "budget_rub": str(vendor_budget),
-                    "thresholds": thresholds,
-                    "measurements": measurements,
-                    "positive_questions": 3,
-                    "negative_questions": 3,
-                }
+        if real_chat_smoke:
+            await verify_real_chat_source_answer(
+                factory=factory,
+                cfg=cfg,
+                executor=executor,
+                api=api,
+                project=project,
+                session_id=session_id,
+                client=client,
+                ledger=ledger,
+                save_ledger=save_ledger,
+                input_rub_per_token=input_rub_per_token,
+                vendor_budget=vendor_budget,
             )
+        cost = Decimal(ledger["tokens"]) * input_rub_per_token + Decimal(
+            ledger.get("chat_cost_rub", "0")
         )
+        assert cost <= vendor_budget and ledger["submitted_texts"] <= 12
+        report = {
+            "model": name,
+            "dimension": dimension,
+            "texts": ledger["submitted_texts"],
+            "tokens": ledger["tokens"],
+            "estimated_vendor_rub": str(cost),
+            "budget_rub": str(vendor_budget),
+            "thresholds": thresholds,
+            "measurements": measurements,
+            "positive_questions": 3,
+            "negative_questions": 3,
+        }
+        ledger["calibration_result"] = report
+        save_ledger()
+        print("REAL_KNOWLEDGE_CALIBRATION " + json.dumps(report))
+
+
+async def verify_real_chat_source_answer(
+    *,
+    factory,
+    cfg,
+    executor,
+    api,
+    project,
+    session_id,
+    client,
+    ledger,
+    save_ledger,
+    input_rub_per_token,
+    vendor_budget,
+):
+    """Use the real generic adapter and billed node; never substitute a fixture answer."""
+    import os
+    from decimal import Decimal
+
+    from sqlalchemy import func, insert, select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from ai_seller_core.dialog.llm_node_executor import ProviderLLMNodeExecutor
+    from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+    from ai_seller_core.persistence.billing_models import DancoinTransaction, LlmModel, UsageRecord
+    from ai_seller_core.scenarios.config import LlmNode
+
+    name = os.environ.get("KNOWLEDGE_REAL_SMOKE_CHAT_MODEL", "glm-5.3-flash")
+    prompt_rate = Decimal(os.environ["KNOWLEDGE_REAL_SMOKE_CHAT_INPUT_RUB_PER_TOKEN"])
+    output_rate = Decimal(os.environ["KNOWLEDGE_REAL_SMOKE_CHAT_OUTPUT_RUB_PER_TOKEN"])
+    assert all(rate.is_finite() and rate > 0 for rate in (prompt_rate, output_rate))
+    output_limit = 4096
+    configuration = {
+        "model": name,
+        "input_rate": str(prompt_rate),
+        "output_rate": str(output_rate),
+        "output_limit": output_limit,
+    }
+    if "chat_configuration" in ledger:
+        assert ledger["chat_configuration"] == configuration
+    ledger["chat_configuration"] = configuration
+    save_ledger()
+    source_engine = create_async_engine(cfg.database_url.get_secret_value())
+    try:
+        async with async_sessionmaker(source_engine)() as db:
+            model = await db.scalar(
+                select(LlmModel)
+                .where(
+                    LlmModel.model_id == name,
+                    LlmModel.is_active.is_(True),
+                )
+                .order_by(LlmModel.version.desc())
+                .limit(1)
+            )
+            assert model is not None, "The approved chat model is not active"
+            assert model.input_price_per_1k > 0 and model.output_price_per_1k > 0
+            values = {
+                column.name: getattr(model, column.name)
+                for column in LlmModel.__table__.columns
+                if column.name != "id"
+            }
+            version = model.version
+    finally:
+        await source_engine.dispose()
+    async with factory() as db, db.begin():
+        await db.execute(insert(LlmModel).values(**values))
+        before_transactions = await db.scalar(select(func.count()).select_from(DancoinTransaction))
+    real = OpenAICompatibleProvider(
+        client=client,
+        base_url=str(cfg.llm_base_url),
+        api_key=cfg.llm_api_key,
+        model_id=name,
+        auth_url=str(cfg.llm_auth_url) if cfg.llm_auth_url else None,
+        auth_scope=cfg.llm_auth_scope,
+        timeout_seconds=cfg.llm_timeout_seconds,
+        maximum_output_tokens=output_limit,
+        tool_protocol=cfg.llm_tool_protocol,
+        structured_output_format=cfg.llm_structured_output_format,
+        token_counter_protocol=cfg.llm_token_counter_protocol,
+    )
+    statuses = []
+
+    async def observe_chat(response):
+        if response.request.url.path.endswith("/chat/completions"):
+            statuses.append(response.status_code)
+
+    class ApprovedChat:
+        model_id = name
+
+        def __getattr__(self, attribute):
+            return getattr(real, attribute)
+
+        async def generate(self, **kwargs):
+            attempts = ledger.setdefault("chat_calls", {})
+            assert all(item["status"] == "completed" for item in attempts.values()), (
+                "A previous external chat outcome is ambiguous; no automatic retry"
+            )
+            encoded = json.dumps(kwargs, ensure_ascii=False, default=str).encode()
+            request_fingerprint = hashlib.sha256(encoded).hexdigest()
+            # A new test dialogue is a new billed operation, even with the same prompt.
+            # Within that dialogue, identical requests and ambiguous outcomes stay blocked.
+            key = hashlib.sha256(
+                json.dumps([project, session_id, request_fingerprint]).encode()
+            ).hexdigest()
+            assert key not in attempts, "Do not repeat a paid chat request within one dialogue"
+            input_bound = len(encoded) + 4096
+            maximum = Decimal(input_bound) * prompt_rate + output_limit * output_rate
+            liability = Decimal(ledger.get("chat_liability_rub", "0")) + maximum
+            assert Decimal(ledger["tokens"]) * input_rub_per_token + liability <= vendor_budget
+            ledger["chat_liability_rub"] = str(liability)
+            attempts[key] = {
+                "status": "calling",
+                "request_fingerprint": request_fingerprint,
+                "maximum_vendor_rub": str(maximum),
+            }
+            save_ledger()
+            turn = await real.generate(**kwargs)
+            assert isinstance(turn.input_tokens, int) and 0 <= turn.input_tokens <= input_bound
+            assert isinstance(turn.output_tokens, int) and 0 <= turn.output_tokens <= output_limit
+            cost = turn.input_tokens * prompt_rate + turn.output_tokens * output_rate
+            try:
+                payload = json.loads(turn.text) if turn.text else {}
+            except json.JSONDecodeError:
+                payload = {}
+            payload = payload if isinstance(payload, dict) else {}
+            calls = []
+            for call in turn.tool_calls or ():
+                arguments = getattr(call, "arguments", getattr(call, "args", {}))
+                arguments = arguments if isinstance(arguments, dict) else {}
+                calls.append(
+                    {
+                        "name": getattr(call, "name", getattr(call, "tool_name", None)),
+                        "argument_keys": sorted(arguments),
+                        "query_is_expected": str(arguments.get("query", "")).casefold()
+                        == "controlmarker",
+                        "document_filter_supplied": arguments.get("document_id") is not None,
+                    }
+                )
+            attempts[key] = {
+                "status": "completed",
+                "request_fingerprint": request_fingerprint,
+                "input_tokens": turn.input_tokens,
+                "output_tokens": turn.output_tokens,
+                "estimated_vendor_rub": str(cost),
+                "available_tool_count": len(kwargs.get("tools") or ()),
+                "tool_calls": calls,
+                "tool_results": [
+                    {
+                        "outcome": message["content"].get("outcome"),
+                        "error_code": message["content"].get("error_code"),
+                        "chunk_count": len(message["content"].get("chunks", [])),
+                    }
+                    for message in kwargs.get("messages", ())
+                    if message.get("role") == "tool"
+                    and isinstance(message.get("content"), dict)
+                ],
+                "response_keys": sorted(payload),
+                "citation_count": len(payload["citations"])
+                if isinstance(payload.get("citations"), (list, tuple))
+                else None,
+                "marker_in_response": ledger["answer_marker"]
+                in str(payload.get("response_text", "")),
+            }
+            ledger["chat_cost_rub"] = str(Decimal(ledger.get("chat_cost_rub", "0")) + cost)
+            save_ledger()
+            return turn
+
+    path = f"/api/v1/projects/{project}/knowledge/settings"
+    current = await api("GET", path)
+    configured = await api(
+        "PATCH",
+        path,
+        json={"search_type": "keyword", "relevance_threshold": 0.1},
+        headers={"If-Match": current.headers["etag"], "Idempotency-Key": str(uuid4())},
+    )
+    assert configured.status_code == 200, configured.text
+    node = LlmNode.model_validate(
+        {
+            "id": "external-source-smoke",
+            "type": "llm",
+            "model_id": name,
+            "goal": "First call knowledge.search with query controlmarker. "
+            "Return its controlmarker value exactly and cite the retrieved source.",
+            "completion_condition": "The controlmarker is answered from an authorized document",
+            "outcomes": [{"id": "done", "description": "Answered"}],
+            "allowed_tools": ["knowledge.search"],
+        }
+    )
+    client.event_hooks["response"].append(observe_chat)
+    try:
+        answer = await ProviderLLMNodeExecutor(
+            ApprovedChat(),
+            tools=executor,
+            session_factory=factory,
+            default_model_id=name,
+            model_price_versions={name: version},
+            max_tool_rounds=1,
+        ).execute(
+            node=node,
+            scenario_id="part8-real-smoke",
+            project_id=project,
+            session_id=session_id,
+            message="What controlmarker is specified in the warranty document?",
+            history=(),
+            variables={},
+            project_currency="RUB",
+            correlation_id=str(uuid4()),
+        )
+    finally:
+        client.event_hooks["response"].remove(observe_chat)
+    assert statuses and all(200 <= status < 300 for status in statuses)
+    async with factory() as db:
+        rows = (
+            await db.scalars(
+                select(UsageRecord).where(
+                    UsageRecord.project_id == project,
+                    UsageRecord.model_id == name,
+                )
+            )
+        ).all()
+        assert rows and all(row.dancoin_cost > 0 for row in rows)
+        after_transactions = await db.scalar(select(func.count()).select_from(DancoinTransaction))
+        assert after_transactions > before_transactions
+        all_usage = (
+            await db.scalars(select(UsageRecord).where(UsageRecord.project_id == project))
+        ).all()
+        summary = {}
+        for model_id in {row.model_id for row in all_usage}:
+            model_rows = [row for row in all_usage if row.model_id == model_id]
+            summary[model_id] = {
+                "usage_records": len(model_rows),
+                "input_tokens": sum(row.input_tokens or 0 for row in model_rows),
+                "output_tokens": sum(row.output_tokens or 0 for row in model_rows),
+                "charged_dancoin": str(sum(row.dancoin_cost for row in model_rows)),
+            }
+        ledger["billing_summary"] = summary
+    save_ledger()
+    assert ledger["answer_marker"] in answer.response_text, answer.response_text
+    assert "calibration-2.txt" in answer.response_text, answer.response_text
+    assert Decimal(ledger["embedding_dancoin_cost"]) > 0
+    ledger["chat_result"] = {
+        "verified": True,
+        "model": name,
+        "price_version": version,
+        "http_statuses": statuses,
+        "usage_records": len(rows),
+        "charged_dancoin": str(sum(row.dancoin_cost for row in rows)),
+        "source": "calibration-2.txt",
+        "answer": answer.response_text,
+    }
+    save_ledger()
 
 
 async def verify_rag_modes_live(
