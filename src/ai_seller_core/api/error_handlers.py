@@ -88,6 +88,12 @@ def _error_response(
     }
     if details:
         error_body["details"] = details
+    if (
+        request.url.path.startswith("/api/v1/chat/")
+        or request.url.path.endswith("/customer-contexts")
+        or request.url.path.endswith("/customer-collection-settings")
+    ):
+        headers = {**(headers or {}), "Cache-Control": "no-store"}
     return JSONResponse(
         status_code=status_code,
         content={"error": error_body},
@@ -404,6 +410,15 @@ async def handle_knowledge_documents_required_error(
 
 
 def register_exception_handlers(app: FastAPI) -> None:
+    from ai_seller_core.persistence.customer_service import CustomerCollectionError
+
+    async def handle_customer_collection_error(request, exc):
+        return _error_response(
+            request, status_code=exc.status_code, code=exc.code, message=str(exc),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    app.add_exception_handler(CustomerCollectionError, handle_customer_collection_error)
     from ai_seller_core.persistence.knowledge_service import (
         KnowledgeDocumentsProcessingError,
         KnowledgeSourceChangedError,

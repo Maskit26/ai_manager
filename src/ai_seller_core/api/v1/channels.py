@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import secrets
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 from urllib.parse import quote
+from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Header, HTTPException, Request, Response, status
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -20,14 +22,23 @@ from pydantic import (
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from ai_seller_core.api.auth import (
+    BuyerContext,
+    create_buyer_token,
+)
 from ai_seller_core.api.dependencies import (
     DatabaseSession,
     IdempotencyKey,
     MaxApiClient,
     ProjectManager,
     ProjectReader,
+    require_customer_context_idempotency_key,
 )
-from ai_seller_core.api.v1.schemas import COMMON_ERROR_RESPONSES
+from ai_seller_core.api.v1.schemas import (
+    COMMON_ERROR_RESPONSES,
+    ContextRead,
+    ContextRequest,
+)
 from ai_seller_core.core.config import get_settings
 from ai_seller_core.core.secret_store import (
     SecretDecryptionError,
@@ -41,6 +52,10 @@ from ai_seller_core.core.webhook_secrets import (
 )
 from ai_seller_core.persistence.access_policy import ProjectPermission
 from ai_seller_core.persistence.authorization_service import require_project_access
+from ai_seller_core.persistence.customer_service import (
+    authenticate_website_channel,
+    issue_collection_context,
+)
 from ai_seller_core.persistence.idempotency_service import (
     execute_idempotently,
     get_idempotent_response,
@@ -304,9 +319,7 @@ async def connect_max_channel(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         detail="Stored provider credentials cannot be decrypted.",
                     ) from exc
-                access_token = credentials.get("bot_access_token") or credentials.get(
-                    "value"
-                )
+                access_token = credentials.get("bot_access_token") or credentials.get("value")
                 if not access_token:
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -432,8 +445,7 @@ async def connect_max_channel(
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=(
-                        "Stored MAX credentials cannot be decrypted; "
-                        "check SECRET_ENCRYPTION_KEY"
+                        "Stored MAX credentials cannot be decrypted; check SECRET_ENCRYPTION_KEY"
                     ),
                 ) from exc
             if verify_webhook_secret(stored_secret, channel.webhook_secret_hash):
@@ -546,3 +558,51 @@ async def list_project_channels(
                 for channel in channels
             ]
         )
+
+
+@router.post(
+    "/projects/{project_id}/channels/{channel_id}/customer-contexts",
+    status_code=201,
+    response_model=ContextRead,
+)
+async def create_customer_context(
+    project_id: UUID,
+    channel_id: str,
+    body: ContextRequest,
+    response: Response,
+    session: DatabaseSession,
+    secret: str | None = Header(default=None, alias="X-Chat-Channel-Secret"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, object]:
+    async with session.begin():
+        project, channel = await authenticate_website_channel(
+            session,
+            project_id=str(project_id),
+            channel_id=channel_id,
+            secret=secret,
+        )
+        idempotency_key = require_customer_context_idempotency_key(key)
+        binding = f"{project.account_id}:{project.id}:{channel.channel_id}"
+        result, _ = await execute_idempotently(
+            session,
+            scope=f"website-adapter:{sha256(binding.encode('utf-8')).hexdigest()}",
+            operation="customer.context.issue",
+            key=idempotency_key,
+            request_data=body.model_dump(),
+            action=lambda: issue_collection_context(
+                session,
+                project=project,
+                channel=channel,
+                external_user_id=body.external_user_id,
+                external_chat_id=body.external_chat_id,
+            ),
+        )
+        context = BuyerContext.model_validate(result["context"])
+        expires_at = datetime.fromisoformat(result["expires_at"])
+        token = create_buyer_token(context, expires_at=expires_at)
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "context_token": token,
+        "expires_at": result["expires_at"],
+        "collection_id": context.collection_id,
+    }

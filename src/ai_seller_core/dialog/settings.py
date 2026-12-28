@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, time
+import unicodedata
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from math import ceil
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+import phonenumbers
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _StrictSettings(BaseModel):
@@ -352,3 +354,135 @@ DEFAULT_DIALOG_SETTINGS: dict[str, object] = {
         },
     },
 }
+
+BUYER_CONTEXT_TTL = timedelta(minutes=30)
+
+
+class BuyerContext(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    purpose: Literal["buyer_chat"] = "buyer_chat"
+    account_id: str
+    project_id: str
+    channel_id: str
+    external_chat_id: str
+    external_user_id: str
+    customer_id: str
+    collection_id: str
+    identity_id: str
+    session_id: str
+    schema_version: Literal["contacts-v1"] = "contacts-v1"
+    schema_revision: int = Field(ge=1)
+    dialog_generation: int = Field(ge=0)
+    jti: str
+
+
+class CollectionSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    schema_version: Literal["contacts-v1"] = "contacts-v1"
+    phone_default_region: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    consent_version: str | None = Field(default=None, min_length=1, max_length=100)
+    consent_text: str | None = Field(default=None, min_length=1, max_length=20000)
+
+    @field_validator("phone_default_region")
+    @classmethod
+    def region(cls, value: str | None) -> str | None:
+        if value is not None and value not in phonenumbers.SUPPORTED_REGIONS:
+            raise ValueError("An ISO phone region is required")
+        return value
+
+    @field_validator("consent_version", "consent_text")
+    @classmethod
+    def safe_text(cls, value: str | None) -> str | None:
+        if value is not None:
+            value = value.strip()
+            if not value or any(
+                unicodedata.category(char) == "Cc" and char not in "\r\n\t" for char in value
+            ):
+                raise ValueError("Text must be nonempty and contain no control characters")
+        return value
+
+    @field_validator("consent_version")
+    @classmethod
+    def safe_version(cls, value: str | None) -> str | None:
+        if value is not None and any(unicodedata.category(char) == "Cc" for char in value):
+            raise ValueError("Consent version must contain no control characters")
+        return value
+
+    @model_validator(mode="after")
+    def consent_pair(self) -> CollectionSettings:
+        if (self.consent_version is None) != (self.consent_text is None):
+            raise ValueError("Consent version and text must be supplied together")
+        return self
+
+
+class ConsentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: str = Field(min_length=1, max_length=100)
+    text: str = Field(min_length=1, max_length=20000)
+
+    @model_validator(mode="after")
+    def valid_text(self) -> ConsentUpdate:
+        normalized = CollectionSettings(consent_version=self.version, consent_text=self.text)
+        self.version = normalized.consent_version
+        self.text = normalized.consent_text
+        return self
+
+
+class CollectionSettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    phone_default_region: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    consent: ConsentUpdate | None = None
+
+    @model_validator(mode="after")
+    def valid_patch(self) -> CollectionSettingsPatch:
+        CollectionSettings(phone_default_region=self.phone_default_region)
+        if "consent" in self.model_fields_set and self.consent is None:
+            raise ValueError("Consent cannot be removed by PATCH")
+        if not self.model_fields_set:
+            raise ValueError("At least one setting is required")
+        return self
+
+
+class StoredCollectionSettings(CollectionSettings):
+    revision: int = Field(default=1, ge=1)
+
+    @property
+    def configured(self) -> bool:
+        return self.consent_version is not None and self.consent_text is not None
+
+
+QUESTIONS = {
+    "name": "Как к вам обращаться?",
+    "phone": "Укажите номер телефона с кодом страны, например +7 999 123-45-67.",
+    "email": "Укажите email или нажмите «Пропустить».",
+    "consent": "Подтвердите согласие на обработку контактных данных.",
+}
+
+
+def form_description(settings: StoredCollectionSettings) -> dict[str, object]:
+    """An explicit allowlist keeps unrelated project settings out of the public DTO."""
+    return {
+        "schema_version": settings.schema_version,
+        "schema_revision": settings.revision,
+        "fields": [
+            {"name": "name", "required": True, "min_length": 1, "max_length": 160},
+            {"name": "phone", "required": True, "max_length": 64, "format": "phone"},
+            {
+                "name": "email",
+                "required": False,
+                "max_length": 254,
+                "format": "email",
+                "skip_action": "skip",
+                "skip_label": "Пропустить",
+            },
+        ],
+        "phone_default_region": settings.phone_default_region,
+        "consent": {
+            "version": settings.consent_version,
+            "text": settings.consent_text,
+            "format": "plain_text",
+            "required": True,
+        },
+    }

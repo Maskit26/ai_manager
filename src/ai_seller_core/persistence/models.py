@@ -98,6 +98,12 @@ from ai_seller_core.persistence.catalog_models import (
     Customer as Customer,
 )
 from ai_seller_core.persistence.catalog_models import (
+    CustomerConsentVersion as CustomerConsentVersion,
+)
+from ai_seller_core.persistence.catalog_models import (
+    CustomerContactCollection as CustomerContactCollection,
+)
+from ai_seller_core.persistence.catalog_models import (
     CustomerIdentity as CustomerIdentity,
 )
 from ai_seller_core.persistence.catalog_models import (

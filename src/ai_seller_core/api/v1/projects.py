@@ -2,22 +2,35 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, Header, Query, Response, status
 
 from ai_seller_core.api.dependencies import (
     DatabaseSession,
     IdempotencyKey,
     ProjectManager,
     ProjectReader,
+    parse_customer_collection_revision,
+    require_customer_context_idempotency_key,
 )
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
+    CollectionSettingsRead,
     ProjectCreateRequest,
     ProjectDeletionRead,
     ProjectListQuery,
     ProjectListResponse,
     ProjectRead,
     ProjectUpdateRequest,
+)
+from ai_seller_core.dialog.settings import (
+    CollectionSettingsPatch,
+    StoredCollectionSettings,
+)
+from ai_seller_core.persistence.access_policy import ProjectPermission
+from ai_seller_core.persistence.authorization_service import require_project_access
+from ai_seller_core.persistence.customer_service import (
+    collection_settings,
+    update_collection_settings,
 )
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import Project, ProjectDeletionRequest
@@ -328,3 +341,83 @@ async def restore_project(
         action=action,
     )
     return ProjectRead.model_validate(response_data)
+
+
+def _customer_collection_settings_read(settings: StoredCollectionSettings) -> dict[str, object]:
+    return {
+        "configured": settings.configured,
+        "revision": settings.revision,
+        "schema_version": settings.schema_version,
+        "phone_default_region": settings.phone_default_region,
+        "consent": (
+            {
+                "version": settings.consent_version,
+                "text": settings.consent_text,
+                "format": "plain_text",
+            }
+            if settings.configured
+            else None
+        ),
+    }
+
+
+@router.get(
+    "/{project_id}/customer-collection-settings",
+    response_model=CollectionSettingsRead,
+)
+async def get_collection_settings(
+    project_id: UUID,
+    response: Response,
+    principal: ProjectReader,
+    session: DatabaseSession,
+) -> dict[str, object]:
+    async with session.begin():
+        project = await require_project_access(
+            session, principal, str(project_id), permission=ProjectPermission.MANAGE
+        )
+        settings = await collection_settings(session, project)
+    response.headers.update({"ETag": f'"{settings.revision}"', "Cache-Control": "no-store"})
+    return _customer_collection_settings_read(settings)
+
+
+@router.patch(
+    "/{project_id}/customer-collection-settings",
+    response_model=CollectionSettingsRead,
+)
+async def patch_collection_settings(
+    project_id: UUID,
+    body: CollectionSettingsPatch,
+    response: Response,
+    principal: ProjectManager,
+    session: DatabaseSession,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, object]:
+    async with session.begin():
+        project = await require_project_access(
+            session, principal, str(project_id), permission=ProjectPermission.MANAGE
+        )
+        expected = parse_customer_collection_revision(if_match)
+        idempotency_key = require_customer_context_idempotency_key(key)
+
+        async def update() -> dict[str, object]:
+            settings = await update_collection_settings(
+                session,
+                project=project,
+                actor_id=principal.user_id,
+                patch=body,
+                expected_revision=expected,
+            )
+            return _customer_collection_settings_read(settings)
+
+        result, _ = await execute_idempotently(
+            session,
+            scope=f"account:{principal.account_id}",
+            operation=f"project.customer_collection_settings.update:{project_id}",
+            key=idempotency_key,
+            # A syntactically valid old ETag must not prevent an exact body replay.
+            request_data={"project_id": str(project_id), **body.model_dump(exclude_unset=True)},
+            action=update,
+        )
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
+    return result

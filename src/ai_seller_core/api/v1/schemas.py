@@ -1,3 +1,4 @@
+import unicodedata
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -1222,3 +1223,81 @@ COMMON_ERROR_RESPONSES: dict[int, dict[str, Any]] = {
     500: {"model": ErrorResponse, "description": "Внутренняя ошибка сервера."},
     503: {"model": ErrorResponse, "description": "Сервис временно недоступен или не настроен."},
 }
+
+
+class ContextRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    external_user_id: str = Field(min_length=1, max_length=255)
+    external_chat_id: str = Field(min_length=1, max_length=200)
+
+    @field_validator("external_user_id", "external_chat_id")
+    @classmethod
+    def safe_identifier(cls, value: str) -> str:
+        if value != value.strip() or any(unicodedata.category(c) == "Cc" for c in value):
+            raise ValueError("Invalid external identifier")
+        return value
+
+
+class ConsentRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: str
+    text: str
+    format: Literal["plain_text"] = "plain_text"
+
+
+class CollectionSettingsRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    configured: bool
+    revision: int = Field(ge=1)
+    schema_version: Literal["contacts-v1"]
+    phone_default_region: str | None
+    consent: ConsentRead | None
+
+
+class ContextRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    context_token: str
+    expires_at: datetime
+    collection_id: str
+
+
+class FormFieldRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Literal["name", "phone", "email"]
+    required: bool
+    max_length: int
+    min_length: int | None = None
+    format: Literal["phone", "email"] | None = None
+    skip_action: Literal["skip"] | None = None
+    skip_label: str | None = None
+
+
+class FormConsentRead(ConsentRead):
+    required: Literal[True]
+
+
+class FormRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    schema_version: Literal["contacts-v1"]
+    schema_revision: int = Field(ge=1)
+    fields: list[FormFieldRead]
+    phone_default_region: str | None
+    consent: FormConsentRead
+
+
+class CollectionActionRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["skip"]
+    label: str
+
+
+class CollectionRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    collection_id: str
+    status: Literal["pending", "collecting", "completed"]
+    next_field: Literal["name", "phone", "email", "consent"] | None
+    revision: int = Field(ge=1)
+    form: FormRead = Field(alias="schema")
+    question: str | None
+    actions: list[CollectionActionRead]

@@ -1537,7 +1537,7 @@ const started = await api("POST", "/knowledge/reindex", {
 
 ## Контракт Части 10: клиенты, сбор контактов и заявки
 
-Статус от 28.12.2026: **зафиксирован проектный контракт шага 1; перечисленные ниже новые маршруты, DTO и переходы ещё не реализованы**. Наличие таблиц клиентов/заявок не означает доступность этих API. Этот раздел уточняет отложенный ранее контракт leads, но не отмечает его реализованным.
+Статус от 28.12.2026: **контракт шага 1 зафиксирован; backend-маршруты настроек, выдачи buyer-контекста и GET формы из шага 3 реализованы**. Остальные перечисленные ниже API и переходы относятся к следующим шагам и ещё не реализованы. Фактические DTO и ограничения интеграции Битрикса описаны в подразделе реализации шага 3. Этот раздел не отмечает leads реализованным.
 
 ### Идентичность и границы доступа
 
@@ -1665,3 +1665,82 @@ Test-chat остаётся авторизованной проверкой сц�
 Новые поля/FK вводятся совместимыми миграциями последующих шагов: сначала изолированная схема серверной PostgreSQL, затем серверная БД вместе с готовым production-кодом. Старые `max:...` не преобразуются в UUID, неполные профили не получают фиктивное согласие, исторические leads не становятся доказательством новой команды. **В шаге 1 миграции, API-обработчики и покупки не выполнялись.**
 
 Статус шага 2 от 28.12.2026: реализованы внутренний resolver канальных identity, стабильная связь `DialogSession.customer_record_id` и транзакционный базовый лимит 50 в production Inbox. При переполнении новый клиент не создаётся, используется служебный ответ без AI; чужой sender не перепривязывает чат. Новых HTTP-маршрутов из таблиц выше пока нет. Сбор контактов/gate и платная покупка ёмкости реализуются следующими шагами. Миграция `20270115_customer_identity` проверена в изолированной схеме и применена к серверной PostgreSQL; подробности — раздел шага 2 в `DATA_MODEL_DESIGN.md`.
+
+### Часть 10 — реализация шага 3 (28.12.2026)
+
+Реализованы только `GET/PATCH /projects/{project_id}/customer-collection-settings`,
+`POST /projects/{project_id}/channels/{channel_id}/customer-contexts` и
+`GET /chat/customer-collection`. Submit формы, запись готового профиля/согласия и
+AI gate относятся к шагам 4–5. OpenAPI содержит отдельные типизированные DTO
+настроек, контекста и описания формы.
+
+GET настроек возвращает `{configured, revision, schema_version:"contacts-v1",
+phone_default_region, consent:null|{version,text,format:"plain_text"}}` и ETag.
+Без настроек: `configured:false`, revision 1. PATCH принимает частичный объект
+`{phone_default_region:null|"RU", consent:{version:"v1",text:"Текст владельца"}}`.
+Версия 1–100 символов, plain-text согласия 1–20000 символов; редакции неизменяемы.
+Регион проверяется по поддерживаемым телефонным регионам. Фиксированные поля,
+их обязательность и произвольные дополнительные поля PATCH не принимает.
+If-Match и Idempotency-Key обязательны. Replay тела возвращает исходный результат
+до сравнения revision; If-Match не входит в хеш тела, но проверяется на наличие
+и синтаксис даже при replay. Доступ — owner/admin и соответствующие scopes.
+
+Выдача контекста требует отдельной credential конкретного настроенного канала
+с `provider=website`, в `X-Chat-Channel-Secret`, и Idempotency-Key. Штатный
+`webhook_secret_hash` проверяется существующим механизмом хеширования секретов.
+Credential MAX, обычный пользовательский JWT и произвольный customer_id не
+подходят. Тело строго `{external_user_id,external_chat_id}`: sender до 255,
+chat до 200 символов, без управляющих символов. IDs берутся исключительно из
+серверной сессии посетителя Битрикса. Visitor identity имеет namespace подключения;
+одинаковые visitor IDs двух подключений не объединяются. Выдача использует общий
+resolver/лимит и DialogSession; новая сессия требует активного release, но не
+запускает AI. Refresh сам по себе не переоткрывает закрытый диалог.
+
+Ответ: `201 {context_token,expires_at,collection_id}`, `Cache-Control:no-store`.
+Bearer подписан штатным RS256/key ring, имеет отдельные `typ/purpose=buyer_chat`
+и audience `<JWT_AUDIENCE>:buyer_chat`, TTL 30 минут. Он ограничен account,
+project, channel, sender, chat, identity, customer, collection, schema revision,
+session и reopen_count. Обычная авторизация `/projects/*` такой токен не принимает.
+Nonce и expiry проверяются также в БД. Новый ключ команды выдачи обновляет
+capability и отзывает предыдущую; тот же Idempotency-Key возвращает исходную
+capability и не продлевает её срок. В idempotency receipt сохраняются привязки
+и expiry, а не подписанный bearer. Короткий срок доступа не удаляет черновик.
+
+GET формы требует `Authorization: Bearer <context_token>` и возвращает
+`{collection_id,status,next_field,revision,schema,question,actions}`, ETag и
+no-store. `schema` содержит только name (обязательно, 1–160), phone (обязательно,
+вход до 64), email (необязательно, до 254, `skip_action:"skip"`,
+`skip_label:"Пропустить"`), регион и plain-text согласие.
+`next_field` — name/phone/email/consent/null; вопрос формируется без LLM.
+Для email `actions=[{action:"skip",label:"Пропустить"}]`. Принятые значения,
+профиль, служебные ID и настройки провайдера в описание не входят. GET не
+создаёт карточки/черновики и не вызывает AI. Нужен свежий контекст после смены
+revision незавершённой формы либо поколения диалога. Смена schema revision
+увеличивает также revision незавершённого сбора, сохраняя принятые значения.
+
+Ошибки: `invalid_channel_credential`/`invalid_buyer_context` (401),
+`project_unavailable` (403), `customer_collection_not_configured`,
+`customer_collection_schema_changed`, `customer_identity_mismatch`,
+`customer_dialog_unavailable`, `customer_dialog_busy`, `customer_limit_exceeded`,
+`customer_collection_settings_revision_conflict`, `customer_consent_version_conflict`
+(409); общие PRECONDITION_REQUIRED (428), validation_error (422) и
+idempotency_conflict (409). Ошибки этого контура также имеют no-store.
+
+#### Подключение Битрикса
+
+В репозитории отсутствуют исходники фронта/BFF Битрикса и подключённый website-канал.
+Реализован Python-контракт доверенного адаптера; реальный интерфейс Битрикса не
+объявляется проверенным. Нужен заранее настроенный website Channel с отдельной
+credential; API выдачи не создаёт и не подключает каналы.
+
+BFF хранит credential только на сервере, получает sender/chat из собственной
+аутентифицированной сессии посетителя и вызывает customer-contexts. Браузер не
+передаёт в BFF project/customer/sender/chat IDs для выбора произвольной карточки.
+BFF хранит capability на сервере и проксирует GET формы с Authorization либо
+передаёт capability только в памяти доверенного фронта; исключает её из URL,
+логов и аналитики. Форму строят по `schema.fields`; юридический текст выводят как
+текст (textContent/экранирование), не как HTML. Для будущего submit сохраняют ETag
+и используют If-Match; submit появится в шаге 4. После истечения capability BFF
+повторно проверяет серверную привязку и выпускает контекст с новым ключом.
+MAX не переводится на внешнюю ссылку: вопросы/пропуск подготовлены как backend
+описание, а приём ответов и интеграция с Inbox относятся к шагам 4–5.

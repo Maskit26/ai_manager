@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from time import time
 from typing import Annotated, Any
 from uuid import UUID
@@ -18,9 +19,11 @@ from fastapi.security import (
     HTTPBearer,
     SecurityScopes,
 )
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.config import Settings, get_settings
+from ai_seller_core.dialog.settings import BUYER_CONTEXT_TTL, BuyerContext
 from ai_seller_core.persistence.access_policy import (
     Principal,
     missing_scopes,
@@ -121,8 +124,6 @@ def create_access_token(
     settings: Settings | None = None,
 ) -> str:
     settings = settings or get_settings()
-    if settings.jwt_private_key is None or settings.jwt_active_kid is None:
-        raise AccessTokenSigningUnavailable("JWT signing is not configured")
 
     issued_at = int(time())
     payload = {
@@ -135,56 +136,17 @@ def create_access_token(
         "nbf": issued_at,
         "exp": issued_at + settings.jwt_access_token_ttl_minutes * 60,
     }
-    return jwt.encode(
-        payload,
-        settings.jwt_private_key.get_secret_value(),
-        algorithm="RS256",
-        headers={"kid": settings.jwt_active_kid},
-    )
+    return _sign_token(payload, settings)
 
 
 def verify_access_token(token: str, settings: Settings | None = None) -> VerifiedAccessToken:
     settings = settings or get_settings()
-    if not token:
-        raise InvalidAccessToken("Bearer token is empty")
-
-    try:
-        header = jwt.get_unverified_header(token)
-    except jwt.PyJWTError as exc:
-        raise InvalidAccessToken("Bearer token header is invalid") from exc
-
-    key_id = header.get("kid")
-    if header.get("alg") != "RS256":
-        raise InvalidAccessToken("Bearer token must use RS256")
-    if not isinstance(key_id, str) or not key_id:
-        raise InvalidAccessToken("Bearer token has no key ID")
-
-    public_key = settings.jwt_public_keys.get(key_id)
-    if public_key is None:
-        raise InvalidAccessToken("Bearer token key ID is unknown")
-
-    try:
-        claims: dict[str, Any] = jwt.decode(
-            token,
-            public_key,
-            algorithms=["RS256"],
-            issuer=settings.jwt_issuer,
-            audience=settings.jwt_audience,
-            options={
-                "require": [
-                    "sub",
-                    "account_id",
-                    "scopes",
-                    "iat",
-                    "nbf",
-                    "exp",
-                    "iss",
-                    "aud",
-                ]
-            },
-        )
-    except jwt.PyJWTError as exc:
-        raise InvalidAccessToken("Bearer token claims or signature are invalid") from exc
+    claims = _decode_token(
+        token,
+        settings,
+        audience=settings.jwt_audience,
+        required_claims=["sub", "account_id", "scopes", "iat", "nbf", "exp", "iss", "aud"],
+    )
 
     subject = claims.get("sub")
     if not isinstance(subject, str) or not subject.strip():
@@ -312,3 +274,100 @@ async def get_current_principal(
         )
 
     return principal
+
+
+class InvalidBuyerContext(Exception):
+    pass
+
+
+def create_buyer_token(
+    context: BuyerContext, *, expires_at: datetime, settings: Settings | None = None
+) -> str:
+    settings = settings or get_settings()
+    issued_at = expires_at - BUYER_CONTEXT_TTL
+    return _sign_token(
+        {
+            **context.model_dump(),
+            "iss": settings.jwt_issuer,
+            "aud": f"{settings.jwt_audience}:buyer_chat",
+            "sub": context.identity_id,
+            "iat": int(issued_at.timestamp()),
+            "nbf": int(issued_at.timestamp()),
+            "exp": int(expires_at.timestamp()),
+        },
+        settings,
+        token_type="buyer_chat",
+    )
+
+
+def verify_buyer_token(token: str, *, settings: Settings | None = None) -> BuyerContext:
+    settings = settings or get_settings()
+    try:
+        if not token or len(token) > 16384:
+            raise InvalidBuyerContext()
+        claims = _decode_token(
+            token,
+            settings,
+            audience=f"{settings.jwt_audience}:buyer_chat",
+            required_claims=[*BuyerContext.model_fields, "sub", "iat", "nbf", "exp", "iss", "aud"],
+            token_type="buyer_chat",
+        )
+        if (
+            any(type(claims[k]) is not int for k in ("iat", "nbf", "exp"))
+            or claims["exp"] - claims["iat"] > int(BUYER_CONTEXT_TTL.total_seconds())
+            or claims["exp"] <= claims["iat"]
+            or claims["nbf"] != claims["iat"]
+            or claims["sub"] != claims["identity_id"]
+        ):
+            raise InvalidBuyerContext()
+        return BuyerContext.model_validate({k: claims[k] for k in BuyerContext.model_fields})
+    except (InvalidAccessToken, ValidationError, KeyError, TypeError, ValueError):
+        raise InvalidBuyerContext() from None
+
+
+def _sign_token(payload: dict[str, Any], settings: Settings, *, token_type: str = "JWT") -> str:
+    if settings.jwt_private_key is None or settings.jwt_active_kid is None:
+        raise AccessTokenSigningUnavailable("JWT signing is not configured")
+    return jwt.encode(
+        payload,
+        settings.jwt_private_key.get_secret_value(),
+        algorithm="RS256",
+        headers={"kid": settings.jwt_active_kid, "typ": token_type},
+    )
+
+
+def _decode_token(
+    token: str,
+    settings: Settings,
+    *,
+    audience: str,
+    required_claims: list[str],
+    token_type: str | None = None,
+) -> dict[str, Any]:
+    if not token:
+        raise InvalidAccessToken("Bearer token is empty")
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as exc:
+        raise InvalidAccessToken("Bearer token header is invalid") from exc
+    key_id = header.get("kid")
+    if header.get("alg") != "RS256":
+        raise InvalidAccessToken("Bearer token must use RS256")
+    if not isinstance(key_id, str) or not key_id:
+        raise InvalidAccessToken("Bearer token has no key ID")
+    public_key = settings.jwt_public_keys.get(key_id)
+    if public_key is None:
+        raise InvalidAccessToken("Bearer token key ID is unknown")
+    if token_type is not None and header.get("typ") != token_type:
+        raise InvalidAccessToken("Bearer token has an invalid purpose")
+    try:
+        return jwt.decode(
+            token,
+            public_key,
+            algorithms=["RS256"],
+            issuer=settings.jwt_issuer,
+            audience=audience,
+            options={"require": required_claims},
+        )
+    except jwt.PyJWTError as exc:
+        raise InvalidAccessToken("Bearer token claims or signature are invalid") from exc

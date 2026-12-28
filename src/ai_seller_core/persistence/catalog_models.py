@@ -390,6 +390,7 @@ class CustomerIdentity(Base):
     __tablename__ = "customer_identities"
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_customer_identities_project_id"),
+        UniqueConstraint("project_id", "id", "customer_id", name="uq_customer_identities_card"),
         UniqueConstraint(
             "project_id",
             "channel_type",
@@ -428,6 +429,105 @@ class CustomerIdentity(Base):
     verification_source: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class CustomerConsentVersion(Base):
+    __tablename__ = "customer_consent_versions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id"],
+            ["projects.id"],
+            ondelete="RESTRICT",
+            name="fk_customer_consent_versions_project",
+        ),
+    )
+
+    project_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    version: Mapped[str] = mapped_column(String(100), primary_key=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class CustomerContactCollection(Base):
+    __tablename__ = "customer_contact_collections"
+    __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_customer_collections_project_id"),
+        Index(
+            "uq_customer_collections_pending_identity",
+            "project_id",
+            "identity_id",
+            unique=True,
+            postgresql_where=text("status <> 'completed'"),
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "customer_id"],
+            ["customers.project_id", "customers.id"],
+            ondelete="RESTRICT",
+            name="fk_customer_collections_customer",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "identity_id", "customer_id"],
+            [
+                "customer_identities.project_id",
+                "customer_identities.id",
+                "customer_identities.customer_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_customer_collections_identity",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "session_id", "channel_id"],
+            ["dialog_sessions.project_id", "dialog_sessions.id", "dialog_sessions.channel_id"],
+            ondelete="RESTRICT",
+            name="fk_customer_collections_dialog",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "consent_version"],
+            ["customer_consent_versions.project_id", "customer_consent_versions.version"],
+            ondelete="RESTRICT",
+            name="fk_customer_collections_consent",
+        ),
+        CheckConstraint("revision >= 1", name="ck_customer_collections_revision"),
+        CheckConstraint("schema_revision >= 1", name="ck_customer_collections_schema_revision"),
+        CheckConstraint("dialog_generation >= 0", name="ck_customer_collections_generation"),
+        CheckConstraint(
+            "status IN ('pending', 'collecting', 'completed')",
+            name="ck_customer_collections_status",
+        ),
+        CheckConstraint(
+            "next_field IS NULL OR next_field IN ('name', 'phone', 'email', 'consent')",
+            name="ck_customer_collections_next_field",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(accepted_values) = 'object'",
+            name="ck_customer_collections_values_object",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    customer_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    identity_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    channel_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    dialog_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(30), nullable=False, default="contacts-v1")
+    schema_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    consent_version: Mapped[str] = mapped_column(String(100), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    next_field: Mapped[str | None] = mapped_column(String(20), default="name")
+    accepted_values: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    context_nonce: Mapped[str] = mapped_column(String(36), nullable=False)
+    context_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
 

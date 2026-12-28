@@ -57,6 +57,7 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "project.created": {"to_status"},
     "project.updated": {"changed_fields"},
     "project.dialog_settings.updated": {"revision"},
+    "project.customer_collection_settings.updated": {"revision"},
     "project.knowledge_settings.updated": {"revision"},
     "knowledge.document.deletion_requested": {"operation_id", "versions"},
     "project.restored": {"from_status", "to_status"},

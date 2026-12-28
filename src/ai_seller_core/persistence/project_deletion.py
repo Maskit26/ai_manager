@@ -320,6 +320,8 @@ async def _delete_project_rows(session: AsyncSession, project_id: str) -> None:
         "leads",
         "chat_messages",
         "dialog_variables",
+        "customer_contact_collections",
+        "customer_consent_versions",
         "dialog_sessions",
         "agent_test_sessions",
         "agent_release_runtime_projections",

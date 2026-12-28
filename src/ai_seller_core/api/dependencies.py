@@ -1,4 +1,5 @@
 import hmac
+import re
 from typing import Annotated
 
 import httpx
@@ -6,7 +7,9 @@ from fastapi import Depends, Header, HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_seller_core.api.auth import get_current_principal
+from ai_seller_core.api.auth import (
+    get_current_principal,
+)
 from ai_seller_core.core.config import Settings, get_settings
 from ai_seller_core.persistence.access_policy import (
     AccountRole,
@@ -15,6 +18,9 @@ from ai_seller_core.persistence.access_policy import (
     Principal,
 )
 from ai_seller_core.persistence.base import get_session
+from ai_seller_core.persistence.customer_service import (
+    CustomerCollectionError,
+)
 from ai_seller_core.persistence.fake_payment_provider import FakePaymentProvider
 from ai_seller_core.persistence.payment_service import (
     PaymentProvider,
@@ -162,3 +168,19 @@ PlatformAdmin = Annotated[
 ]
 
 IdempotencyKey = Annotated[str, Depends(require_idempotency_key)]
+
+
+def require_customer_context_idempotency_key(key: str | None) -> str:
+    if key is None:
+        raise CustomerCollectionError(428, "PRECONDITION_REQUIRED", "Idempotency-Key is required")
+    if not key.strip() or len(key) > 200:
+        raise CustomerCollectionError(422, "validation_error", "Invalid Idempotency-Key")
+    return key
+
+
+def parse_customer_collection_revision(value: str | None) -> int:
+    if value is None:
+        raise CustomerCollectionError(428, "PRECONDITION_REQUIRED", "If-Match is required")
+    if not re.fullmatch(r'"[1-9][0-9]{0,9}"', value):
+        raise CustomerCollectionError(422, "validation_error", "Invalid If-Match")
+    return int(value[1:-1])
