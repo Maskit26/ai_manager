@@ -33,11 +33,17 @@ from ai_seller_core.persistence.access_policy import AccountRole, Principal
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.catalog_models import CustomerContactCollection
 from ai_seller_core.persistence.customer_service import (
+    CustomerCollectionError,
     CustomerIdentityMismatch,
     CustomerLimitExceeded,
+    _collection_callback_action,
+    accept_customer_collection_answer,
     bind_session_customer,
+    customer_collection_ready,
+    prepare_customer_collection_question,
     resolve_customer_identity,
     resolve_inbound_customer,
+    submit_customer_collection,
     update_collection_settings,
 )
 from ai_seller_core.persistence.models import (
@@ -45,6 +51,7 @@ from ai_seller_core.persistence.models import (
     AccountMembership,
     Agent,
     AgentRelease,
+    AuditLog,
     Channel,
     Customer,
     CustomerIdentity,
@@ -75,12 +82,14 @@ def test_customer_identity_postgresql(monkeypatch) -> None:
             pool_size=8,
             max_overflow=0,
             connect_args={
+                "timeout": 15,
+                "command_timeout": 60,
                 "server_settings": {
                     "search_path": schema,
                     "application_name": "customer-identity-live",
                     "lock_timeout": "15000",
                     "statement_timeout": "60000",
-                }
+                },
             },
         )
         factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -489,24 +498,27 @@ def test_customer_identity_postgresql(monkeypatch) -> None:
     asyncio.run(verify())
 
 
-def test_customer_collection_postgresql() -> None:
+def test_customer_collection_postgresql(caplog) -> None:
     settings = Settings()
     assert settings.app_env == "production"
 
     async def verify() -> None:
         schema = f"customer_collection_{uuid4().hex}"
+        print(f"Isolated PostgreSQL schema: {schema}")
         engine = create_async_engine(
             settings.database_url.get_secret_value(),
             hide_parameters=True,
             pool_size=4,
             max_overflow=0,
             connect_args={
+                "timeout": 15,
+                "command_timeout": 60,
                 "server_settings": {
                     "search_path": schema,
                     "application_name": "customer-collection-live",
                     "lock_timeout": "15000",
                     "statement_timeout": "60000",
-                }
+                },
             },
         )
         factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -992,6 +1004,563 @@ def test_customer_collection_postgresql() -> None:
                     for table in ("llm_calls", "chat_messages", "background_jobs"):
                         assert await db.scalar(text(f'SELECT count(*) FROM "{table}"')) == 0
 
+                # Step 4 uses the same production HTTP services and owned DB schema.
+                form_token = foreign.json()["context_token"]
+                form_context = verify_buyer_token(form_token)
+                valid_form = {
+                    "name": "  Контакт Ω  ",
+                    "phone": "+7 (999) 123-45-67",
+                    "email": "Person@EXAMPLE.COM",
+                    "consent": {"version": "v1", "accepted": True},
+                }
+
+                async def post_form(
+                    body, *, token=form_token, revision=None, key=None, omit_header=None
+                ):
+                    if revision is None:
+                        revision = (await read(token)).json()["revision"]
+                    headers = {
+                        "Authorization": f"Bearer {token}",
+                        "If-Match": f'"{revision}"',
+                        "Idempotency-Key": key or str(uuid4()),
+                    }
+                    if omit_header:
+                        headers.pop(omit_header)
+                    return await client.post(own_path, headers=headers, json=body)
+
+                # Different commands compete for the same initial revision;
+                # exactly one may change the card, independent of idempotency keys.
+                competing_context = await issue(
+                    sender="competing",
+                    chat="competing",
+                    path=context_path.replace(project_a, project_b),
+                    secret=secret_b,
+                )
+                competing_token = competing_context.json()["context_token"]
+                competing_forms = [
+                    {**valid_form, "name": "Concurrent A"},
+                    {**valid_form, "name": "Concurrent B"},
+                ]
+                competing_results = await asyncio.gather(
+                    *[
+                        post_form(
+                            body,
+                            token=competing_token,
+                            revision=1,
+                            key=f"different-command-{index}",
+                        )
+                        for index, body in enumerate(competing_forms)
+                    ]
+                )
+                assert sorted(r.status_code for r in competing_results) == [200, 409]
+                winner = next(i for i, r in enumerate(competing_results) if r.status_code == 200)
+                loser = competing_results[1 - winner]
+                assert loser.json()["error"]["code"] == "customer_collection_revision_conflict"
+                async with factory() as db, db.begin():
+                    competing = verify_buyer_token(competing_token)
+                    saved_customer = await db.get(Customer, competing.customer_id)
+                    assert saved_customer.profile["name"] == competing_forms[winner]["name"]
+                    assert saved_customer.revision == 2
+                    assert saved_customer.active_collection_id == competing.collection_id
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(AuditLog)
+                            .where(
+                                AuditLog.action == "customer.collection.completed",
+                                AuditLog.entity_id == competing.customer_id,
+                            )
+                        )
+                        == 1
+                    )
+
+                initial_revision = (await read(form_token)).json()["revision"]
+                invalid_fields = [
+                    ("name", ""),
+                    ("name", "   "),
+                    ("name", "имя\n"),
+                    ("name", "x" * 161),
+                    ("name", "имя\u202e"),
+                    ("phone", ""),
+                    ("phone", "7999letters"),
+                    ("phone", "+7123"),
+                    ("phone", "+999123456789"),
+                    ("phone", "+" + "7" * 16),
+                    ("phone", "9991234567"),
+                    ("phone", "+7\t9991234567"),
+                    ("email", "without-at"),
+                    ("email", "@example.com"),
+                    ("email", "local@"),
+                    ("email", "local@localhost"),
+                    ("email", "local@example..com"),
+                ]
+                for field, value in invalid_fields:
+                    invalid = {**valid_form, field: value}
+                    result = await post_form(invalid, revision=initial_revision)
+                    assert result.status_code == 422, (field, result.text)
+                    assert result.json()["error"]["details"][0]["field"].endswith(field)
+                    assert valid_form["phone"] not in result.text
+                    assert valid_form["email"] not in result.text
+                for extra in (
+                    {"completion": True},
+                    {"verification_status": "verified"},
+                    {"customer_id": context.customer_id},
+                    {"project_id": project_a},
+                ):
+                    assert (await post_form({**valid_form, **extra})).status_code == 422
+                assert (
+                    await post_form(
+                        {**valid_form, "consent": {"version": "v1", "accepted": "true"}}
+                    )
+                ).status_code == 422
+                missing_consent = {k: v for k, v in valid_form.items() if k != "consent"}
+                assert (await post_form(missing_consent)).status_code == 422
+                assert (
+                    await post_form(
+                        {**valid_form, "consent": {"version": "wrong", "accepted": True}}
+                    )
+                ).status_code == 409
+                assert (
+                    await post_form(valid_form, token=owner_token, revision=1)
+                ).status_code == 401
+
+                # Empty/omitted-by-value email is valid on the website, but refusal
+                # keeps only a draft. No contact readiness or verification is invented.
+                for email in (None, "", "  ", "Person@EXAMPLE.COM"):
+                    declined = {
+                        **valid_form,
+                        "email": email,
+                        "consent": {"version": "v1", "accepted": False},
+                    }
+                    result = await post_form(declined)
+                    assert result.status_code == 200 and result.json()["next_field"] == "consent"
+                    assert result.json()["status"] == "collecting"
+                async with factory() as db, db.begin():
+                    customer = await db.get(Customer, form_context.customer_id)
+                    draft = await db.get(CustomerContactCollection, form_context.collection_id)
+                    assert customer.profile == {} and customer.active_collection_id is None
+                    assert draft.consent_accepted_at is None and draft.consent_action_ref is None
+                    assert draft.accepted_values["email"] == "Person@example.com"
+                    assert not await customer_collection_ready(
+                        db,
+                        project_id=project_b,
+                        customer_id=customer.id,
+                        identity_id=form_context.identity_id,
+                    )
+                    customer.profile = {"phone": "+12025550123", "legacy": "preserved"}
+                    identity = await db.get(CustomerIdentity, form_context.identity_id)
+                    identity.verification_status = "verified"
+                    identity.contact_value = "+12025550123"
+                    identity.verified_at = datetime.now(UTC)
+                    identity.verification_source = "previous-proof"
+                current_revision = (await read(form_token)).json()["revision"]
+                with pytest.raises(RuntimeError, match="rollback-form"):
+                    async with factory() as db, db.begin():
+                        await submit_customer_collection(
+                            db,
+                            context=form_context,
+                            expected_revision=current_revision,
+                            idempotency_key="rolled-back",
+                            values={k: valid_form[k] for k in ("name", "phone", "email")},
+                            consent_version="v1",
+                            accepted=True,
+                        )
+                        raise RuntimeError("rollback-form")
+                async with factory() as db, db.begin():
+                    customer = await db.get(Customer, form_context.customer_id)
+                    draft = await db.get(CustomerContactCollection, form_context.collection_id)
+                    assert customer.active_collection_id is None and customer.revision == 1
+                    assert customer.profile == {"phone": "+12025550123", "legacy": "preserved"}
+                    assert draft.status == "collecting" and draft.consent_accepted_at is None
+
+                async with factory() as db, db.begin():
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_b,
+                        channel_id="site",
+                        customer_id=f"website:{form_context.identity_id}",
+                        external_chat_id="chat",
+                        worker_id="late-form",
+                        lease_seconds=60,
+                    )
+                    await close_session(db, lease=opened.lease, reason="manual", closed_by="test")
+                submissions = await asyncio.gather(
+                    *[
+                        post_form(valid_form, revision=current_revision, key="complete-once")
+                        for _ in range(2)
+                    ]
+                )
+                assert all(r.status_code == 200 for r in submissions), [r.text for r in submissions]
+                receipt = submissions[0].json()
+                async with factory() as db, db.begin():
+                    assert (await db.get(DialogSession, form_context.session_id)).state == "closed"
+                assert receipt == submissions[1].json()
+                assert receipt["status"] == "completed" and receipt["next_field"] is None
+                assert (
+                    await post_form(valid_form, revision=current_revision, key="complete-once")
+                ).json() == receipt
+                assert (
+                    await post_form(
+                        {**valid_form, "name": "other"},
+                        revision=current_revision,
+                        key="complete-once",
+                    )
+                ).status_code == 409
+                assert (
+                    await post_form(valid_form, key="complete-once", omit_header="If-Match")
+                ).status_code == 428
+                assert (
+                    await post_form(valid_form, key="complete-once", omit_header="Idempotency-Key")
+                ).status_code == 428
+                assert (
+                    await post_form(valid_form, revision=current_revision, key="stale-form")
+                ).json()["error"]["code"] == "customer_collection_revision_conflict"
+                assert (await post_form(valid_form)).json() == receipt
+                assert (await post_form({**valid_form, "name": "other"})).status_code == 409
+                for private_value in ("Контакт Ω", "+79991234567", "Person@example.com"):
+                    assert private_value not in submissions[0].text
+                    assert private_value not in caplog.text
+                async with factory() as db, db.begin():
+                    customer = await db.get(Customer, form_context.customer_id)
+                    record = await db.get(CustomerContactCollection, form_context.collection_id)
+                    identity = await db.get(CustomerIdentity, form_context.identity_id)
+                    assert customer.profile == {
+                        "name": "Контакт Ω",
+                        "phone": "+79991234567",
+                        "email": "Person@example.com",
+                        "legacy": "preserved",
+                    }
+                    assert customer.active_collection_id == record.id and customer.revision == 2
+                    assert (
+                        customer.consent_status == "accepted" and customer.consent_version == "v1"
+                    )
+                    assert record.accepted_values == {} and record.consent_action_ref.startswith(
+                        "website:"
+                    )
+                    assert (
+                        record.completed_at is not None and record.consent_accepted_at is not None
+                    )
+                    assert (
+                        identity.verification_status == "unverified"
+                        and identity.verified_at is None
+                    )
+                    assert identity.contact_value is None and identity.verification_source is None
+                    assert await customer_collection_ready(
+                        db, project_id=project_b, customer_id=customer.id, identity_id=identity.id
+                    )
+                    assert not await customer_collection_ready(
+                        db,
+                        project_id=project_b,
+                        customer_id=customer.id,
+                        identity_id=context.identity_id,
+                    )
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(AuditLog)
+                            .where(
+                                AuditLog.action == "customer.collection.completed",
+                                AuditLog.entity_id == customer.id,
+                            )
+                        )
+                        == 1
+                    )
+                with pytest.raises(DBAPIError):
+                    async with factory() as db, db.begin():
+                        record = await db.get(CustomerContactCollection, form_context.collection_id)
+                        record.consent_action_ref = "forged"
+                        await db.flush()
+                # A rollback cannot silently erase accepted consent evidence.
+                with pytest.raises(DBAPIError):
+                    await migrate("20270116_customer_collection", downgrade=True)
+
+                # Reopening/refresh retains card readiness and the accepted edition.
+                async with factory() as db, db.begin():
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_b,
+                        channel_id="site",
+                        customer_id=f"website:{form_context.identity_id}",
+                        external_chat_id="chat",
+                        worker_id="completed-form",
+                        lease_seconds=60,
+                    )
+                    await close_session(db, lease=opened.lease, reason="manual", closed_by="test")
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_b,
+                        channel_id="site",
+                        customer_id=f"website:{form_context.identity_id}",
+                        external_chat_id="chat",
+                        worker_id="completed-form",
+                        lease_seconds=60,
+                    )
+                    await release_session_lease(db, lease=opened.lease)
+                    project = await db.get(Project, project_b)
+                    await update_collection_settings(
+                        db,
+                        project=project,
+                        actor_id=owner.id,
+                        expected_revision=2,
+                        patch=CollectionSettingsPatch.model_validate(
+                            {
+                                "phone_default_region": "RU",
+                                "consent": {"version": "v2", "text": "Новая редакция согласия"},
+                            }
+                        ),
+                    )
+                refreshed = await issue(
+                    path=context_path.replace(project_a, project_b), secret=secret_b
+                )
+                ready_form = await read(refreshed.json()["context_token"])
+                assert ready_form.json()["status"] == "completed"
+                assert ready_form.json()["schema"]["consent"]["version"] == "v1"
+                national = await issue(
+                    sender="national",
+                    chat="national",
+                    path=context_path.replace(project_a, project_b),
+                    secret=secret_b,
+                )
+                national_token = national.json()["context_token"]
+                national_form = {
+                    **valid_form,
+                    "phone": "8 (999) 123-45-67",
+                    "email": "User@пример.рф",
+                    "consent": {"version": "v2", "accepted": True},
+                }
+                assert (await post_form(national_form, token=national_token)).status_code == 200
+                async with factory() as db, db.begin():
+                    national_ctx = verify_buyer_token(national_token)
+                    national_customer = await db.get(Customer, national_ctx.customer_id)
+                    assert national_customer.profile["phone"] == "+79991234567"
+                    assert national_customer.profile["email"] == "User@пример.рф"
+                with pytest.raises(DBAPIError):
+                    async with factory() as db, db.begin():
+                        another = await db.get(Customer, national_ctx.customer_id)
+                        another.active_collection_id = form_context.collection_id
+                        await db.flush()
+
+                # Trusted messenger answers are persisted events, bound to a durable
+                # question/field/revision, not arbitrary text or browser flags.
+                async with factory() as db, db.begin():
+                    db.add(Channel(project_id=project_b, channel_id="max-form", provider="max"))
+                    max_settings = deepcopy(DEFAULT_DIALOG_SETTINGS)
+                    max_settings["schedule"]["enabled"] = False
+                    max_settings["inbound_buffer"]["enabled"] = False
+                    db.add(
+                        ProjectDialogSettings(
+                            project_id=project_b, revision=1, settings=max_settings
+                        )
+                    )
+                async with factory() as db, db.begin():
+                    chat_customer = await resolve_inbound_customer(
+                        db,
+                        project_id=project_b,
+                        channel_id="max-form",
+                        external_customer_id="max:710",
+                        external_chat_id="max:dialog:710",
+                    )
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_b,
+                        channel_id="max-form",
+                        customer_id="max:710",
+                        external_chat_id="max:dialog:710",
+                        worker_id="contact-test",
+                        lease_seconds=60,
+                    )
+                    dialog = await db.get(DialogSession, opened.session_id)
+                    bind_session_customer(
+                        dialog, customer=chat_customer, external_customer_id="max:710"
+                    )
+                    chat_session_id, chat_customer_id = dialog.id, chat_customer.id
+                    await release_session_lease(db, lease=opened.lease)
+
+                async def question():
+                    async with factory() as db, db.begin():
+                        q = await prepare_customer_collection_question(
+                            db, project_id=project_b, session_id=chat_session_id
+                        )
+                        if q is None:
+                            return None
+                        assert (
+                            await prepare_customer_collection_question(
+                                db, project_id=project_b, session_id=chat_session_id
+                            )
+                        ).id == q.id
+                        return q.id, dict(q.content)
+
+                async def chat_event(value, *, callback=False, sender="max:710"):
+                    provider_event_id = str(uuid4())
+                    async with factory() as db, db.begin():
+                        await ingest_channel_event(
+                            db,
+                            project_id=project_b,
+                            channel_id="max-form",
+                            provider_event_id=provider_event_id,
+                            event_type="callback" if callback else "message",
+                            normalized_event={
+                                "customer_id": sender,
+                                "external_chat_id": "max:dialog:710",
+                                "external_message_id": provider_event_id,
+                                "text": value,
+                                "update_type": "message_callback"
+                                if callback
+                                else "message_created",
+                            },
+                            correlation_id=str(uuid4()),
+                        )
+                        return await db.scalar(
+                            select(InboxEvent.id).where(
+                                InboxEvent.provider_event_id == provider_event_id
+                            )
+                        )
+
+                async def answer(q, value, *, callback=False, event_id=None, sender="max:710"):
+                    event_id = event_id or await chat_event(value, callback=callback, sender=sender)
+                    async with factory() as db, db.begin():
+                        result = await accept_customer_collection_answer(
+                            db, inbox_event_id=event_id, question_id=q[0]
+                        )
+                    return event_id, result
+
+                q = await question()
+                _, bad = await answer(q, "  ")
+                assert bad["error"]["field"] == "name" and bad["next_field"] == "name"
+                first_event, named = await answer(q, "Покупатель в чате")
+                assert named["next_field"] == "phone"
+                assert (await answer(q, "ignored", event_id=first_event))[1] == named
+                async with factory() as db, db.begin():
+                    record = await db.get(CustomerContactCollection, named["collection_id"])
+                    old_draft_revision = record.revision
+                    old_schema_revision = record.schema_revision
+                    project = await db.get(Project, project_b)
+                    await update_collection_settings(
+                        db,
+                        project=project,
+                        actor_id=owner.id,
+                        expected_revision=3,
+                        patch=CollectionSettingsPatch.model_validate(
+                            {
+                                "consent": {"version": "v3", "text": "Следующая редакция согласия"},
+                            }
+                        ),
+                    )
+                assert (await answer(q, "ignored", event_id=first_event))[1] == named
+                async with factory() as db, db.begin():
+                    record = await db.get(CustomerContactCollection, named["collection_id"])
+                    assert record.revision == old_draft_revision
+                    assert record.schema_revision == old_schema_revision
+                with pytest.raises(CustomerCollectionError):
+                    await answer(q, "Другая доставка старого ответа")
+                q_phone = await question()
+                with pytest.raises(CustomerCollectionError):
+                    await answer(q_phone, "+79991234567", sender="max:711")
+                _, bad = await answer(q_phone, "call-me")
+                assert bad["error"]["field"] == "phone"
+                # A pause/reopen changes generation, retaining the already accepted name.
+                async with factory() as db, db.begin():
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_b,
+                        channel_id="max-form",
+                        customer_id="max:710",
+                        external_chat_id="max:dialog:710",
+                        worker_id="contact-test",
+                        lease_seconds=60,
+                    )
+                    await close_session(db, lease=opened.lease, reason="manual", closed_by="test")
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_b,
+                        channel_id="max-form",
+                        customer_id="max:710",
+                        external_chat_id="max:dialog:710",
+                        worker_id="contact-test",
+                        lease_seconds=60,
+                    )
+                    await release_session_lease(db, lease=opened.lease)
+                with pytest.raises(CustomerCollectionError):
+                    await answer(q_phone, "+79991234567")
+                q_phone = await question()
+                _, phoned = await answer(q_phone, "8 (999) 123-45-67")
+                assert phoned["next_field"] == "email"
+                q_email = await question()
+                for value in ("", "skip", "почта-без-домена"):
+                    assert (await answer(q_email, value))[1]["error"]["field"] == "email"
+                assert (await answer(q_email, "skip", callback=True))[1]["error"][
+                    "field"
+                ] == "email"
+                _, skipped = await answer(q_email, q_email[1]["actions"]["skip"], callback=True)
+                assert skipped["next_field"] == "consent"
+                q_consent = await question()
+                assert (await answer(q_consent, "да"))[1]["error"]["field"] == "consent"
+                assert (await answer(q_consent, "accept", callback=True))[1]["error"][
+                    "field"
+                ] == "consent"
+                _, declined = await answer(
+                    q_consent, q_consent[1]["actions"]["decline"], callback=True
+                )
+                assert declined["next_field"] == "consent" and declined["status"] == "collecting"
+                async with factory() as db, db.begin():
+                    record = await db.get(CustomerContactCollection, declined["collection_id"])
+                    assert record.accepted_values == {
+                        "name": "Покупатель в чате",
+                        "phone": "+79991234567",
+                        "email": None,
+                    }
+                    assert (await db.get(Customer, chat_customer_id)).profile == {}
+                accepted_event = await chat_event(q_consent[1]["actions"]["accept"], callback=True)
+                complete_answers = await asyncio.gather(
+                    *[answer(q_consent, "ignored", event_id=accepted_event) for _ in range(2)]
+                )
+                assert complete_answers[0][1] == complete_answers[1][1]
+                assert complete_answers[0][1]["status"] == "completed"
+                assert await question() is None
+                async with factory() as db, db.begin():
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_b,
+                        channel_id="max-form",
+                        customer_id="max:710",
+                        external_chat_id="max:group:710",
+                        worker_id="contact-test",
+                        lease_seconds=60,
+                    )
+                    group_dialog = await db.get(DialogSession, opened.session_id)
+                    own_customer = await db.get(Customer, chat_customer_id)
+                    bind_session_customer(
+                        group_dialog, customer=own_customer, external_customer_id="max:710"
+                    )
+                    group_session_id = group_dialog.id
+                    await release_session_lease(db, lease=opened.lease)
+                with pytest.raises(CustomerCollectionError) as private_chat:
+                    async with factory() as db, db.begin():
+                        await prepare_customer_collection_question(
+                            db,
+                            project_id=project_b,
+                            session_id=group_session_id,
+                        )
+                assert private_chat.value.code == "customer_collection_private_chat_required"
+                async with factory() as db, db.begin():
+                    customer = await db.get(Customer, chat_customer_id)
+                    record = await db.get(CustomerContactCollection, customer.active_collection_id)
+                    assert customer.profile == {
+                        "name": "Покупатель в чате",
+                        "phone": "+79991234567",
+                        "email": None,
+                    }
+                    assert (
+                        record.accepted_values == {}
+                        and record.consent_action_ref == f"inbox:{accepted_event}"
+                    )
+                    assert (await db.get(DialogSession, chat_session_id)).variables == {}
+                    assert await db.scalar(text("SELECT count(*) FROM llm_calls")) == 0
+                assert (
+                    "Покупатель в чате" not in caplog.text
+                    and "Person@example.com" not in caplog.text
+                )
+
             # Exercise the production erasure order only on our owned project.
             # Retention/scheduling are outside this FK-order check.
             async with factory() as db, db.begin():
@@ -1030,3 +1599,23 @@ def test_customer_collection_postgresql() -> None:
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("a" * 32, "skip"),
+        ("b" * 32, "accept"),
+        ("c" * 32, "decline"),
+        ("skip", None),
+        ("accept", None),
+        ("да", None),
+        ("Пропустить", None),
+        ("\ud800", None),
+        (None, None),
+        ({"accepted": True}, None),
+    ],
+)
+def test_customer_collection_callback_actions(value, expected):
+    actions = {"skip": "a" * 32, "accept": "b" * 32, "decline": "c" * 32}
+    assert _collection_callback_action(value, actions) == expected

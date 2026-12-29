@@ -1301,3 +1301,25 @@ class CollectionRead(BaseModel):
     form: FormRead = Field(alias="schema")
     question: str | None
     actions: list[CollectionActionRead]
+
+
+class CustomerCollectionConsent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: str = Field(min_length=1, max_length=100)
+    accepted: bool
+
+
+class CustomerCollectionSubmit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str = Field(max_length=1024)
+    phone: str = Field(max_length=64)
+    email: str | None = Field(max_length=254)
+    consent: CustomerCollectionConsent
+
+
+class CustomerCollectionReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    collection_id: str
+    status: Literal["pending", "collecting", "completed"]
+    next_field: Literal["name", "phone", "email", "consent"] | None
+    revision: int = Field(ge=1)

@@ -414,7 +414,11 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     async def handle_customer_collection_error(request, exc):
         return _error_response(
-            request, status_code=exc.status_code, code=exc.code, message=str(exc),
+            request,
+            status_code=exc.status_code,
+            code=exc.code,
+            message=str(exc),
+            details=[{"field": exc.field, "reason": str(exc)}] if exc.field else None,
             headers={"Cache-Control": "no-store"},
         )
 

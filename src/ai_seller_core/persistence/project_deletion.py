@@ -331,6 +331,10 @@ async def _delete_project_rows(session: AsyncSession, project_id: str) -> None:
     # This transaction-local flag is honored only by the immutable-event trigger
     # for explicit project erasure. Regular application writes remain append-only.
     await session.execute(text("SET LOCAL app.project_purge_allowed = 'true'"))
+    await session.execute(
+        text("UPDATE customers SET active_collection_id = NULL WHERE project_id = :project_id"),
+        params,
+    )
     for table in delete_tables:
         await session.execute(
             text(f'DELETE FROM "{table}" WHERE project_id = :project_id'),

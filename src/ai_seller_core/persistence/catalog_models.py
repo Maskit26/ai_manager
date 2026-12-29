@@ -368,6 +368,18 @@ class Customer(Base):
             ondelete="RESTRICT",
         ),
         Index("ix_customers_project", "project_id"),
+        CheckConstraint("revision >= 1", name="ck_customers_revision"),
+        ForeignKeyConstraint(
+            ["project_id", "active_collection_id", "id"],
+            [
+                "customer_contact_collections.project_id",
+                "customer_contact_collections.id",
+                "customer_contact_collections.customer_id",
+            ],
+            name="fk_customers_active_collection",
+            ondelete="RESTRICT",
+            use_alter=True,
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
@@ -375,6 +387,8 @@ class Customer(Base):
     profile: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
     consent_status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending")
     consent_version: Mapped[str | None] = mapped_column(String(100))
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    active_collection_id: Mapped[str | None] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -455,6 +469,17 @@ class CustomerContactCollection(Base):
     __tablename__ = "customer_contact_collections"
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_customer_collections_project_id"),
+        UniqueConstraint("project_id", "id", "customer_id", name="uq_customer_collections_card"),
+        UniqueConstraint(
+            "project_id", "consent_action_ref", name="uq_customer_collections_consent_action"
+        ),
+        Index(
+            "uq_customer_collections_pending_card",
+            "project_id",
+            "customer_id",
+            unique=True,
+            postgresql_where=text("status <> 'completed'"),
+        ),
         Index(
             "uq_customer_collections_pending_identity",
             "project_id",
@@ -505,6 +530,15 @@ class CustomerContactCollection(Base):
             "jsonb_typeof(accepted_values) = 'object'",
             name="ck_customer_collections_values_object",
         ),
+        CheckConstraint(
+            "(status = 'completed' AND next_field IS NULL "
+            "AND accepted_values = '{}'::jsonb AND completed_at IS NOT NULL "
+            "AND consent_accepted_at IS NOT NULL AND consent_action_ref IS NOT NULL) "
+            "OR (status <> 'completed' AND next_field IS NOT NULL "
+            "AND completed_at IS NULL AND consent_accepted_at IS NULL "
+            "AND consent_action_ref IS NULL)",
+            name="ck_customer_collections_completion_proof",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
@@ -517,6 +551,10 @@ class CustomerContactCollection(Base):
     schema_version: Mapped[str] = mapped_column(String(30), nullable=False, default="contacts-v1")
     schema_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     consent_version: Mapped[str] = mapped_column(String(100), nullable=False)
+    phone_default_region: Mapped[str | None] = mapped_column(String(2))
+    consent_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    consent_action_ref: Mapped[str | None] = mapped_column(String(200))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     next_field: Mapped[str | None] = mapped_column(String(20), default="name")
     accepted_values: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)

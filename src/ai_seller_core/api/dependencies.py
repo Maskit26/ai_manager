@@ -8,9 +8,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.api.auth import (
+    InvalidBuyerContext,
     get_current_principal,
+    verify_buyer_token,
 )
 from ai_seller_core.core.config import Settings, get_settings
+from ai_seller_core.dialog.settings import BuyerContext
 from ai_seller_core.persistence.access_policy import (
     AccountRole,
     AuthorizationError,
@@ -184,3 +187,22 @@ def parse_customer_collection_revision(value: str | None) -> int:
     if not re.fullmatch(r'"[1-9][0-9]{0,9}"', value):
         raise CustomerCollectionError(422, "validation_error", "Invalid If-Match")
     return int(value[1:-1])
+
+
+_buyer_bearer = HTTPBearer(auto_error=False, scheme_name="BuyerChat")
+
+
+def get_buyer_context(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_buyer_bearer)],
+) -> BuyerContext:
+    if credentials is None or credentials.scheme.casefold() != "bearer":
+        raise CustomerCollectionError(401, "invalid_buyer_context", "Buyer context is required")
+    try:
+        return verify_buyer_token(credentials.credentials)
+    except InvalidBuyerContext:
+        raise CustomerCollectionError(
+            401, "invalid_buyer_context", "Invalid buyer context"
+        ) from None
+
+
+BuyerPrincipal = Annotated[BuyerContext, Depends(get_buyer_context)]

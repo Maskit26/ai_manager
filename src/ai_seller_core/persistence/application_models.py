@@ -58,6 +58,7 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "project.updated": {"changed_fields"},
     "project.dialog_settings.updated": {"revision"},
     "project.customer_collection_settings.updated": {"revision"},
+    "customer.collection.completed": {"collection_id", "revision", "source"},
     "project.knowledge_settings.updated": {"revision"},
     "knowledge.document.deletion_requested": {"operation_id", "versions"},
     "project.restored": {"from_status", "to_status"},
@@ -241,9 +242,7 @@ class Escalation(Base):
     assignee_membership_id: Mapped[str | None] = mapped_column(String(36))
     sla_deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
-    offer_count: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default="0"
-    )
+    offer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     offer_generation: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )

@@ -6,24 +6,24 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import APIRouter, Header, HTTPException, Query, Response, status
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from ai_seller_core.api.auth import (
-    InvalidBuyerContext,
-    verify_buyer_token,
-)
 from ai_seller_core.api.dependencies import (
+    BuyerPrincipal,
     DatabaseSession,
     DialogReader,
     DialogWriter,
     IdempotencyKey,
+    parse_customer_collection_revision,
+    require_customer_context_idempotency_key,
 )
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
     CollectionRead,
+    CustomerCollectionReceipt,
+    CustomerCollectionSubmit,
     DialogEscalationFinishResponse,
     DialogIngressAccepted,
     DialogIngressRequest,
@@ -54,8 +54,8 @@ from ai_seller_core.persistence.authorization_service import (
     require_project_belongs_to_account,
 )
 from ai_seller_core.persistence.customer_service import (
-    CustomerCollectionError,
     load_buyer_collection,
+    submit_customer_collection,
 )
 from ai_seller_core.persistence.escalation_service import ESCALATION_CLOSING_TEXT
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
@@ -969,23 +969,12 @@ async def submit_system_note(
     return DialogWriteAccepted.model_validate(response_data)
 
 
-_buyer_bearer = HTTPBearer(auto_error=False, scheme_name="BuyerChat")
-
-
 @router.get("/chat/customer-collection", response_model=CollectionRead)
 async def get_customer_collection(
     response: Response,
     session: DatabaseSession,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_buyer_bearer)],
+    context: BuyerPrincipal,
 ) -> dict[str, object]:
-    if credentials is None or credentials.scheme.casefold() != "bearer":
-        raise CustomerCollectionError(401, "invalid_buyer_context", "Buyer context is required")
-    try:
-        context = verify_buyer_token(credentials.credentials)
-    except InvalidBuyerContext:
-        raise CustomerCollectionError(
-            401, "invalid_buyer_context", "Invalid buyer context"
-        ) from None
     async with session.begin():
         record, settings = await load_buyer_collection(session, context)
         result = {
@@ -996,8 +985,42 @@ async def get_customer_collection(
             "schema": form_description(settings),
             "question": QUESTIONS.get(record.next_field),
             "actions": (
-                [{"action": "skip", "label": "Пропустить"}] if record.next_field == "email" else []
+                [
+                    {
+                        "action": "skip",
+                        "label": "\u041f\u0440\u043e\u043f\u0443\u0441\u0442\u0438\u0442\u044c",
+                    }
+                ]
+                if record.next_field == "email"
+                else []
             ),
         }
     response.headers.update({"ETag": f'"{record.revision}"', "Cache-Control": "no-store"})
     return result
+
+
+@router.post("/chat/customer-collection", response_model=CustomerCollectionReceipt)
+async def post_customer_collection(
+    body: CustomerCollectionSubmit,
+    response: Response,
+    session: DatabaseSession,
+    context: BuyerPrincipal,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, object]:
+    async with session.begin():
+        # Authentication and tenant binding precede header/idempotency checks.
+        await load_buyer_collection(session, context, for_update=True)
+        expected = parse_customer_collection_revision(if_match)
+        idempotency_key = require_customer_context_idempotency_key(key)
+        receipt = await submit_customer_collection(
+            session,
+            context=context,
+            expected_revision=expected,
+            idempotency_key=idempotency_key,
+            values={"name": body.name, "phone": body.phone, "email": body.email},
+            consent_version=body.consent.version,
+            accepted=body.consent.accepted,
+        )
+    response.headers.update({"ETag": f'"{receipt["revision"]}"', "Cache-Control": "no-store"})
+    return receipt

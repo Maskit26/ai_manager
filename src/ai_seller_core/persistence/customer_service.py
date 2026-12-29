@@ -1,16 +1,24 @@
 """Resolve project-scoped channel identities without matching personal data."""
 
+import hmac
+import re
+import unicodedata
 from datetime import UTC, datetime
+from functools import wraps
 from hashlib import sha256
 from uuid import uuid4
 
+import phonenumbers
+from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.core.webhook_secrets import verify_webhook_secret
 from ai_seller_core.dialog.session_service import open_or_resume_session
 from ai_seller_core.dialog.settings import (
     BUYER_CONTEXT_TTL,
+    QUESTIONS,
     BuyerContext,
     CollectionSettingsPatch,
     StoredCollectionSettings,
@@ -20,13 +28,16 @@ from ai_seller_core.persistence.catalog_models import (
     CustomerContactCollection,
 )
 from ai_seller_core.persistence.entitlements_service import customer_capacity_limit
+from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import (
     Account,
     AuditLog,
     Channel,
+    ChatMessage,
     Customer,
     CustomerIdentity,
     DialogSession,
+    InboxEvent,
     Project,
 )
 from ai_seller_core.persistence.session_lease import release_session_lease
@@ -187,10 +198,13 @@ def bind_session_customer(
 
 
 class CustomerCollectionError(Exception):
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self, status_code: int, code: str, message: str, *, field: str | None = None
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.field = field
 
 
 async def collection_settings(db: AsyncSession, project: Project) -> StoredCollectionSettings:
@@ -396,6 +410,7 @@ async def issue_collection_context(
             dialog_generation=dialog.reopen_count,
             schema_revision=settings.revision,
             consent_version=settings.consent_version,
+            phone_default_region=settings.phone_default_region,
             context_nonce=str(uuid4()),
             context_expires_at=expires_at,
         )
@@ -411,6 +426,7 @@ async def issue_collection_context(
             record.schema_version = settings.schema_version
             record.schema_revision = settings.revision
             record.consent_version = settings.consent_version
+            record.phone_default_region = settings.phone_default_region
         record.context_nonce = str(uuid4())
         record.context_expires_at = expires_at
     await db.flush()
@@ -435,9 +451,37 @@ async def issue_collection_context(
 async def load_buyer_collection(
     db: AsyncSession,
     context: BuyerContext,
+    *,
+    for_update: bool = False,
 ) -> tuple[CustomerContactCollection, StoredCollectionSettings]:
     _require_transaction(db)
-    project = await db.get(Project, context.project_id)
+    if for_update:
+        project = await db.scalar(
+            select(Project)
+            .where(Project.id == context.project_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        await db.scalar(
+            select(DialogSession)
+            .where(
+                DialogSession.id == context.session_id,
+                DialogSession.project_id == context.project_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        await db.scalar(
+            select(CustomerContactCollection)
+            .where(
+                CustomerContactCollection.id == context.collection_id,
+                CustomerContactCollection.project_id == context.project_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    else:
+        project = await db.get(Project, context.project_id)
     await _available_project(db, project)
     record = await db.get(CustomerContactCollection, context.collection_id)
     identity = await db.get(CustomerIdentity, context.identity_id)
@@ -492,6 +536,584 @@ async def load_buyer_collection(
                 "revision": record.schema_revision,
                 "consent_version": consent.version,
                 "consent_text": consent.text,
+                "phone_default_region": record.phone_default_region,
             }
         )
     return record, settings
+
+
+def _contact_error(field: str, message: str) -> CustomerCollectionError:
+    return CustomerCollectionError(422, "validation_error", message, field=field)
+
+
+def normalize_customer_name(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 1024:
+        raise _contact_error("name", "Укажите имя длиной от 1 до 160 символов.")
+    if any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in value):
+        raise _contact_error("name", "Имя не должно содержать управляющие символы.")
+    normalized = value.strip()
+    if not 1 <= len(normalized) <= 160:
+        raise _contact_error("name", "Укажите имя длиной от 1 до 160 символов.")
+    return normalized
+
+
+def normalize_customer_phone(value: object, region: str | None) -> str:
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 64
+        or re.fullmatch(r"[+0-9 ()-]+", value) is None
+    ):
+        raise _contact_error(
+            "phone", "Укажите корректный номер: цифры, начальный +, пробелы, скобки и дефис."
+        )
+    value = value.strip()
+    if re.fullmatch(r"\+?[0-9 ()-]+", value) is None or (
+        not value.startswith("+") and region is None
+    ):
+        raise _contact_error("phone", "Укажите номер с кодом страны или настроенным регионом.")
+    try:
+        number = phonenumbers.parse(value, region)
+        if not phonenumbers.is_valid_number(number):
+            raise ValueError()
+        return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
+    except (phonenumbers.NumberParseException, ValueError):
+        raise _contact_error(
+            "phone", "Укажите действительный номер телефона с кодом страны."
+        ) from None
+
+
+def normalize_customer_email(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 254:
+        raise _contact_error("email", "Укажите корректный email длиной не более 254 символов.")
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return validate_email(value, check_deliverability=False).normalized
+    except EmailNotValidError:
+        raise _contact_error(
+            "email", "Укажите email целиком: имя@домен с доменной зоной."
+        ) from None
+
+
+def _collection_callback_action(value: object, actions: dict[str, str]) -> str | None:
+    # Callback nonces are ASCII UUID hex, while arbitrary input may be Unicode.
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    for action, token in actions.items():
+        if isinstance(token, str) and token.isascii() and hmac.compare_digest(value, token):
+            return action
+    return None
+
+
+def _contact_values(values: dict[str, object], region: str | None) -> dict[str, object]:
+    return {
+        "name": normalize_customer_name(values.get("name")),
+        "phone": normalize_customer_phone(values.get("phone"), region),
+        "email": normalize_customer_email(values.get("email")),
+    }
+
+
+def collection_receipt(record: CustomerContactCollection) -> dict[str, object]:
+    return {
+        "collection_id": record.id,
+        "status": record.status,
+        "next_field": record.next_field,
+        "revision": record.revision,
+    }
+
+
+def _collection_scope(record: CustomerContactCollection, actor: str) -> str:
+    binding = f"{record.project_id}:{record.customer_id}:{record.identity_id}:{record.channel_id}"
+    return f"customer:{actor}:{sha256(binding.encode()).hexdigest()}"
+
+
+def _collection_revision(record: CustomerContactCollection, expected: int) -> None:
+    if expected != record.revision:
+        raise CustomerCollectionError(
+            409, "customer_collection_revision_conflict", "Collection revision is stale"
+        )
+
+
+async def _flush_contact_collection(db: AsyncSession) -> None:
+    try:
+        await db.flush()
+    except SQLAlchemyError:
+        # Never pass SQL parameters / driver row details with contact values to logs.
+        raise CustomerCollectionError(
+            500, "customer_collection_storage_error", "Unable to save the contact form"
+        ) from None
+
+
+async def _complete_contact_collection(
+    db: AsyncSession,
+    record: CustomerContactCollection,
+    values: dict[str, object],
+    *,
+    action_ref: str,
+    source: str,
+) -> None:
+    customer = await db.scalar(
+        select(Customer)
+        .where(Customer.project_id == record.project_id, Customer.id == record.customer_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if customer is None:
+        raise CustomerCollectionError(404, "customer_not_found", "Customer not found")
+    previous = dict(customer.profile or {})
+    now = datetime.now(UTC)
+    record.status = "completed"
+    record.next_field = None
+    record.accepted_values = {}
+    record.consent_accepted_at = now
+    record.consent_action_ref = action_ref
+    record.completed_at = now
+    record.revision += 1
+    # The pointer guard must see the completed row within this same transaction.
+    await _flush_contact_collection(db)
+    customer.profile = {**previous, **values}
+    customer.consent_status = "accepted"
+    customer.consent_version = record.consent_version
+    customer.active_collection_id = record.id
+    customer.revision += 1
+    if any(previous.get(k) != values[k] for k in ("phone", "email")):
+        identities = (
+            await db.scalars(
+                select(CustomerIdentity)
+                .where(
+                    CustomerIdentity.project_id == record.project_id,
+                    CustomerIdentity.customer_id == customer.id,
+                )
+                .with_for_update()
+            )
+        ).all()
+        current_contacts = {values["phone"], values["email"]} - {None}
+        for identity in identities:
+            if identity.contact_value not in current_contacts:
+                identity.verification_status = "unverified"
+                identity.verified_at = None
+                identity.verification_source = None
+                identity.contact_value = None
+    project = await db.get(Project, record.project_id)
+    db.add(
+        AuditLog(
+            account_id=project.account_id,
+            project_id=record.project_id,
+            actor_id=None,
+            system_actor="customer_collection",
+            action="customer.collection.completed",
+            entity_type="customer",
+            entity_id=customer.id,
+            diff={"collection_id": record.id, "revision": str(customer.revision), "source": source},
+        )
+    )
+    await _flush_contact_collection(db)
+
+
+def _private_contact_storage(function):
+    @wraps(function)
+    async def guarded(*args, **kwargs):
+        try:
+            return await function(*args, **kwargs)
+        except SQLAlchemyError:
+            raise CustomerCollectionError(
+                500, "customer_collection_storage_error", "Unable to save the contact form"
+            ) from None
+
+    return guarded
+
+
+@_private_contact_storage
+async def submit_customer_collection(
+    db: AsyncSession,
+    *,
+    context: BuyerContext,
+    expected_revision: int,
+    idempotency_key: str,
+    values: dict[str, object],
+    consent_version: str,
+    accepted: bool,
+) -> dict[str, object]:
+    """The caller owns commit; neither readiness nor a customer ID comes from the body."""
+    record, settings = await load_buyer_collection(db, context, for_update=True)
+    scope = _collection_scope(record, "buyer_chat")
+
+    async def apply() -> dict[str, object]:
+        _collection_revision(record, expected_revision)
+        if consent_version != record.consent_version:
+            raise CustomerCollectionError(
+                409,
+                "customer_collection_schema_changed",
+                "Consent edition is stale",
+                field="consent",
+            )
+        if type(accepted) is not bool or set(values) != {"name", "phone", "email"}:
+            raise CustomerCollectionError(422, "validation_error", "Invalid contact form")
+        normalized = _contact_values(values, record.phone_default_region)
+        if record.status == "completed":
+            customer = await db.get(Customer, record.customer_id)
+            if not accepted or any(customer.profile.get(k) != v for k, v in normalized.items()):
+                raise CustomerCollectionError(
+                    409,
+                    "customer_collection_step_conflict",
+                    "Completed collection cannot be changed",
+                )
+            return collection_receipt(record)
+        if accepted:
+            action_ref = (
+                "website:" + sha256(f"{scope}:{record.id}:{idempotency_key}".encode()).hexdigest()
+            )
+            await _complete_contact_collection(
+                db, record, normalized, action_ref=action_ref, source="website"
+            )
+        elif (
+            record.accepted_values != normalized
+            or record.next_field != "consent"
+            or record.status != "collecting"
+        ):
+            record.accepted_values = normalized
+            record.status = "collecting"
+            record.next_field = "consent"
+            record.revision += 1
+            await _flush_contact_collection(db)
+        return collection_receipt(record)
+
+    result, _ = await execute_idempotently(
+        db,
+        scope=scope,
+        operation=f"customer.collection.submit:{record.id}",
+        key=idempotency_key,
+        request_data={**values, "consent": {"version": consent_version, "accepted": accepted}},
+        action=apply,
+    )
+    return result
+
+
+async def customer_collection_ready(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    customer_id: str,
+    identity_id: str,
+) -> bool:
+    _require_transaction(db)
+    record = await db.scalar(
+        select(CustomerContactCollection)
+        .join(
+            Customer,
+            (Customer.project_id == CustomerContactCollection.project_id)
+            & (Customer.id == CustomerContactCollection.customer_id)
+            & (Customer.active_collection_id == CustomerContactCollection.id),
+        )
+        .where(
+            Customer.project_id == project_id,
+            Customer.id == customer_id,
+            CustomerContactCollection.identity_id == identity_id,
+            CustomerContactCollection.status == "completed",
+            CustomerContactCollection.consent_accepted_at.is_not(None),
+            CustomerContactCollection.consent_action_ref.is_not(None),
+        )
+    )
+    return record is not None
+
+
+async def _locked_chat_collection(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    session_id: str,
+    refresh_schema: bool = True,
+) -> tuple[CustomerContactCollection, DialogSession, StoredCollectionSettings]:
+    _require_transaction(db)
+    project = await db.scalar(
+        select(Project)
+        .where(Project.id == project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    await _available_project(db, project)
+    dialog = await db.scalar(
+        select(DialogSession)
+        .where(
+            DialogSession.project_id == project_id,
+            DialogSession.id == session_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    channel = await db.get(Channel, (project_id, dialog.channel_id)) if dialog else None
+    if (
+        dialog is None
+        or channel is None
+        or channel.provider != "max"
+        or not dialog.external_chat_id.startswith("max:dialog:")
+        or not dialog.customer_id.startswith("max:")
+        or not dialog.customer_id[4:].isascii()
+        or not dialog.customer_id[4:].isdigit()
+    ):
+        raise CustomerCollectionError(
+            422,
+            "customer_collection_private_chat_required",
+            "A private authenticated chat is required",
+        )
+    identity = await db.scalar(
+        select(CustomerIdentity).where(
+            CustomerIdentity.project_id == project_id,
+            CustomerIdentity.channel_type == channel.provider,
+            CustomerIdentity.external_user_id == dialog.customer_id[4:],
+            CustomerIdentity.customer_id == dialog.customer_record_id,
+        )
+    )
+    if identity is None:
+        raise CustomerCollectionError(401, "customer_identity_mismatch", "Invalid chat identity")
+    settings = await collection_settings(db, project)
+    if not settings.configured:
+        raise CustomerCollectionError(
+            409, "customer_collection_not_configured", "Contact form consent is not configured"
+        )
+    record = await db.scalar(
+        select(CustomerContactCollection)
+        .where(
+            CustomerContactCollection.project_id == project_id,
+            CustomerContactCollection.customer_id == identity.customer_id,
+            CustomerContactCollection.identity_id == identity.id,
+        )
+        .order_by(CustomerContactCollection.created_at.desc())
+        .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if record is None:
+        record = CustomerContactCollection(
+            project_id=project_id,
+            customer_id=identity.customer_id,
+            identity_id=identity.id,
+            channel_id=channel.channel_id,
+            session_id=dialog.id,
+            dialog_generation=dialog.reopen_count,
+            schema_revision=settings.revision,
+            consent_version=settings.consent_version,
+            phone_default_region=settings.phone_default_region,
+            context_nonce=str(uuid4()),
+            context_expires_at=datetime.now(UTC) + BUYER_CONTEXT_TTL,
+        )
+        db.add(record)
+        await _flush_contact_collection(db)
+    elif record.status != "completed" and refresh_schema:
+        if record.schema_revision != settings.revision:
+            record.revision += 1
+            record.schema_revision = settings.revision
+            record.consent_version = settings.consent_version
+            record.phone_default_region = settings.phone_default_region
+        record.session_id = dialog.id
+        record.dialog_generation = dialog.reopen_count
+        await _flush_contact_collection(db)
+    return record, dialog, settings
+
+
+@_private_contact_storage
+async def prepare_customer_collection_question(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    session_id: str,
+) -> ChatMessage | None:
+    """Prepare a durable service question. Delivery and the pre-AI gate are step 5."""
+    record, dialog, settings = await _locked_chat_collection(
+        db,
+        project_id=project_id,
+        session_id=session_id,
+    )
+    if record.status == "completed":
+        return None
+    if dialog.state != "active":
+        raise CustomerCollectionError(409, "customer_collection_step_conflict", "Chat is closed")
+    questions = (
+        await db.scalars(
+            select(ChatMessage)
+            .where(
+                ChatMessage.project_id == project_id,
+                ChatMessage.session_id == session_id,
+                ChatMessage.role == "assistant",
+                ChatMessage.content["source"].astext == "customer_collection",
+            )
+            .order_by(ChatMessage.created_at.desc())
+        )
+    ).all()
+    binding = {
+        "collection_id": record.id,
+        "field": record.next_field,
+        "revision": record.revision,
+        "dialog_generation": dialog.reopen_count,
+    }
+    for question in questions:
+        if all(question.content.get(k) == v for k, v in binding.items()):
+            return question
+    actions = (
+        ["skip"]
+        if record.next_field == "email"
+        else ["accept", "decline"]
+        if record.next_field == "consent"
+        else []
+    )
+    content = {
+        "source": "customer_collection",
+        **binding,
+        "text": QUESTIONS[record.next_field],
+        "actions": {action: uuid4().hex for action in actions},
+    }
+    if record.next_field == "consent":
+        content["consent"] = {"version": record.consent_version, "text": settings.consent_text}
+    question = ChatMessage(
+        id=str(uuid4()),
+        project_id=project_id,
+        session_id=session_id,
+        channel_id=dialog.channel_id,
+        role="assistant",
+        content=content,
+        delivery_status="not_required",
+    )
+    db.add(question)
+    await _flush_contact_collection(db)
+    return question
+
+
+@_private_contact_storage
+async def accept_customer_collection_answer(
+    db: AsyncSession,
+    *,
+    inbox_event_id: str,
+    question_id: str,
+) -> dict[str, object]:
+    """Only a persisted adapter event can answer a persisted server question."""
+    _require_transaction(db)
+    # Match the worker's Inbox -> project -> dialog lock order, avoiding inversion.
+    event = await db.scalar(
+        select(InboxEvent)
+        .where(InboxEvent.id == inbox_event_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    question = await db.get(ChatMessage, question_id)
+    if (
+        event is None
+        or question is None
+        or question.role != "assistant"
+        or question.content.get("source") != "customer_collection"
+        or question.project_id != event.project_id
+        or question.channel_id != event.channel_id
+        or event.status == "failed"
+        or event.event_type not in {"message", "callback"}
+    ):
+        raise CustomerCollectionError(401, "invalid_buyer_context", "Invalid collection event")
+    record, dialog, settings = await _locked_chat_collection(
+        db,
+        project_id=event.project_id,
+        session_id=question.session_id,
+        refresh_schema=False,
+    )
+    payload = event.normalized_event
+    if (
+        payload.get("customer_id") != dialog.customer_id
+        or payload.get("external_chat_id") != dialog.external_chat_id
+        or event.session_id not in (None, dialog.id)
+        or question.content.get("collection_id") != record.id
+        or question.content.get("dialog_generation") != dialog.reopen_count
+    ):
+        raise CustomerCollectionError(
+            401, "customer_identity_mismatch", "Invalid collection binding"
+        )
+    event.session_id = dialog.id
+    binding = {
+        "collection_id": record.id,
+        "question_id": question.id,
+        "field": question.content.get("field"),
+        "revision": question.content.get("revision"),
+        "dialog_generation": question.content.get("dialog_generation"),
+    }
+    if payload.get("customer_collection") not in (None, binding):
+        raise CustomerCollectionError(
+            409, "customer_collection_step_conflict", "Event is already bound"
+        )
+    event.normalized_event = {**payload, "customer_collection": binding}
+
+    async def apply() -> dict[str, object]:
+        field = binding["field"]
+        if record.status != "completed" and record.schema_revision != settings.revision:
+            raise CustomerCollectionError(
+                409, "customer_collection_schema_changed", "Prepare a question for the current form"
+            )
+        if record.session_id != dialog.id or record.dialog_generation != dialog.reopen_count:
+            raise CustomerCollectionError(
+                409, "customer_collection_step_conflict", "Collection dialog has changed"
+            )
+        if (
+            record.status == "completed"
+            or field != record.next_field
+            or binding["revision"] != record.revision
+        ):
+            raise CustomerCollectionError(
+                409,
+                "customer_collection_step_conflict",
+                "Answer does not match the current question",
+            )
+        try:
+            action = None
+            value = payload.get("text")
+            if event.event_type == "callback" and payload.get("update_type") == "message_callback":
+                action = _collection_callback_action(value, question.content.get("actions", {}))
+            if field == "consent":
+                if action not in {"accept", "decline"}:
+                    raise _contact_error("consent", "Подтвердите или отклоните согласие кнопкой.")
+                if action == "accept":
+                    if set(record.accepted_values) != {"name", "phone", "email"}:
+                        raise CustomerCollectionError(
+                            409, "customer_collection_not_ready", "Required fields are missing"
+                        )
+                    normalized = _contact_values(
+                        record.accepted_values, record.phone_default_region
+                    )
+                    await _complete_contact_collection(
+                        db, record, normalized, action_ref=f"inbox:{event.id}", source="inbox"
+                    )
+            else:
+                if event.event_type == "callback" and not (field == "email" and action == "skip"):
+                    raise _contact_error(field, "Ответьте на текущий вопрос сообщением.")
+                if field == "name":
+                    normalized = normalize_customer_name(value)
+                elif field == "phone":
+                    normalized = normalize_customer_phone(value, record.phone_default_region)
+                elif field == "email":
+                    if action == "skip":
+                        normalized = None
+                    elif not isinstance(value, str) or not value.strip():
+                        raise _contact_error("email", "Укажите email или нажмите «Пропустить».")
+                    else:
+                        normalized = normalize_customer_email(value)
+                else:
+                    raise CustomerCollectionError(
+                        409, "customer_collection_step_conflict", "Invalid collection question"
+                    )
+                record.accepted_values = {**record.accepted_values, field: normalized}
+                record.status = "collecting"
+                record.next_field = {"name": "phone", "phone": "email", "email": "consent"}[field]
+                record.revision += 1
+                await _flush_contact_collection(db)
+        except CustomerCollectionError as exc:
+            if exc.status_code != 422:
+                raise
+            return {**collection_receipt(record), "error": {"field": exc.field, "reason": str(exc)}}
+        return collection_receipt(record)
+
+    result, _ = await execute_idempotently(
+        db,
+        scope=_collection_scope(record, "inbox"),
+        operation=f"customer.collection.answer:{record.id}",
+        key=event.id,
+        request_data={"inbox_event_id": event.id, "question_id": question.id},
+        action=apply,
+    )
+    return result
