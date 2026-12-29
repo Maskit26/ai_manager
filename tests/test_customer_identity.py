@@ -1,4 +1,5 @@
 import asyncio
+import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,11 +25,20 @@ from ai_seller_core.api.error_handlers import register_exception_handlers
 from ai_seller_core.api.v1.router import router
 from ai_seller_core.core.config import Settings
 from ai_seller_core.core.webhook_secrets import hash_webhook_secret
+from ai_seller_core.dialog.llm_node_executor import ProviderLLMNodeExecutor
+from ai_seller_core.dialog.runtime import ModelTurn
 from ai_seller_core.dialog.session_service import close_session, open_or_resume_session
-from ai_seller_core.dialog.settings import DEFAULT_DIALOG_SETTINGS, CollectionSettingsPatch
+from ai_seller_core.dialog.settings import (
+    DEFAULT_DIALOG_SETTINGS,
+    BuyerContext,
+    CollectionSettingsPatch,
+)
 from ai_seller_core.jobs import inbox_handler
+from ai_seller_core.jobs.delivery import build_outbox_delivery_handler
 from ai_seller_core.jobs.development_handlers import ApiEventDecoder, IdentityMessageSanitizer
 from ai_seller_core.jobs.inbox import ingest_channel_event
+from ai_seller_core.jobs.production_handlers import build_production_handlers
+from ai_seller_core.jobs.worker import Worker
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.catalog_models import CustomerContactCollection
@@ -40,6 +50,7 @@ from ai_seller_core.persistence.customer_service import (
     accept_customer_collection_answer,
     bind_session_customer,
     customer_collection_ready,
+    issue_collection_context,
     prepare_customer_collection_question,
     resolve_customer_identity,
     resolve_inbound_customer,
@@ -52,7 +63,9 @@ from ai_seller_core.persistence.models import (
     Agent,
     AgentRelease,
     AuditLog,
+    BackgroundJob,
     Channel,
+    ChatMessage,
     Customer,
     CustomerIdentity,
     DialogSession,
@@ -414,12 +427,11 @@ def test_customer_identity_postgresql(monkeypatch) -> None:
             accepted_id = await accept_message("401")
             accepted_payload = {"inbox_event_id": accepted_id, "project_id": project_b}
             for _ in range(2):
-                with pytest.raises(RuntimeError, match="simulated runtime unavailable"):
-                    await handler(accepted_payload)
-            assert len(runtime_attempts) == 2
+                await handler(accepted_payload)
+            assert len(runtime_attempts) == 0
             async with factory() as db, db.begin():
                 accepted = await db.get(InboxEvent, accepted_id)
-                assert accepted.status == "received"
+                assert accepted.status == "waiting_customer"
                 dialog = await db.get(DialogSession, accepted.session_id)
                 assert dialog.customer_id == "max:401"
                 assert dialog.customer_record_id is not None
@@ -436,14 +448,14 @@ def test_customer_identity_postgresql(monkeypatch) -> None:
             quota_payload = {"inbox_event_id": quota_event_id, "project_id": project_b}
             await handler(quota_payload)
             await handler(quota_payload)
-            assert len(runtime_attempts) == 2
+            assert len(runtime_attempts) == 0
             async with factory() as db, db.begin():
                 quota_event = await db.get(InboxEvent, quota_event_id)
                 assert quota_event.status == "processed"
                 assert quota_event.last_error == "customer_limit_exceeded"
                 quota_dialog = await db.get(DialogSession, quota_event.session_id)
                 assert quota_dialog.customer_record_id is None
-                assert await db.scalar(select(func.count()).select_from(OutboxMessage)) == 1
+                assert await db.scalar(select(func.count()).select_from(OutboxMessage)) == 2
                 assert (
                     await db.scalar(
                         select(func.count())
@@ -455,7 +467,7 @@ def test_customer_identity_postgresql(monkeypatch) -> None:
 
             wrong_sender = await accept_message("403", chat="401")
             await handler({"inbox_event_id": wrong_sender, "project_id": project_b})
-            assert len(runtime_attempts) == 2
+            assert len(runtime_attempts) == 0
             async with factory() as db, db.begin():
                 rejected = await db.get(InboxEvent, wrong_sender)
                 assert rejected.status == "failed"
@@ -488,7 +500,7 @@ def test_customer_identity_postgresql(monkeypatch) -> None:
                     second_event = await db.get(InboxEvent, owned_sibling)
                     assert first_event.status == "processed"
                     assert second_event.status == "queued"
-            assert len(runtime_attempts) == 2
+            assert len(runtime_attempts) == 0
         finally:
             if schema_created:
                 async with engine.begin() as connection:
@@ -1619,3 +1631,691 @@ def test_customer_collection_postgresql(caplog) -> None:
 def test_customer_collection_callback_actions(value, expected):
     actions = {"skip": "a" * 32, "accept": "b" * 32, "decline": "c" * 32}
     assert _collection_callback_action(value, actions) == expected
+
+
+def test_customer_gate_postgresql(monkeypatch) -> None:
+    """Production Inbox/runtime, actual durable rows and an external provider boundary."""
+    settings = Settings()
+    assert settings.app_env == "production"
+
+    async def verify() -> None:
+        schema = f"customer_gate_{uuid4().hex}"
+        print(f"Isolated PostgreSQL schema: {schema}")
+        engine = create_async_engine(
+            settings.database_url.get_secret_value(),
+            hide_parameters=True,
+            pool_size=6,
+            max_overflow=0,
+            connect_args={
+                "timeout": 15,
+                "command_timeout": 60,
+                "server_settings": {
+                    "search_path": schema,
+                    "application_name": "customer-gate-live",
+                    "lock_timeout": "15000",
+                    "statement_timeout": "60000",
+                },
+            },
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        created = False
+        snapshot = {
+            "response_settings": {"unmatched_action": "handoff_to_operator"},
+            "scenario_graph": {
+                "schema_version": 2,
+                "groups": [{"id": "default", "name": "Default"}],
+                "scenarios": [
+                    {
+                        "id": "buyer",
+                        "group_id": "default",
+                        "enabled": True,
+                        "priority": 10,
+                        "entry_node_id": "start",
+                        "nodes": [
+                            {"id": "start", "type": "trigger", "event": "message.received"},
+                            {
+                                "id": "answer",
+                                "type": "llm",
+                                "goal": "Answer the product question",
+                                "completion_condition": "Always continue the conversation",
+                                "outcomes": [{"id": "done", "description": "Done"}],
+                                "extraction_schema": [],
+                            },
+                            {"id": "end", "type": "end"},
+                        ],
+                        "edges": [
+                            {"source": "start", "target": "answer"},
+                            {"source": "answer", "target": "end", "branch": "done"},
+                        ],
+                    }
+                ],
+            },
+        }
+
+        class Provider:
+            def __init__(self):
+                self.requests = []
+                self.counts = 0
+                self.pause_next = False
+                self.started = asyncio.Event()
+                self.finish = asyncio.Event()
+
+            async def count_request(self, **kwargs):
+                self.counts += 1
+                return 1
+
+            async def generate(self, *, messages, tools):
+                self.requests.append(deepcopy(messages))
+                if self.pause_next:
+                    self.pause_next = False
+                    self.started.set()
+                    await self.finish.wait()
+                return ModelTurn(
+                    text=json.dumps(
+                        {
+                            "stage_complete": False,
+                            "outcome": None,
+                            "response_text": "Помогу выбрать товар.",
+                            "extracted_values": {},
+                        }
+                    ),
+                    input_tokens=2,
+                    output_tokens=1,
+                )
+
+        provider = Provider()
+        factories = []
+        embeddings = []
+
+        def executor_factory(release_snapshot):
+            factories.append(release_snapshot)
+            return ProviderLLMNodeExecutor(provider, legacy_unpinned_prices=True)
+
+        def embedding_factory(model_id):
+            embeddings.append(model_id)
+            raise AssertionError("No semantic embeddings are expected in this graph")
+
+        def handlers(client, worker_id="customer-gate-live"):
+            return build_production_handlers(
+                worker_id=worker_id,
+                lease_seconds=60,
+                max_api_client=client,
+                session_factory=factory,
+                llm_node_executor_factory=executor_factory,
+                embedding_provider_factory=embedding_factory,
+            )
+
+        async def accept(sender, value, *, callback=False, channel="max", chat=None):
+            provider_id = uuid4().hex
+            async with factory() as db, db.begin():
+                result = await ingest_channel_event(
+                    db,
+                    project_id=project_id,
+                    channel_id=channel,
+                    provider_event_id=provider_id,
+                    event_type="callback" if callback else "message",
+                    normalized_event={
+                        "customer_id": f"max:{sender}" if channel == "max" else sender,
+                        "external_chat_id": chat or f"max:dialog:{sender}",
+                        "external_message_id": provider_id,
+                        "text": value,
+                        "update_type": "message_callback" if callback else "message_created",
+                        "customer_pending": {"root_id": "forged"},
+                        "customer_cursor": {"version": 999},
+                    },
+                    correlation_id=uuid4().hex,
+                )
+                return result.event_id
+
+        async def event_state(event_id):
+            async with factory() as db, db.begin():
+                return await db.get(InboxEvent, event_id)
+
+        async def current_question(session_id):
+            async with factory() as db, db.begin():
+                return await db.scalar(
+                    select(ChatMessage)
+                    .where(
+                        ChatMessage.session_id == session_id,
+                        ChatMessage.content["source"].as_string() == "customer_collection",
+                    )
+                    .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+                    .limit(1)
+                )
+
+        async def close(session_id):
+            async with factory() as db, db.begin():
+                dialog = await db.get(DialogSession, session_id)
+                opened = await open_or_resume_session(
+                    db,
+                    project_id=project_id,
+                    channel_id=dialog.channel_id,
+                    customer_id=dialog.customer_id,
+                    external_chat_id=dialog.external_chat_id,
+                    worker_id="customer-gate-close",
+                    lease_seconds=60,
+                )
+                await close_session(db, lease=opened.lease, reason="manual", closed_by="system")
+
+        try:
+            async with engine.begin() as connection:
+                await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            created = True
+            async with engine.begin() as connection:
+
+                def migrate(sync_connection):
+                    config = Config()
+                    config.set_main_option("script_location", str(ROOT / "migrations"))
+                    config.attributes["connection"] = sync_connection
+                    command.upgrade(config, "head")
+
+                await connection.run_sync(migrate)
+            async with factory() as db, db.begin():
+                account, owner = Account(status="active"), User()
+                db.add_all([account, owner])
+                await db.flush()
+                project = Project(
+                    id=new_id(),
+                    account_id=account.id,
+                    locale="ru",
+                    timezone="Europe/Samara",
+                    settings={"currency": "RUB"},
+                    status="active",
+                )
+                db.add(project)
+                await db.flush()
+                project_id = project.id
+                db.add_all(
+                    [
+                        Channel(project_id=project_id, channel_id="max", provider="max"),
+                        Channel(project_id=project_id, channel_id="site", provider="website"),
+                    ]
+                )
+                agent = Agent(project_id=project_id, status="active")
+                db.add(agent)
+                await db.flush()
+                release = AgentRelease(
+                    project_id=project_id,
+                    agent_id=agent.id,
+                    version=1,
+                    snapshot=snapshot,
+                )
+                db.add(release)
+                await db.flush()
+                agent.active_release_id = release.id
+                await update_collection_settings(
+                    db,
+                    project=project,
+                    actor_id=owner.id,
+                    expected_revision=1,
+                    patch=CollectionSettingsPatch.model_validate(
+                        {
+                            "phone_default_region": "RU",
+                            "consent": {
+                                "version": "gate-v1",
+                                "text": "Согласие на обработку контактов.",
+                            },
+                        }
+                    ),
+                )
+                config = deepcopy(DEFAULT_DIALOG_SETTINGS)
+                config["schedule"]["enabled"] = False
+                config["inbound_buffer"]["enabled"] = False
+                config["outbound_splitting"]["interrupt_on_customer_message"] = False
+                db.add(ProjectDialogSettings(project_id=project_id, revision=1, settings=config))
+            monkeypatch.setattr(inbox_handler, "SessionFactory", factory)
+            async with httpx.AsyncClient() as client:
+                registry = handlers(client)
+                worker = Worker(
+                    queue="inbound_dialog",
+                    handlers=registry,
+                    settings=settings,
+                    worker_id="customer-gate-jobs",
+                    session_factory=factory,
+                )
+
+                async def execute_job(job):
+                    if job.status == "completed":
+                        await registry[job.kind](dict(job.payload))
+                        return
+                    claimed = await worker._claim()
+                    assert claimed is not None and claimed.id == job.id
+                    await worker._execute(claimed)
+                    async with factory() as db, db.begin():
+                        persisted = await db.get(BackgroundJob, job.id)
+                        assert persisted.status == "completed", persisted.last_error
+
+                async def run(event_id):
+                    async with factory() as db, db.begin():
+                        job = await db.scalar(
+                            select(BackgroundJob).where(
+                                BackgroundJob.project_id == project_id,
+                                BackgroundJob.idempotency_key == f"inbox:{event_id}",
+                            )
+                        )
+                    await execute_job(job)
+
+                async def run_resume(event_id):
+                    async with factory() as db, db.begin():
+                        jobs = (
+                            await db.scalars(
+                                select(BackgroundJob).where(
+                                    BackgroundJob.project_id == project_id,
+                                    BackgroundJob.idempotency_key.like(
+                                        f"customer-resume:{event_id}:%"
+                                    ),
+                                )
+                            )
+                        ).all()
+                    assert len(jobs) == 1
+                    assert jobs[0].queue == "inbound_dialog"
+                    await execute_job(jobs[0])
+                    return jobs[0]
+
+                original = await accept("810", "Подберите зимние ботинки")
+                second_original = await accept("810", "Нужен размер сорок два")
+                # Two claimed events can reach the session in the reverse order.
+                # The cursor's root is not necessarily the oldest buyer input.
+                first_job = await worker._claim()
+                second_job = await worker._claim()
+                assert first_job.payload["inbox_event_id"] == original
+                assert second_job.payload["inbox_event_id"] == second_original
+                await worker._fail(first_job.id, "simulated earlier job retry")
+                async with factory() as db, db.begin():
+                    delayed_job = await db.get(BackgroundJob, first_job.id)
+                    delayed_job.available_at = datetime.now(UTC) + timedelta(hours=1)
+                await worker._execute(second_job)
+                first = await event_state(original)
+                assert first.status == "queued"
+                assert first.normalized_event.get("customer_pending") is None
+                assert (await event_state(second_original)).normalized_event["customer_cursor"][
+                    "version"
+                ] != 999
+                session_id = (await event_state(second_original)).session_id
+
+                class Sender:
+                    def __init__(self):
+                        self.calls = []
+
+                    async def send(self, **kwargs):
+                        self.calls.append(kwargs)
+                        return uuid4().hex
+
+                sender = Sender()
+                deliver = build_outbox_delivery_handler(sender=sender, session_factory=factory)
+
+                async def deliver_key(key):
+                    async with factory() as db, db.begin():
+                        outbound = await db.scalar(
+                            select(OutboxMessage).where(
+                                OutboxMessage.project_id == project_id,
+                                OutboxMessage.idempotency_key == key,
+                            )
+                        )
+                    await deliver({"project_id": project_id, "outbox_id": outbound.id})
+                    async with factory() as db, db.begin():
+                        return (await db.get(OutboxMessage, outbound.id)).status
+
+                first_question = await current_question(session_id)
+                question_key = f"customer-question:{first_question.id}"
+                assert await deliver_key(question_key) == "delivered"
+                assert await deliver_key(question_key) == "delivered"
+                assert len(sender.calls) == 1
+                await run(second_original)
+                assert (await event_state(second_original)).status == "waiting_customer"
+                assert factories == [] and provider.requests == [] and provider.counts == 0
+                assert embeddings == []
+                async with factory() as db, db.begin():
+                    for table in ("usage_records", "dancoin_reservations"):
+                        assert await db.scalar(text(f'SELECT count(*) FROM "{table}"')) == 0
+                    assert await db.scalar(select(func.count()).select_from(Customer)) == 1
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(ChatMessage)
+                            .where(ChatMessage.role == "user")
+                        )
+                        == 0
+                    )
+
+                invalid = await accept("810", "  ")
+                await run(invalid)
+                assert (await current_question(session_id)).content["field"] == "name"
+                name = "МаркерКонтактаПокупатель"
+                await run(await accept("810", name))
+                await run(await accept("810", "8 (912) 345-67-89"))
+                question = await current_question(session_id)
+                assert question.content["field"] == "email"
+                await run(await accept("810", question.content["actions"]["skip"], callback=True))
+                consent = await current_question(session_id)
+                assert consent.content["field"] == "consent"
+                declined = await accept("810", consent.content["actions"]["decline"], callback=True)
+                await run(declined)
+                assert (await event_state(original)).status == "queued"
+                assert factories == [] and provider.requests == [] and provider.counts == 0
+                async with factory() as db, db.begin():
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(BackgroundJob)
+                            .where(BackgroundJob.idempotency_key.like("customer-resume:%"))
+                        )
+                        == 0
+                    )
+                    form_outbox = (
+                        await db.scalars(
+                            select(OutboxMessage).where(OutboxMessage.chat_message_id == consent.id)
+                        )
+                    ).all()
+                    assert (
+                        form_outbox[0].payload["attachments"][0]["payload"]["buttons"][0][0]["type"]
+                        == "callback"
+                    )
+                accepted = await accept("810", consent.content["actions"]["accept"], callback=True)
+                await run(accepted)
+                await run(accepted)
+                assert provider.requests == []
+                # Restart the connection pool and construct fresh production handlers.
+                await engine.dispose()
+                registry = handlers(client, "customer-gate-restarted")
+                worker = Worker(
+                    queue="inbound_dialog",
+                    handlers=registry,
+                    settings=settings,
+                    worker_id="customer-gate-jobs-restarted",
+                    session_factory=factory,
+                )
+                provider.pause_next = True
+                resuming = asyncio.create_task(run_resume(original))
+                try:
+                    await asyncio.wait_for(provider.started.wait(), timeout=60)
+                    with pytest.raises(RuntimeError, match="currently leased"):
+                        await registry["process_inbound_event"](
+                            {
+                                "project_id": project_id,
+                                "inbox_event_id": original,
+                            }
+                        )
+                finally:
+                    provider.finish.set()
+                    resume = await resuming
+                assert (await event_state(original)).status == "processed"
+                assert len(provider.requests) == 1 and len(factories) == 1
+                await registry[resume.kind](dict(resume.payload))
+                assert len(provider.requests) == 1
+                await run_resume(second_original)
+                assert len(provider.requests) == 2
+                assert await deliver_key(f"inbox-reply:{original}") == "delivered"
+                sent_before_stale = len(sender.calls)
+                assert await deliver_key(f"customer-question:{consent.id}") == "held"
+                assert len(sender.calls) == sent_before_stale
+                model_input = json.dumps(provider.requests, ensure_ascii=False)
+                assert name not in model_input and "345-67-89" not in model_input
+                assert "Как вас" not in model_input and "Согласие на обработку" not in model_input
+                assert "Подберите зимние ботинки" in model_input
+                assert "Нужен размер сорок два" in model_input
+                async with factory() as db, db.begin():
+                    assert await db.scalar(select(func.count()).select_from(Customer)) == 1
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(ChatMessage)
+                            .where(ChatMessage.session_id == session_id, ChatMessage.role == "user")
+                        )
+                        == 2
+                    )
+                    identity = await db.scalar(select(CustomerIdentity))
+                    assert identity.verification_status == "unverified"
+                    question_count = await db.scalar(
+                        select(func.count())
+                        .select_from(ChatMessage)
+                        .where(ChatMessage.content["source"].as_string() == "customer_collection")
+                    )
+                old_queued = await accept("810", "Ввод предыдущего обращения")
+                old_job = await worker._claim()
+                assert old_job.payload["inbox_event_id"] == old_queued
+                await worker._fail(old_job.id, "simulated delayed old context")
+                async with factory() as db, db.begin():
+                    delayed_job = await db.get(BackgroundJob, old_job.id)
+                    delayed_job.available_at = datetime.now(UTC) + timedelta(hours=1)
+                await close(session_id)
+                await run(await accept("810", "Есть другие модели?"))
+                assert len(provider.requests) == 3
+                await registry[old_job.kind](dict(old_job.payload))
+                assert (await event_state(old_queued)).status == "ignored"
+                assert len(provider.requests) == 3
+                assert await deliver_key(f"inbox-reply:{second_original}") == "held"
+                assert len(sender.calls) == sent_before_stale
+                async with factory() as db, db.begin():
+                    dialog = await db.get(DialogSession, session_id)
+                    assert dialog.reopen_count == 1
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(ChatMessage)
+                            .where(
+                                ChatMessage.content["source"].as_string() == "customer_collection"
+                            )
+                        )
+                        == question_count
+                    )
+                # A known old callback must not become model input or reopen a closed chat.
+                await close(session_id)
+                await run(await accept("810", consent.content["actions"]["accept"], callback=True))
+                assert len(provider.requests) == 3
+                async with factory() as db, db.begin():
+                    assert (await db.get(DialogSession, session_id)).state == "closed"
+
+                # Website submit wakes the persisted original event in its own transaction.
+                async with factory() as db, db.begin():
+                    project = await db.scalar(
+                        select(Project).where(Project.id == project_id).with_for_update()
+                    )
+                    channel = await db.get(Channel, (project_id, "site"))
+                    receipt = await issue_collection_context(
+                        db,
+                        project=project,
+                        channel=channel,
+                        external_user_id="gate-site-buyer",
+                        external_chat_id="site:gate-chat",
+                    )
+                    buyer = BuyerContext.model_validate(receipt["context"])
+                site_original = await accept(
+                    f"website:{buyer.identity_id}",
+                    "Нужна доставка",
+                    channel="site",
+                    chat=buyer.external_chat_id,
+                )
+                await run(site_original)
+                assert (await event_state(site_original)).status == "waiting_customer"
+                calls_before = len(provider.requests)
+
+                async def submit(*, key="gate-submit"):
+                    async with factory() as db, db.begin():
+                        return await submit_customer_collection(
+                            db,
+                            context=buyer,
+                            expected_revision=1,
+                            idempotency_key=key,
+                            values={"name": "КонтактСайта", "phone": "+79123456789", "email": None},
+                            consent_version="gate-v1",
+                            accepted=True,
+                        )
+
+                with pytest.raises(RuntimeError, match="rollback"):
+                    async with factory() as db, db.begin():
+                        await submit_customer_collection(
+                            db,
+                            context=buyer,
+                            expected_revision=1,
+                            idempotency_key="rollback",
+                            values={"name": "КонтактСайта", "phone": "+79123456789", "email": None},
+                            consent_version="gate-v1",
+                            accepted=True,
+                        )
+                        raise RuntimeError("rollback")
+                async with factory() as db, db.begin():
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(BackgroundJob)
+                            .where(
+                                BackgroundJob.idempotency_key.like(
+                                    f"customer-resume:{site_original}:%"
+                                )
+                            )
+                        )
+                        == 0
+                    )
+                results = await asyncio.gather(submit(), submit())
+                assert results[0] == results[1]
+                await run_resume(site_original)
+                await run_resume(site_original)
+                assert len(provider.requests) == calls_before + 1
+                assert "КонтактСайта" not in json.dumps(provider.requests, ensure_ascii=False)
+
+                # A queued resume for a closed conversation must be consumed without AI.
+                async with factory() as db, db.begin():
+                    project = await db.scalar(
+                        select(Project).where(Project.id == project_id).with_for_update()
+                    )
+                    channel = await db.get(Channel, (project_id, "site"))
+                    receipt = await issue_collection_context(
+                        db,
+                        project=project,
+                        channel=channel,
+                        external_user_id="gate-late-buyer",
+                        external_chat_id="site:late-chat",
+                    )
+                    late_buyer = BuyerContext.model_validate(receipt["context"])
+                late_original = await accept(
+                    f"website:{late_buyer.identity_id}",
+                    "Старое обращение",
+                    channel="site",
+                    chat=late_buyer.external_chat_id,
+                )
+                await run(late_original)
+                async with factory() as db, db.begin():
+                    await submit_customer_collection(
+                        db,
+                        context=late_buyer,
+                        expected_revision=1,
+                        idempotency_key="late-submit",
+                        values={"name": "ПозднийКонтакт", "phone": "+79123456789", "email": None},
+                        consent_version="gate-v1",
+                        accepted=True,
+                    )
+                await close(late_buyer.session_id)
+                before_stale = len(provider.requests)
+                await run_resume(late_original)
+                assert (await event_state(late_original)).status == "ignored"
+                assert len(provider.requests) == before_stale
+                async with factory() as db, db.begin():
+                    assert (await db.get(DialogSession, late_buyer.session_id)).state == "closed"
+                # Completion after closure can save a profile, but cannot wake
+                # the old request or reopen the conversation.
+                async with factory() as db, db.begin():
+                    project = await db.scalar(
+                        select(Project).where(Project.id == project_id).with_for_update()
+                    )
+                    receipt = await issue_collection_context(
+                        db,
+                        project=project,
+                        channel=await db.get(Channel, (project_id, "site")),
+                        external_user_id="closed-submit-buyer",
+                        external_chat_id="site:closed-submit",
+                    )
+                    closed_buyer = BuyerContext.model_validate(receipt["context"])
+                closed_original = await accept(
+                    f"website:{closed_buyer.identity_id}",
+                    "Запрос перед закрытием",
+                    channel="site",
+                    chat=closed_buyer.external_chat_id,
+                )
+                await run(closed_original)
+                await close(closed_buyer.session_id)
+                async with factory() as db, db.begin():
+                    await submit_customer_collection(
+                        db,
+                        context=closed_buyer,
+                        expected_revision=1,
+                        idempotency_key="submit-while-closed",
+                        values={
+                            "name": "КонтактЗакрытогоЧата",
+                            "phone": "+79123456789",
+                            "email": None,
+                        },
+                        consent_version="gate-v1",
+                        accepted=True,
+                    )
+                async with factory() as db, db.begin():
+                    assert (await db.get(DialogSession, closed_buyer.session_id)).state == "closed"
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(BackgroundJob)
+                            .where(
+                                BackgroundJob.idempotency_key.like(
+                                    f"customer-resume:{closed_original}:%"
+                                ),
+                            )
+                        )
+                        == 0
+                    )
+                await run(closed_original)
+                assert (await event_state(closed_original)).status == "ignored"
+                assert len(provider.requests) == before_stale
+
+                # An administrative context change invalidates a queued resume.
+                async with factory() as db, db.begin():
+                    project = await db.scalar(
+                        select(Project).where(Project.id == project_id).with_for_update()
+                    )
+                    receipt = await issue_collection_context(
+                        db,
+                        project=project,
+                        channel=await db.get(Channel, (project_id, "site")),
+                        external_user_id="changed-context-buyer",
+                        external_chat_id="site:changed-context",
+                    )
+                    changed_buyer = BuyerContext.model_validate(receipt["context"])
+                changed_original = await accept(
+                    f"website:{changed_buyer.identity_id}",
+                    "Запрос прежнего контекста",
+                    channel="site",
+                    chat=changed_buyer.external_chat_id,
+                )
+                await run(changed_original)
+                async with factory() as db, db.begin():
+                    await submit_customer_collection(
+                        db,
+                        context=changed_buyer,
+                        expected_revision=1,
+                        idempotency_key="changed-context-submit",
+                        values={
+                            "name": "КонтактСменыКонтекста",
+                            "phone": "+79123456789",
+                            "email": None,
+                        },
+                        consent_version="gate-v1",
+                        accepted=True,
+                    )
+                async with factory() as db, db.begin():
+                    dialog = await db.scalar(
+                        select(DialogSession)
+                        .where(
+                            DialogSession.id == changed_buyer.session_id,
+                        )
+                        .with_for_update()
+                    )
+                    dialog.version += 1
+                await run_resume(changed_original)
+                assert (await event_state(changed_original)).status == "ignored"
+                assert len(provider.requests) == before_stale
+        finally:
+            if created:
+                async with engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            await engine.dispose()
+
+    asyncio.run(verify())

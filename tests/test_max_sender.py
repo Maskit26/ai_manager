@@ -42,6 +42,7 @@ def _channel() -> Channel:
     return Channel(
         project_id="project-1",
         channel_id="max:bot-1",
+        provider="max",
         max_bot_access_token_encrypted="encrypted-token",
     )
 

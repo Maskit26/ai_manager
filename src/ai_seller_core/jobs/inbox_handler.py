@@ -4,8 +4,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
+from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_seller_core.dialog.runtime import (
@@ -27,15 +28,26 @@ from ai_seller_core.dialog.settings import (
     outbound_delay_seconds,
     split_outbound_texts,
 )
+from ai_seller_core.jobs.outbox import enqueue_outbound_message
 from ai_seller_core.persistence.agent_release_projection_service import (
     get_verified_release_runtime_snapshot,
 )
 from ai_seller_core.persistence.application_models import Escalation
 from ai_seller_core.persistence.base import SessionFactory
+from ai_seller_core.persistence.catalog_models import CustomerContactCollection
 from ai_seller_core.persistence.customer_service import (
+    CustomerCollectionError,
     CustomerIdentityMismatch,
     CustomerLimitExceeded,
+    _collection_callback_action,
+    accept_customer_collection_answer,
     bind_session_customer,
+    customer_collection_ready,
+    customer_context_closed_at,
+    customer_pending_context,
+    customer_pending_context_matches,
+    enqueue_customer_pending_event,
+    prepare_customer_collection_question,
     resolve_inbound_customer,
 )
 from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
@@ -47,8 +59,11 @@ from ai_seller_core.persistence.knowledge_service import (
     get_active_knowledge_settings,
 )
 from ai_seller_core.persistence.models import (
+    Agent,
     AgentRelease,
+    Channel,
     ChatMessage,
+    CustomerIdentity,
     DialogSession,
     InboxEvent,
     OutboxMessage,
@@ -238,6 +253,253 @@ def _join_buffered_messages(
     return "\n".join(text for _, _, text in messages if text)
 
 
+async def _deliver_collection_question(
+    db: AsyncSession,
+    *,
+    event: InboxEvent,
+    context: SessionContext,
+    error: str | None = None,
+) -> None:
+    channel = await db.get(Channel, (event.project_id, event.channel_id))
+    if channel.provider == "website":
+        # The authenticated website adapter renders GET /chat/customer-collection.
+        return
+    try:
+        question = await prepare_customer_collection_question(
+            db, project_id=context.project_id, session_id=context.session_id
+        )
+    except CustomerCollectionError as exc:
+        if exc.code not in {
+            "customer_collection_not_configured",
+            "customer_collection_private_chat_required",
+        }:
+            raise
+        key = f"customer-unavailable:{event.id}"
+        if await db.scalar(
+            select(OutboxMessage.id).where(
+                OutboxMessage.project_id == event.project_id,
+                OutboxMessage.idempotency_key == key,
+            )
+        ):
+            return
+        dialog = await db.get(DialogSession, context.session_id)
+        text = (
+            "Для продолжения напишите боту в личный чат."
+            if exc.code == "customer_collection_private_chat_required"
+            else "Форма контактов пока недоступна. Пожалуйста, обратитесь к продавцу."
+        )
+        message = ChatMessage(
+            id=str(uuid4()),
+            project_id=context.project_id,
+            channel_id=event.channel_id,
+            session_id=context.session_id,
+            role="assistant",
+            content={
+                "source": "customer_collection",
+                "text": text,
+                "dialog_context": {
+                    "generation": dialog.reopen_count,
+                    "release_id": dialog.release_id,
+                    "version": dialog.version,
+                },
+            },
+            delivery_status="pending",
+        )
+        db.add(message)
+        await db.flush()
+        await enqueue_outbound_message(
+            db,
+            project_id=context.project_id,
+            channel_id=event.channel_id,
+            session_id=context.session_id,
+            chat_message_id=message.id,
+            payload={"text": text},
+            idempotency_key=key,
+            correlation_id=event.correlation_id,
+            lease=context.lease,
+        )
+        return
+    if question is None:
+        return
+    content = question.content
+    text = content["text"]
+    if "consent" in content:
+        text += "\n" + content["consent"]["text"]
+    if error:
+        text = error + "\n" + text
+    body: dict[str, Any] = {"text": text}
+    labels = {"skip": "Пропустить", "accept": "Согласен", "decline": "Не согласен"}
+    buttons = [
+        {"type": "callback", "text": labels[action], "payload": token}
+        for action, token in content.get("actions", {}).items()
+    ]
+    if buttons:
+        body["attachments"] = [{"type": "inline_keyboard", "payload": {"buttons": [buttons]}}]
+    delivery = await enqueue_outbound_message(
+        db,
+        project_id=context.project_id,
+        channel_id=event.channel_id,
+        session_id=context.session_id,
+        chat_message_id=question.id,
+        payload=body,
+        idempotency_key=(
+            f"customer-question:{question.id}:{event.id}"
+            if error
+            else f"customer-question:{question.id}"
+        ),
+        correlation_id=event.correlation_id,
+        lease=context.lease,
+    )
+    if delivery.status in {"pending", "retrying"}:
+        question.delivery_status = "pending"
+
+
+async def _gate_customer_input(
+    db: AsyncSession, *, event: InboxEvent, context: SessionContext
+) -> bool:
+    """Consume service answers or park business input before constructing any AI objects."""
+    dialog = await db.get(DialogSession, context.session_id)
+    event.session_id = dialog.id
+    channel = await db.get(Channel, (event.project_id, event.channel_id))
+    identity = await db.scalar(
+        select(CustomerIdentity).where(
+            CustomerIdentity.project_id == event.project_id,
+            CustomerIdentity.customer_id == dialog.customer_record_id,
+            CustomerIdentity.channel_type == channel.provider,
+            (
+                CustomerIdentity.id == dialog.customer_id.removeprefix("website:")
+                if channel.provider == "website"
+                else CustomerIdentity.external_user_id == dialog.customer_id.removeprefix("max:")
+            ),
+        )
+    )
+    ready = identity is not None and await customer_collection_ready(
+        db,
+        project_id=event.project_id,
+        customer_id=dialog.customer_record_id,
+        identity_id=identity.id,
+    )
+    questions = (
+        await db.scalars(
+            select(ChatMessage)
+            .where(
+                ChatMessage.project_id == event.project_id,
+                ChatMessage.session_id == dialog.id,
+                ChatMessage.content["source"].as_string() == "customer_collection",
+                ChatMessage.content["collection_id"].as_string().is_not(None),
+            )
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        )
+    ).all()
+    bound = event.normalized_event.get("customer_collection")
+    question = None
+    if isinstance(bound, dict):
+        question = next((q for q in questions if q.id == bound.get("question_id")), None)
+    elif event.event_type == "callback":
+        question = next(
+            (
+                q
+                for q in questions
+                if _collection_callback_action(
+                    event.normalized_event.get("text"), q.content.get("actions", {})
+                )
+            ),
+            None,
+        )
+    if question is None and not event.normalized_event.get("customer_pending"):
+        question = next((q for q in questions if q.created_at <= event.received_at), None)
+        if ready and question is not None:
+            completed_at = await db.scalar(
+                select(CustomerContactCollection.completed_at).where(
+                    CustomerContactCollection.id == question.content.get("collection_id"),
+                    CustomerContactCollection.project_id == event.project_id,
+                )
+            )
+            if completed_at is not None and event.received_at > completed_at:
+                question = None
+    if question is not None or bound is not None:
+        if (
+            question is None
+            or question.content.get("dialog_generation") != dialog.reopen_count
+            or question.content.get("dialog_version", dialog.version) != dialog.version
+        ):
+            event.status = "ignored"
+            event.last_error = "customer_collection_context_stale"
+        else:
+            error = None
+            try:
+                receipt = await accept_customer_collection_answer(
+                    db, inbox_event_id=event.id, question_id=question.id
+                )
+                if isinstance(receipt.get("error"), dict):
+                    error = receipt["error"]["reason"]
+            except CustomerCollectionError as exc:
+                if exc.status_code not in {401, 409, 422}:
+                    raise
+                error = "Ответ не принят. Повторите ответ на текущий вопрос."
+            event.status = "processed"
+            event.last_error = "customer_collection_answer"
+            await _deliver_collection_question(db, event=event, context=context, error=error)
+        event.processed_at = datetime.now(UTC)
+        # The canonical value lives in the draft/profile. A retry must never
+        # replay a contact answer as ordinary dialog input or log driver params.
+        event.normalized_event = {**event.normalized_event, "text": ""}
+        return True
+    oldest_ready_input = None
+    if ready:
+        oldest_ready_input = await enqueue_customer_pending_event(
+            db, dialog=dialog, current_event_id=event.id
+        )
+    pending = event.normalized_event.get("customer_pending")
+    if pending is not None:
+        if not await customer_pending_context_matches(db, event=event, dialog=dialog):
+            event.status = "ignored"
+            event.last_error = "customer_pending_context_stale"
+            event.processed_at = datetime.now(UTC)
+            return True
+    earlier = (
+        await db.scalars(
+            select(InboxEvent)
+            .where(
+                InboxEvent.project_id == event.project_id,
+                InboxEvent.session_id == dialog.id,
+                InboxEvent.id != event.id,
+                InboxEvent.status.in_(("waiting_customer", "received", "processing")),
+                InboxEvent.normalized_event["customer_pending"].is_not(None),
+            )
+            .order_by(InboxEvent.received_at, InboxEvent.id)
+        )
+    ).all()
+    earlier = [
+        e for e in earlier if await customer_pending_context_matches(db, event=e, dialog=dialog)
+    ]
+    if (
+        ready
+        and oldest_ready_input in (None, event.id)
+        and (not earlier or (event.received_at, event.id) < (earlier[0].received_at, earlier[0].id))
+    ):
+        return False
+    if pending is None:
+        root_id = (
+            earlier[0].normalized_event["customer_pending"]["root_id"] if earlier else event.id
+        )
+        event.normalized_event = {
+            **event.normalized_event,
+            "customer_pending": {"root_id": root_id},
+            **(
+                {"customer_cursor": customer_pending_context(dialog)} if root_id == event.id else {}
+            ),
+        }
+    event.status = "waiting_customer"
+    event.processed_at = None
+    event.last_error = None
+    if ready:
+        await enqueue_customer_pending_event(db, dialog=dialog)
+    else:
+        await _deliver_collection_question(db, event=event, context=context)
+    return True
+
+
 def build_inbound_event_handler(
     *,
     worker_id: str,
@@ -275,6 +537,19 @@ def build_inbound_event_handler(
 
             if payload.get("project_id") != event.project_id:
                 raise ValueError("Inbound job project_id does not match the inbox event")
+
+            resume_root_id = payload.get("customer_pending_root_id")
+            if isinstance(resume_root_id, str) and not event.normalized_event.get(
+                "customer_pending"
+            ):
+                root = await db.get(InboxEvent, resume_root_id)
+                if root is None or root.project_id != event.project_id:
+                    raise ValueError("Invalid pending input cursor")
+                event.session_id = root.session_id
+                event.normalized_event = {
+                    **event.normalized_event,
+                    "customer_pending": {"root_id": root.id},
+                }
 
             command = decoder.decode(event)
             if command.project_id != event.project_id:
@@ -331,6 +606,45 @@ def build_inbound_event_handler(
                 event.last_error = "customer_identity_mismatch"
                 event.processed_at = datetime.now(UTC)
                 return
+            previous_dialog = await db.scalar(
+                select(DialogSession)
+                .where(
+                    DialogSession.project_id == command.project_id,
+                    DialogSession.channel_id == command.channel_id,
+                    DialogSession.external_chat_id == command.external_chat_id,
+                )
+                .with_for_update()
+            )
+            if previous_dialog is not None:
+                last_closed_at = await customer_context_closed_at(db, dialog=previous_dialog)
+                stale = previous_dialog.state == "closed" and (
+                    event.event_type == "callback"
+                    or previous_dialog.closed_at is not None
+                    and event.received_at <= previous_dialog.closed_at
+                )
+                stale = stale or (
+                    last_closed_at is not None and event.received_at <= last_closed_at
+                )
+                if event.normalized_event.get("customer_pending") is not None:
+                    active_release_id = await db.scalar(
+                        select(Agent.active_release_id).where(
+                            Agent.project_id == command.project_id
+                        )
+                    )
+                    stale = (
+                        stale
+                        or active_release_id != previous_dialog.release_id
+                        or not (
+                            await customer_pending_context_matches(
+                                db, event=event, dialog=previous_dialog
+                            )
+                        )
+                    )
+                if stale:
+                    event.status = "ignored"
+                    event.last_error = "customer_pending_context_stale"
+                    event.processed_at = datetime.now(UTC)
+                    return
             context: SessionContext | None = await open_or_resume_session(
                 db,
                 project_id=command.project_id,
@@ -351,6 +665,12 @@ def build_inbound_event_handler(
                 bind_session_customer(
                     dialog, customer=customer, external_customer_id=command.customer_id
                 )
+            if not customer_limit_exceeded and await _gate_customer_input(
+                db, event=event, context=context
+            ):
+                await release_session_lease(db, lease=context.lease)
+                return
+            turn_context = customer_pending_context(await db.get(DialogSession, context.session_id))
             release = await db.scalar(
                 select(AgentRelease).where(
                     AgentRelease.id == context.release_id,
@@ -381,7 +701,9 @@ def build_inbound_event_handler(
                     )
                     .values(status="cancelled")
                 )
-            if dialog_settings.inbound_buffer.enabled:
+            if dialog_settings.inbound_buffer.enabled and not event.normalized_event.get(
+                "customer_pending"
+            ):
                 sibling_events = await db.scalars(
                     select(InboxEvent)
                     .where(
@@ -390,6 +712,8 @@ def build_inbound_event_handler(
                         InboxEvent.id != inbox_event_id,
                         InboxEvent.event_type == "message",
                         InboxEvent.status == "queued",
+                        InboxEvent.normalized_event["customer_collection"].is_(None),
+                        InboxEvent.normalized_event["customer_pending"].is_(None),
                         InboxEvent.normalized_event["external_chat_id"].as_string()
                         == command.external_chat_id,
                         InboxEvent.normalized_event["customer_id"].as_string()
@@ -401,6 +725,8 @@ def build_inbound_event_handler(
                 buffered_messages = [(event.received_at, event.id, sanitized_text)]
                 sibling_ids: list[str] = []
                 for sibling_event in sibling_events:
+                    if await _gate_customer_input(db, event=sibling_event, context=context):
+                        continue
                     sibling_media = sibling_event.normalized_event.get("media", [])
                     if not isinstance(sibling_media, list) or any(
                         not isinstance(item, dict) for item in sibling_media
@@ -533,10 +859,11 @@ def build_inbound_event_handler(
             else:
                 active_embedding_model_id = None
                 if _snapshot_requires_semantic_embeddings(release_snapshot):
-                    active_embedding_model_id = await _active_knowledge_generation_model_id(
-                        db,
-                        project_id=context.project_id,
-                    )
+                    async with SessionFactory() as model_db, model_db.begin():
+                        active_embedding_model_id = await _active_knowledge_generation_model_id(
+                            model_db,
+                            project_id=context.project_id,
+                        )
                 runtime = runtime_for_project(
                     context.project_id,
                     context.release_id,
@@ -571,9 +898,48 @@ def build_inbound_event_handler(
 
         try:
             async with SessionFactory() as db, db.begin():
-                event = await db.get(InboxEvent, inbox_event_id)
+                event = await db.scalar(
+                    select(InboxEvent).where(InboxEvent.id == inbox_event_id).with_for_update()
+                )
                 if event is None:
                     raise LookupError(f"Inbox event {inbox_event_id!r} does not exist")
+
+                # The first worker need not receive the oldest provider event.
+                # Lock a shared cursor before the session, including when that
+                # cursor's own input has not been processed yet.
+                pending = event.normalized_event.get("customer_pending")
+                pending_root = None
+                if isinstance(pending, dict):
+                    pending_root = await db.scalar(
+                        select(InboxEvent)
+                        .where(
+                            InboxEvent.id == pending["root_id"],
+                            InboxEvent.project_id == event.project_id,
+                        )
+                        .with_for_update()
+                    )
+                current_dialog = await db.scalar(
+                    select(DialogSession)
+                    .where(
+                        DialogSession.project_id == context.project_id,
+                        DialogSession.id == context.session_id,
+                    )
+                    .with_for_update()
+                )
+                active_release_id = await db.scalar(
+                    select(Agent.active_release_id).where(Agent.project_id == context.project_id)
+                )
+                if (
+                    current_dialog is None
+                    or current_dialog.state != "active"
+                    or customer_pending_context(current_dialog) != turn_context
+                    or active_release_id != context.release_id
+                ):
+                    event.status = "ignored"
+                    event.processed_at = datetime.now(UTC)
+                    event.last_error = "customer_pending_context_stale"
+                    await release_session_lease(db, lease=context.lease)
+                    return
 
                 if isinstance(response_text, str):
                     result = DialogRuntimeResult(outbound_texts=(response_text,))
@@ -620,8 +986,27 @@ def build_inbound_event_handler(
                         command.external_message_id if not buffered_sibling_ids else None
                     ),
                 )
+                guarded_dialog = await db.get(DialogSession, context.session_id)
                 outbound = tuple(
-                    MessageInput(role="assistant", content={"text": text})
+                    MessageInput(
+                        role="assistant",
+                        content={
+                            "text": text,
+                            "dialog_context": {
+                                "generation": guarded_dialog.reopen_count,
+                                "release_id": context.release_id,
+                                **(
+                                    {
+                                        "cursor_id": event.normalized_event["customer_pending"][
+                                            "root_id"
+                                        ]
+                                    }
+                                    if event.normalized_event.get("customer_pending")
+                                    else {}
+                                ),
+                            },
+                        },
+                    )
                     for text in result.outbound_texts
                 )
                 outbox_items: list[OutboundIntent] = []
@@ -694,6 +1079,14 @@ def build_inbound_event_handler(
                 event.status = "processed"
                 event.processed_at = datetime.now(UTC)
                 event.last_error = "customer_limit_exceeded" if customer_limit_exceeded else None
+                if event.normalized_event.get("customer_pending"):
+                    dialog = await db.get(DialogSession, context.session_id)
+                    root = pending_root
+                    root.normalized_event = {
+                        **root.normalized_event,
+                        "customer_cursor": customer_pending_context(dialog),
+                    }
+                    await enqueue_customer_pending_event(db, dialog=dialog)
                 if buffered_sibling_ids:
                     await db.execute(
                         update(InboxEvent)
@@ -749,7 +1142,10 @@ async def _load_history(
 ) -> tuple[dict[str, object], ...]:
     if limit == 0:
         return ()
-    history_query = select(ChatMessage).where(ChatMessage.session_id == session_id)
+    history_query = select(ChatMessage).where(
+        ChatMessage.session_id == session_id,
+        func.coalesce(ChatMessage.content["source"].as_string(), "") != "customer_collection",
+    )
     if max_age_seconds is not None:
         history_query = history_query.where(
             ChatMessage.created_at >= datetime.now(UTC) - timedelta(seconds=max_age_seconds)

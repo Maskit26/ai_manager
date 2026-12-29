@@ -29,6 +29,11 @@ async def ingest_channel_event(
     correlation_id: str,
 ) -> IngestResult:
     """Persist the normalized event and its job atomically before webhook ACK."""
+    normalized_event = {
+        key: value
+        for key, value in normalized_event.items()
+        if key not in {"customer_collection", "customer_pending", "customer_cursor"}
+    }
     statement = (
         insert(InboxEvent)
         .values(
@@ -71,8 +76,7 @@ async def ingest_channel_event(
                     select(BackgroundJob)
                     .join(
                         InboxEvent,
-                        InboxEvent.id
-                        == BackgroundJob.payload["inbox_event_id"].as_string(),
+                        InboxEvent.id == BackgroundJob.payload["inbox_event_id"].as_string(),
                     )
                     .where(
                         BackgroundJob.project_id == project_id,

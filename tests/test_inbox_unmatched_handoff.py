@@ -57,16 +57,23 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
         project = SimpleNamespace(account_id="account-1")
         customer = SimpleNamespace(id="customer-card-1", project_id="project-1")
         dialog = SimpleNamespace(
-            project_id="project-1", customer_id="customer-1", customer_record_id=None
+            id="dialog-1",
+            project_id="project-1",
+            customer_id="customer-1",
+            customer_record_id=None,
+            state="active",
+            reopen_count=0,
+            version=1,
+            release_id="release-1",
         )
 
         first_session = SimpleNamespace(
-            scalar=AsyncMock(side_effect=[event, release, False, False, "UTC", None, None]),
+            scalar=AsyncMock(side_effect=[event, None, release, "RUB", False, "UTC"]),
             get=AsyncMock(return_value=dialog),
         )
         second_session = SimpleNamespace(
-            scalar=AsyncMock(),
-            get=AsyncMock(side_effect=[event, project]),
+            scalar=AsyncMock(side_effect=[event, dialog, "release-1"]),
+            get=AsyncMock(side_effect=[dialog, project]),
         )
 
         @asynccontextmanager
@@ -94,6 +101,9 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
         )
 
         with (
+            # This unit isolates operator handoff. The mandatory gate has a
+            # separate PostgreSQL test through the production worker/runtime.
+            patch.object(inbox_handler, "_gate_customer_input", new=AsyncMock(return_value=False)),
             patch.object(
                 inbox_handler,
                 "SessionFactory",

@@ -88,9 +88,7 @@ def _max_delivery_destination(external_chat_id: str, customer_id: str) -> str:
 
     customer_provider, customer_separator, user_id = customer_id.partition(":")
     if customer_provider != "max" or not customer_separator or not user_id:
-        raise DeliveryPermanentError(
-            "MAX personal dialog is missing a valid customer user ID"
-        )
+        raise DeliveryPermanentError("MAX personal dialog is missing a valid customer user ID")
     return f"max:dialog:{user_id}"
 
 
@@ -102,10 +100,7 @@ class ActiveDialogDeliveryPolicy:
         message: OutboxMessage,
         dialog: DialogSession,
     ) -> bool:
-        return (
-            message.project_id == dialog.project_id
-            and message.channel_id == dialog.channel_id
-        )
+        return message.project_id == dialog.project_id and message.channel_id == dialog.channel_id
 
 
 class OutboxDelivery:
@@ -180,6 +175,51 @@ class OutboxDelivery:
                     "Dialog session is missing or not active",
                 )
                 return
+            chat_message = (
+                await session.get(ChatMessage, message.chat_message_id)
+                if message.chat_message_id
+                else None
+            )
+            content = chat_message.content if chat_message is not None else {}
+            guard = content.get("dialog_context")
+            stale = isinstance(guard, dict) and (
+                guard.get("generation") != dialog.reopen_count
+                or guard.get("release_id") != dialog.release_id
+                or "version" in guard
+                and guard["version"] != dialog.version
+            )
+            if isinstance(guard, dict) and guard.get("cursor_id"):
+                from ai_seller_core.persistence.customer_service import customer_pending_context
+                from ai_seller_core.persistence.models import InboxEvent
+
+                root = await session.get(InboxEvent, guard["cursor_id"])
+                stale = stale or (
+                    root is None
+                    or root.project_id != project_id
+                    or root.session_id != dialog.id
+                    or root.normalized_event.get("customer_cursor")
+                    != customer_pending_context(dialog)
+                )
+            if stale:
+                await self._record_status(session, message, "held", "Dialog context has changed")
+                return
+            if content.get("source") == "customer_collection" and content.get("collection_id"):
+                from ai_seller_core.persistence.catalog_models import CustomerContactCollection
+
+                collection = await session.get(
+                    CustomerContactCollection, content.get("collection_id")
+                )
+                if (
+                    content.get("dialog_generation") != dialog.reopen_count
+                    or content.get("dialog_version", dialog.version) != dialog.version
+                    or collection is None
+                    or collection.status == "completed"
+                    or content.get("revision") != collection.revision
+                ):
+                    await self._record_status(
+                        session, message, "held", "Collection question is no longer current"
+                    )
+                    return
             if not await self.policy.may_send(
                 session=session,
                 message=message,
@@ -394,9 +434,7 @@ class OutboxDelivery:
             )
         )
         if chat_message is None:
-            raise LookupError(
-                f"Chat message {message.chat_message_id!r} does not exist"
-            )
+            raise LookupError(f"Chat message {message.chat_message_id!r} does not exist")
         chat_message.delivery_status = chat_status
 
 
