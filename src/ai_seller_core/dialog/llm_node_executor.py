@@ -36,7 +36,14 @@ from ai_seller_core.dialog.tool_executor import (
     ToolConfigurationError,
     ToolExecutionError,
 )
-from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.persistence.safe_json import (
+    contains_protected_customer_data,
+    is_protected_customer_field,
+    project_ai_data,
+    project_ai_history,
+    project_ai_variables,
+    redact_sensitive_data,
+)
 from ai_seller_core.scenarios.config import (
     FORBIDDEN_COMMERCIAL_EXTRACTION_KEYS,
     LlmNode,
@@ -238,6 +245,11 @@ class ProviderLLMNodeExecutor:
         agent_tone: str | None = None,
         history_token_limit: int | None = None,
     ) -> LLMNodeExecution:
+        if any(is_protected_customer_field(field.key) for field in node.extraction_schema):
+            raise LLMNodeExecutionError(
+                "Contact fields must be handled by the backend collection",
+                code="invalid_llm_output",
+            )
         model_id = node.model_id or self._default_model_id
         if self._provider_factory is not None:
             if model_id is None:
@@ -262,6 +274,8 @@ class ProviderLLMNodeExecutor:
         sources = AnswerSources()
 
         async def execute_tool(call):
+            if contains_protected_customer_data(call.arguments):
+                return {"outcome": "unavailable", "error_code": "tool_not_permitted"}
             if call.name not in allowed_tools:
                 return {"outcome": "unavailable", "error_code": "tool_not_permitted"}
             try:
@@ -364,7 +378,7 @@ class ProviderLLMNodeExecutor:
                 "or invent tool results."
             )
         safe_variables = redact_sensitive_data(
-            variables,
+            project_ai_variables(variables),
             mask_personal_data=True,
         )
         safe_message = redact_sensitive_data(message, mask_personal_data=True)
@@ -372,14 +386,12 @@ class ProviderLLMNodeExecutor:
             raise LLMNodeExecutionError("LLM node message must be a string")
         safe_history = [
             redacted
-            for item in history
+            for item in project_ai_history(history)
             if isinstance(
                 redacted := redact_sensitive_data(item, mask_personal_data=True),
                 dict,
             )
         ]
-        if len(safe_history) != len(history):
-            raise LLMNodeExecutionError("LLM node history must contain message objects")
         if history_token_limit is not None and safe_history:
             count_request = getattr(provider, "count_request", None)
             if not callable(count_request):
@@ -434,7 +446,9 @@ class ProviderLLMNodeExecutor:
                         usages=[],
                     )
                 safe_result = redact_sensitive_data(
-                    result, mask_personal_data=True, preserve_commercial_numbers=True
+                    project_ai_data(result),
+                    mask_personal_data=True,
+                    preserve_commercial_numbers=True,
                 )
                 safe_result = sources.prepare(name, safe_result)
                 safe_result, remaining_context = bounded_retrieval_context(
@@ -638,7 +652,7 @@ class ProviderLLMNodeExecutor:
                         {
                             "id": call.call_id,
                             "name": call.name,
-                            "arguments": call.arguments,
+                            "arguments": project_ai_variables(call.arguments),
                         }
                         for call in turn.tool_calls
                     ],
@@ -649,7 +663,7 @@ class ProviderLLMNodeExecutor:
                 if result.get("error_code") == "tool_not_permitted":
                     return stop_tool_cycle("tool_not_permitted")
                 safe_result = redact_sensitive_data(
-                    result,
+                    project_ai_data(result),
                     mask_personal_data=True,
                     preserve_commercial_numbers=True,
                 )
@@ -796,6 +810,10 @@ def parse_llm_node_execution(
         raise LLMNodeExecutionError("Invalid source citations", code="invalid_llm_output")
     if not isinstance(extracted_raw, dict):
         raise LLMNodeExecutionError("extracted_values must be an object")
+    if contains_protected_customer_data(extracted_raw):
+        raise LLMNodeExecutionError(
+            "Customer contact and consent fields are backend-owned", code="invalid_llm_output"
+        )
 
     declared_fields = {field.key: field for field in node.extraction_schema}
     unknown_extractions = set(extracted_raw) - set(declared_fields)
@@ -891,7 +909,15 @@ def to_variable_updates(
     node: LlmNode,
     scenario_id: str,
 ) -> tuple[DialogVariableUpdate, ...]:
+    if contains_protected_customer_data(execution.extracted_values):
+        raise LLMNodeExecutionError(
+            "Customer contact and consent fields are backend-owned", code="invalid_llm_output"
+        )
     field_types = {field.key: field.type for field in node.extraction_schema}
+    if any(is_protected_customer_field(key) for key in field_types):
+        raise LLMNodeExecutionError(
+            "Contact fields must be handled by the backend collection", code="invalid_llm_output"
+        )
     return tuple(
         DialogVariableUpdate(
             key=key,

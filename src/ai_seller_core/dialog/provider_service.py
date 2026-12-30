@@ -24,7 +24,11 @@ from ai_seller_core.persistence.llm_handoff_service import (
     LLMProviderResult,
     run_llm_handoff,
 )
-from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.persistence.safe_json import (
+    project_ai_data,
+    project_ai_history,
+    redact_sensitive_data,
+)
 from ai_seller_core.persistence.usage_service import (
     PricingConfigurationError,
     calculate_llm_cost,
@@ -244,7 +248,9 @@ async def prepare_embedding_call(
 ) -> tuple[list[str], ValidatedEmbeddingModel]:
     if not texts:
         raise ProviderConfigurationError("Embedding call requires at least one text")
-    safe_texts = [redact_sensitive_data(text, mask_personal_data=True) for text in texts]
+    safe_texts = [
+        redact_sensitive_data(project_ai_data(text), mask_personal_data=True) for text in texts
+    ]
     if any(not isinstance(text, str) for text in safe_texts):
         raise ProviderConfigurationError("Embedding input must be a string")
     async with session_factory() as session:
@@ -384,9 +390,9 @@ def _redact_provider_messages(
     messages: list[dict[str, object]],
 ) -> list[dict[str, object]]:
     safe_messages: list[dict[str, object]] = []
-    for message in messages:
+    for message in project_ai_history(messages):
         safe_message = redact_sensitive_data(
-            message,
+            project_ai_data(message),
             mask_personal_data=True,
             preserve_commercial_numbers=message.get("role") == "tool",
         )

@@ -26,6 +26,8 @@ from ai_seller_core.dialog.runtime import (
     LLMUsage,
     aggregate_llm_usage,
 )
+from ai_seller_core.dialog.safety_policy import CUSTOMER_COLLECTION_COMPLETED_INSTRUCTIONS
+from ai_seller_core.persistence.safe_json import project_ai_history, project_ai_variables
 from ai_seller_core.scenarios.config import (
     ActionNode,
     ConditionNode,
@@ -57,6 +59,7 @@ class _ScenarioState(TypedDict, total=False):
     project_id: str
     session_id: str
     correlation_id: str
+    customer_collection_ready: bool
 
 
 def _history_token_limit(settings: dict[str, object]) -> int | None:
@@ -141,6 +144,13 @@ class ScenarioRuntime:
         self._agent_prompt = agent_prompt
         self._agent_tone = agent_tone
         self._rag_settings = release_snapshot.get("rag")
+        self._business_variable_keys = {
+            field.key
+            for scenario in graph.scenarios
+            for node in scenario.nodes
+            if isinstance(node, LlmNode)
+            for field in node.extraction_schema
+        }
 
     @retrieval_response
     async def respond(self, message: InboundMessage) -> DialogRuntimeResult:
@@ -178,8 +188,10 @@ class ScenarioRuntime:
                 {
                     "event_text": message.text,
                     "outbound_texts": [],
-                    "history": message.history,
-                    "variables": message.variables,
+                    "history": tuple(project_ai_history(message.history)),
+                    "variables": project_ai_variables(
+                        message.variables, allowed_keys=self._business_variable_keys
+                    ),
                     "variable_updates": (),
                     "llm_usages": (),
                     "active_scenario_id": "",
@@ -189,6 +201,7 @@ class ScenarioRuntime:
                     "project_id": message.project_id,
                     "session_id": message.session_id,
                     "correlation_id": message.correlation_id,
+                    "customer_collection_ready": message.customer_collection_ready,
                 },
                 config={"recursion_limit": 66},
             )
@@ -395,7 +408,11 @@ def _build_node(
                     session_id=state.get("session_id", ""),
                     correlation_id=state.get("correlation_id", ""),
                     skills=skills,
-                    agent_prompt=agent_prompt,
+                    agent_prompt=(
+                        (agent_prompt or "") + CUSTOMER_COLLECTION_COMPLETED_INSTRUCTIONS
+                        if state.get("customer_collection_ready") is True
+                        else agent_prompt
+                    ),
                     agent_tone=agent_tone,
                     history_token_limit=_history_token_limit(state.get("dialog_settings", {})),
                 )

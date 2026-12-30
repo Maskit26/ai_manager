@@ -69,6 +69,7 @@ from ai_seller_core.persistence.models import (
     OutboxMessage,
     Project,
 )
+from ai_seller_core.persistence.safe_json import project_ai_history, project_ai_variables
 from ai_seller_core.persistence.session_lease import (
     SessionLease,
     release_session_lease,
@@ -1163,7 +1164,10 @@ async def _load_history(
             continue
         if not isinstance(message.content, dict):
             raise ValueError(f"Chat message {message.id!r} content must be an object")
-        text_content = message.content.get("text")
+        projected = project_ai_history([{"role": message.role, "content": message.content}])
+        if not projected:
+            continue
+        text_content = projected[0]["content"].get("text")
         if not isinstance(text_content, str):
             raise ValueError(f"Chat message {message.id!r} must contain text content")
         history.append({"role": message.role, "content": text_content})
@@ -1192,7 +1196,8 @@ async def _respond_with_heartbeat(
                 history=history,
                 active_scenario_id=getattr(context, "active_scenario_id", None),
                 active_node_id=getattr(context, "active_node_id", None),
-                variables=getattr(context, "variables", {}),
+                variables=project_ai_variables(getattr(context, "variables", {})),
+                customer_collection_ready=True,
                 project_currency=project_currency,
                 dialog_settings=dialog_settings,
             )

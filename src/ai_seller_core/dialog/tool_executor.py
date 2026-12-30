@@ -13,7 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ai_seller_core.dialog.runtime import ToolCall
 from ai_seller_core.persistence.application_models import ToolExecution
-from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.persistence.safe_json import (
+    contains_protected_customer_data,
+    project_ai_data,
+    project_ai_variables,
+    redact_sensitive_data,
+)
 
 
 class ToolExecutionError(RuntimeError):
@@ -244,9 +249,13 @@ class DatabaseToolAuditSink:
                     session_id=record.session_id,
                     tool_name=record.tool_name,
                     status=record.status,
-                    arguments=redact_sensitive_data(record.arguments, mask_personal_data=True),
+                    arguments=redact_sensitive_data(
+                        project_ai_variables(record.arguments), mask_personal_data=True
+                    ),
                     result=redact_sensitive_data(
-                        record.result, mask_personal_data=True, preserve_commercial_numbers=True
+                        project_ai_data(record.result),
+                        mask_personal_data=True,
+                        preserve_commercial_numbers=True,
                     ),
                     error_code=record.error_code,
                     started_at=record.started_at,
@@ -353,6 +362,8 @@ class RegisteredToolExecutor:
         started_at = datetime.now(UTC)
         validated_arguments: dict[str, object] = {}
         try:
+            if contains_protected_customer_data(call.arguments):
+                raise ToolArgumentError("Customer contact and consent arguments are forbidden")
             if _json_size(call.arguments) > self._max_argument_bytes:
                 raise ToolArgumentError("Tool arguments exceed the configured size limit")
             definition = self._registry.get(
@@ -368,7 +379,7 @@ class RegisteredToolExecutor:
             except ValidationError as exc:
                 raise ToolArgumentError(
                     f"Invalid arguments for tool {call.name!r}: {exc.error_count()} error(s)"
-                ) from exc
+                ) from None
             validated_arguments = validated.model_dump(mode="json")
             context = ToolContext(
                 project_id=project_id, session_id=session_id, call_id=call.call_id
@@ -401,6 +412,7 @@ class RegisteredToolExecutor:
                         result = {"outcome": "unavailable", "error_code": exc.code}
             if not isinstance(result, dict):
                 raise ToolExecutionError(f"Tool {call.name!r} returned a non-object result")
+            result = project_ai_data(result)
             if _json_size(result) > definition.max_result_bytes:
                 raise ToolExecutionError(
                     f"Tool {call.name!r} result exceeds the configured size limit"
@@ -412,7 +424,7 @@ class RegisteredToolExecutor:
                     session_id=session_id,
                     tool_name=call.name,
                     status="failed",
-                    arguments=validated_arguments or call.arguments,
+                    arguments=project_ai_variables(validated_arguments or call.arguments),
                     result=None,
                     error_code=type(exc).__name__,
                     started_at=started_at,

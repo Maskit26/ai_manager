@@ -353,3 +353,86 @@ def _llm_tool_graph() -> dict[str, object]:
             }
         ],
     }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"query": "boots", "customer_name": "PRIVATE_CONTACT_MARKER"},
+        {"query": {"profile": {"unknown_extra": "PRIVATE_CONTACT_MARKER"}}},
+        {"query": '{"customer_profile":{"unknown_extra":"PRIVATE_CONTACT_MARKER"}}'},
+        {"query": "boots", "consent_status": "PRIVATE_CONTACT_MARKER"},
+        {"query": "boots", "verification_status": "PRIVATE_CONTACT_MARKER"},
+    ],
+)
+def test_tools_reject_contact_arguments_without_echoing_values(arguments):
+    async def verify():
+        calls = []
+
+        async def handler(context, values):
+            calls.append(values)
+            return {"ok": True}
+
+        registry = ToolRegistry()
+        registry.register(
+            ToolDefinition(
+                name="catalog.search",
+                description="Search",
+                arguments_model=_Arguments,
+                handler=handler,
+            )
+        )
+        audit = _AuditSink()
+        executor = RegisteredToolExecutor(registry=registry, audit_sink=audit)
+        with pytest.raises(ToolArgumentError) as error:
+            await executor.execute(
+                project_id="project",
+                session_id="session",
+                call=ToolCall("catalog.search", arguments, "private-call"),
+            )
+        assert calls == []
+        assert "PRIVATE_CONTACT_MARKER" not in str(error.value)
+        assert "PRIVATE_CONTACT_MARKER" not in repr(audit.records)
+        assert audit.records[0].status == "failed"
+
+    asyncio.run(verify())
+
+
+def test_tools_project_private_sources_before_audit_and_result():
+    async def verify():
+        profile = {
+            "name": "НеРаспознатьИмяПоRegex",
+            "phone": "+79123456789",
+            "email": None,
+            "private_extra": "PRIVATE_EXTRA_MARKER",
+        }
+
+        async def handler(context, values):
+            return {
+                "matches": ["business-result"],
+                "profile": profile,
+                "nested": {"data": {"source": "customer_collection", **profile}},
+            }
+
+        registry = ToolRegistry()
+        registry.register(
+            ToolDefinition(
+                name="catalog.search",
+                description="Search",
+                arguments_model=_Arguments,
+                handler=handler,
+            )
+        )
+        audit = _AuditSink()
+        executor = RegisteredToolExecutor(registry=registry, audit_sink=audit)
+        result = await executor.execute(
+            project_id="project",
+            session_id="session",
+            call=ToolCall("catalog.search", {"query": "boots"}, "business-call"),
+        )
+        assert result["matches"] == ["business-result"]
+        combined = json.dumps(result, ensure_ascii=False) + repr(audit.records)
+        assert profile["name"] not in combined and profile["private_extra"] not in combined
+        assert profile["phone"] not in combined
+
+    asyncio.run(verify())

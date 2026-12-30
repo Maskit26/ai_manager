@@ -83,6 +83,17 @@ from ai_seller_core.persistence.session_lease import release_session_lease
 ROOT = Path(__file__).resolve().parents[1]
 
 
+async def _claim_ready_job(worker: Worker) -> BackgroundJob | None:
+    # Match the production worker's polling instead of assuming a freshly
+    # committed server available_at is already due on the client's clock.
+    for _ in range(50):
+        job = await worker._claim()
+        if job is not None:
+            return job
+        await asyncio.sleep(0.1)
+    return None
+
+
 def test_customer_identity_postgresql(monkeypatch) -> None:
     settings = Settings()
     assert settings.app_env == "production"
@@ -1878,7 +1889,7 @@ def test_customer_gate_postgresql(monkeypatch) -> None:
                     if job.status == "completed":
                         await registry[job.kind](dict(job.payload))
                         return
-                    claimed = await worker._claim()
+                    claimed = await _claim_ready_job(worker)
                     assert claimed is not None and claimed.id == job.id
                     await worker._execute(claimed)
                     async with factory() as db, db.begin():
@@ -1916,8 +1927,8 @@ def test_customer_gate_postgresql(monkeypatch) -> None:
                 second_original = await accept("810", "Нужен размер сорок два")
                 # Two claimed events can reach the session in the reverse order.
                 # The cursor's root is not necessarily the oldest buyer input.
-                first_job = await worker._claim()
-                second_job = await worker._claim()
+                first_job = await _claim_ready_job(worker)
+                second_job = await _claim_ready_job(worker)
                 assert first_job.payload["inbox_event_id"] == original
                 assert second_job.payload["inbox_event_id"] == second_original
                 await worker._fail(first_job.id, "simulated earlier job retry")
@@ -2072,7 +2083,7 @@ def test_customer_gate_postgresql(monkeypatch) -> None:
                         .where(ChatMessage.content["source"].as_string() == "customer_collection")
                     )
                 old_queued = await accept("810", "Ввод предыдущего обращения")
-                old_job = await worker._claim()
+                old_job = await _claim_ready_job(worker)
                 assert old_job.payload["inbox_event_id"] == old_queued
                 await worker._fail(old_job.id, "simulated delayed old context")
                 async with factory() as db, db.begin():
@@ -2312,6 +2323,462 @@ def test_customer_gate_postgresql(monkeypatch) -> None:
                 await run_resume(changed_original)
                 assert (await event_state(changed_original)).status == "ignored"
                 assert len(provider.requests) == before_stale
+        finally:
+            if created:
+                async with engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            await engine.dispose()
+
+    asyncio.run(verify())
+
+
+def test_customer_ai_projection_postgresql(monkeypatch, caplog) -> None:
+    """Real form, Inbox, worker, runtime and SQL tool audit; HTTP is the external boundary."""
+    from pydantic import SecretStr
+
+    from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+    from ai_seller_core.dialog.runtime import DialogVariableUpdate, ToolCall
+    from ai_seller_core.dialog.session_service import commit_turn
+    from ai_seller_core.dialog.tool_executor import (
+        DatabaseToolAuditSink,
+        RegisteredToolExecutor,
+        StrictToolArguments,
+        ToolArgumentError,
+        ToolDefinition,
+        ToolRegistry,
+    )
+    from ai_seller_core.persistence.application_models import ToolExecution
+    from ai_seller_core.persistence.models import DialogVariable
+    from ai_seller_core.persistence.safe_json import is_protected_customer_field
+
+    settings = Settings()
+    assert settings.app_env == "production"
+
+    async def verify():
+        schema = f"customer_ai_privacy_{uuid4().hex}"
+        print(f"Isolated PostgreSQL schema: {schema}")
+        engine = create_async_engine(
+            settings.database_url.get_secret_value(),
+            hide_parameters=True,
+            pool_size=5,
+            max_overflow=0,
+            connect_args={
+                "timeout": 15,
+                "command_timeout": 60,
+                "server_settings": {
+                    "search_path": schema,
+                    "application_name": "customer-ai-privacy",
+                    "lock_timeout": "15000",
+                    "statement_timeout": "60000",
+                },
+            },
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        created = False
+        private_name = f"НераспознаваемоеИмя{uuid4().hex}"
+        private_extra = f"НЕИЗВЕСТНОЕ_ДОППОЛЕ_{uuid4().hex}"
+        private_email = f"buyer-{uuid4().hex}@example.org"
+        profile = {"name": private_name, "phone": "+79123456789", "email": private_email}
+        requests, handler_calls = [], []
+        state = {"mode": "tool", "round": 0}
+
+        def external(request):
+            body = json.loads(request.content) if request.content else {}
+            requests.append({"path": request.url.path, "body": deepcopy(body)})
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json={"data": [{"id": "privacy-model"}]})
+            if request.url.path.endswith("/tokens/count"):
+                return httpx.Response(200, json={"tokens": [{"tokens": 1} for _ in body["input"]]})
+            if request.url.path.endswith("/embeddings"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"index": i, "embedding": [1.0, 0.0]} for i in range(len(body["input"]))
+                        ],
+                        "usage": {"prompt_tokens": 1},
+                    },
+                )
+            assert request.url.path.endswith("/chat/completions")
+            if state["mode"] == "tool" and state["round"] == 0:
+                state["round"] += 1
+                message = {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "private-tool",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "arguments": json.dumps({"query": "boots"}),
+                            },
+                        }
+                    ],
+                }
+            else:
+                extracted = (
+                    {
+                        "customer": {"profile": profile},
+                        "consent_status": "declined",
+                        "verification_status": "verified",
+                        "form_completed": True,
+                    }
+                    if state["mode"] == "malicious"
+                    else {"product_type": "boots"}
+                )
+                message = {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "stage_complete": False,
+                            "outcome": None,
+                            "response_kind": "conversation",
+                            "response_text": "Давайте уточним пожелания.",
+                            "extracted_values": extracted,
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": message}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+                },
+            )
+
+        class Arguments(StrictToolArguments):
+            query: str
+
+        try:
+            async with engine.begin() as connection:
+                await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            created = True
+            async with engine.begin() as connection:
+
+                def migrate(sync_connection):
+                    config = Config()
+                    config.set_main_option("script_location", str(ROOT / "migrations"))
+                    config.attributes["connection"] = sync_connection
+                    command.upgrade(config, "head")
+
+                await connection.run_sync(migrate)
+            snapshot = {
+                "prompt": {"text": "Template {{customer.profile.name}} has no private resolver."},
+                "response_settings": {"unmatched_action": "handoff_to_operator"},
+                "scenario_graph": {
+                    "schema_version": 2,
+                    "groups": [{"id": "g", "name": "General"}],
+                    "scenarios": [
+                        {
+                            "id": "buyer",
+                            "group_id": "g",
+                            "enabled": True,
+                            "priority": 1,
+                            "entry_node_id": "start",
+                            "nodes": [
+                                {"id": "start", "type": "trigger", "event": "message.received"},
+                                {
+                                    "id": "consult",
+                                    "type": "llm",
+                                    "goal": "Answer business questions",
+                                    "completion_condition": "Continue conversation",
+                                    "allowed_tools": ["lookup"],
+                                    "outcomes": [{"id": "done", "description": "Done"}],
+                                    "extraction_schema": [
+                                        {
+                                            "key": "product_type",
+                                            "type": "string",
+                                            "description": "Business intent",
+                                            "required": True,
+                                        }
+                                    ],
+                                },
+                                {"id": "end", "type": "end"},
+                            ],
+                            "edges": [
+                                {"source": "start", "target": "consult"},
+                                {"source": "consult", "target": "end", "branch": "done"},
+                            ],
+                        }
+                    ],
+                },
+            }
+            async with factory() as db, db.begin():
+                account, owner = Account(status="active"), User()
+                db.add_all([account, owner])
+                await db.flush()
+                project = Project(
+                    id=new_id(),
+                    account_id=account.id,
+                    locale="ru",
+                    timezone="Europe/Samara",
+                    settings={"currency": "RUB"},
+                    status="active",
+                )
+                db.add(project)
+                await db.flush()
+                project_id = project.id
+                db.add(Channel(project_id=project_id, channel_id="site", provider="website"))
+                agent = Agent(project_id=project_id, status="active")
+                db.add(agent)
+                await db.flush()
+                release = AgentRelease(
+                    project_id=project_id, agent_id=agent.id, version=1, snapshot=snapshot
+                )
+                db.add(release)
+                await db.flush()
+                agent.active_release_id = release.id
+                await update_collection_settings(
+                    db,
+                    project=project,
+                    actor_id=owner.id,
+                    expected_revision=1,
+                    patch=CollectionSettingsPatch.model_validate(
+                        {
+                            "phone_default_region": "RU",
+                            "consent": {
+                                "version": "privacy-v1",
+                                "text": "Согласие на обработку контактов.",
+                            },
+                        }
+                    ),
+                )
+                config = deepcopy(DEFAULT_DIALOG_SETTINGS)
+                config["schedule"]["enabled"] = False
+                config["inbound_buffer"]["enabled"] = False
+                db.add(ProjectDialogSettings(project_id=project_id, revision=1, settings=config))
+            async with factory() as db, db.begin():
+                project = await db.scalar(
+                    select(Project).where(Project.id == project_id).with_for_update()
+                )
+                receipt = await issue_collection_context(
+                    db,
+                    project=project,
+                    channel=await db.get(Channel, (project_id, "site")),
+                    external_user_id="privacy-buyer",
+                    external_chat_id="site:privacy",
+                )
+                buyer = BuyerContext.model_validate(receipt["context"])
+                await submit_customer_collection(
+                    db,
+                    context=buyer,
+                    expected_revision=1,
+                    idempotency_key="privacy-form",
+                    values=profile,
+                    consent_version="privacy-v1",
+                    accepted=True,
+                )
+                assert await db.scalar(select(func.count()).select_from(ChatMessage)) == 0
+            async with factory() as db, db.begin():
+                customer = await db.get(Customer, buyer.customer_id)
+                customer.profile = {**customer.profile, "arbitrary_extra": {"value": private_extra}}
+                stored_profile = deepcopy(customer.profile)
+                dialog = await db.get(DialogSession, buyer.session_id)
+                dialog.variables = {
+                    "product_type": {
+                        "business": "BUSINESS_VALUE_KEPT",
+                        "nested": {"profile": stored_profile},
+                    },
+                    "customer": {"profile": stored_profile},
+                    "name": private_name,
+                    "untyped_legacy": private_extra,
+                    "customer_collection_ready": True,
+                }
+                db.add_all(
+                    [
+                        ChatMessage(
+                            project_id=project_id,
+                            channel_id="site",
+                            session_id=buyer.session_id,
+                            role="user",
+                            content={"source": "customer_collection", "text": private_name},
+                            delivery_status="received",
+                        ),
+                        ChatMessage(
+                            project_id=project_id,
+                            channel_id="site",
+                            session_id=buyer.session_id,
+                            role="assistant",
+                            content={
+                                "text": private_extra,
+                                "metadata": {"source": "customer_collection"},
+                            },
+                            delivery_status="sent",
+                        ),
+                        ChatMessage(
+                            project_id=project_id,
+                            channel_id="site",
+                            session_id=buyer.session_id,
+                            role="assistant",
+                            content={"text": "Ordinary prior business history"},
+                            delivery_status="sent",
+                        ),
+                    ]
+                )
+
+            async def tool_handler(context, arguments):
+                handler_calls.append(arguments)
+                async with factory() as db, db.begin():
+                    card = await db.get(Customer, buyer.customer_id)
+                    return {
+                        "matches": ["BUSINESS_RESULT_KEPT"],
+                        "profile": card.profile,
+                        "nested": {
+                            "data": {"source": "customer_collection", "unknown": private_extra}
+                        },
+                    }
+
+            registry = ToolRegistry()
+            registry.register(
+                ToolDefinition(
+                    name="lookup",
+                    description="Business lookup",
+                    arguments_model=Arguments,
+                    handler=tool_handler,
+                )
+            )
+            tools = RegisteredToolExecutor(
+                registry=registry, audit_sink=DatabaseToolAuditSink(factory)
+            )
+            monkeypatch.setattr(inbox_handler, "SessionFactory", factory)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(external)) as client:
+                provider = OpenAICompatibleProvider(
+                    client=client,
+                    base_url="https://privacy.invalid/v1",
+                    api_key=SecretStr("ephemeral-privacy-key"),
+                    model_id="privacy-model",
+                    token_counter_protocol="tokens_count",
+                )
+                handlers = build_production_handlers(
+                    worker_id="privacy-runtime",
+                    lease_seconds=60,
+                    max_api_client=client,
+                    session_factory=factory,
+                    llm_node_executor_factory=lambda _: ProviderLLMNodeExecutor(
+                        provider, tools=tools
+                    ),
+                )
+                worker = Worker(
+                    queue="inbound_dialog",
+                    handlers=handlers,
+                    settings=settings,
+                    session_factory=factory,
+                    worker_id="privacy-worker",
+                )
+
+                async def run(value):
+                    async with factory() as db, db.begin():
+                        result = await ingest_channel_event(
+                            db,
+                            project_id=project_id,
+                            channel_id="site",
+                            provider_event_id=uuid4().hex,
+                            event_type="message",
+                            normalized_event={
+                                "customer_id": f"website:{buyer.identity_id}",
+                                "external_chat_id": buyer.external_chat_id,
+                                "external_message_id": uuid4().hex,
+                                "text": value,
+                            },
+                            correlation_id=uuid4().hex,
+                        )
+                    job = await _claim_ready_job(worker)
+                    assert job is not None and job.payload["inbox_event_id"] == result.event_id
+                    await worker._execute(job)
+                    async with factory() as db, db.begin():
+                        saved_job = await db.get(BackgroundJob, job.id)
+                        assert saved_job.status == "completed", saved_job.last_error
+                        assert (await db.get(InboxEvent, result.event_id)).status == "processed"
+
+                await run("Find boots")
+                assert handler_calls == [{"query": "boots"}]
+                captured = json.dumps(requests, ensure_ascii=False)
+                assert "BUSINESS_VALUE_KEPT" in captured and "BUSINESS_RESULT_KEPT" in captured
+                assert any(row["path"].endswith("/tokens/count") for row in requests)
+                assert "The backend has completed" in captured
+                await provider.embed(
+                    texts=[
+                        json.dumps(
+                            {"source": "customer_collection", **stored_profile}, ensure_ascii=False
+                        ),
+                        "boots",
+                    ]
+                )
+                assert any(row["path"].endswith("/embeddings") for row in requests)
+                with pytest.raises(ToolArgumentError):
+                    await tools.execute(
+                        project_id=project_id,
+                        session_id=buyer.session_id,
+                        call=ToolCall(
+                            "lookup",
+                            {
+                                "query": json.dumps(
+                                    {"customer_profile": stored_profile}, ensure_ascii=False
+                                )
+                            },
+                            "blocked-contact",
+                        ),
+                    )
+                assert len(handler_calls) == 1
+                state["mode"] = "plain"
+                outside_email = "outside-form-contact@example.org"
+                await run(f"My contact is {outside_email}, phone +79991234567")
+                assert outside_email not in json.dumps(requests, ensure_ascii=False)
+                state["mode"] = "malicious"
+                await run("Continue the conversation")
+                async with factory() as db, db.begin():
+                    assert (await db.get(Customer, buyer.customer_id)).profile == stored_profile
+                    assert (
+                        await db.get(CustomerContactCollection, buyer.collection_id)
+                    ).status == "completed"
+                    assert (
+                        await db.get(CustomerIdentity, buyer.identity_id)
+                    ).verification_status == "unverified"
+                    values = (await db.scalars(select(DialogVariable))).all()
+                    assert values and all(
+                        not is_protected_customer_field(row.key) for row in values
+                    )
+                    audit = (await db.scalars(select(ToolExecution))).all()
+                    assert {row.status for row in audit} == {"completed", "failed"}
+                    audit_json = json.dumps(
+                        [{"arguments": row.arguments, "result": row.result} for row in audit],
+                        ensure_ascii=False,
+                    )
+                for marker in (private_name, private_extra, private_email, profile["phone"]):
+                    assert (
+                        marker
+                        not in json.dumps(requests, ensure_ascii=False) + audit_json + caplog.text
+                    )
+                async with factory() as db, db.begin():
+                    opened = await open_or_resume_session(
+                        db,
+                        project_id=project_id,
+                        channel_id="site",
+                        customer_id=f"website:{buyer.identity_id}",
+                        external_chat_id=buyer.external_chat_id,
+                        worker_id="protected-write-check",
+                        lease_seconds=60,
+                    )
+                    with pytest.raises(ValueError, match="cannot be written"):
+                        await commit_turn(
+                            db,
+                            lease=opened.lease,
+                            inbound=None,
+                            outbound=(),
+                            outbox=(),
+                            variable_updates=(
+                                DialogVariableUpdate(
+                                    key="verification_status",
+                                    value_type="string",
+                                    value="verified",
+                                    source_scenario_id="buyer",
+                                    source_node_id="consult",
+                                ),
+                            ),
+                        )
+                    await release_session_lease(db, lease=opened.lease)
         finally:
             if created:
                 async with engine.begin() as connection:

@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -44,6 +45,183 @@ _PERSONAL_KEYS = {
     "phone-number",
     "telephone",
 }
+
+# These are backend-owned data namespaces, not patterns for detecting people's
+# names. Drop the whole source, including future/custom form fields, at AI sinks.
+_CUSTOMER_PRIVATE_SCOPES = frozenset(
+    {
+        "customer",
+        "customer_profile",
+        "profile",
+        "customer_identity",
+        "customer_identities",
+        "customer_collection",
+        "contact_collection",
+        "customer_form",
+        "contact_form",
+        "accepted_values",
+        "form_values",
+        "form_data",
+        "buyer_context",
+    }
+)
+_CUSTOMER_PRIVATE_SOURCES = frozenset(
+    {
+        "customer_collection",
+        "customer_profile",
+        "customer_form",
+        "contact_form",
+        "contact_collection",
+    }
+)
+_CUSTOMER_PROTECTED_FIELDS = _CUSTOMER_PRIVATE_SCOPES | frozenset(
+    {
+        "name",
+        "full_name",
+        "first_name",
+        "last_name",
+        "phone",
+        "email",
+        "customer_name",
+        "customer_phone",
+        "customer_email",
+        "contact_name",
+        "contact_phone",
+        "contact_email",
+        "consent",
+        "consent_status",
+        "consent_version",
+        "consent_given",
+        "consent_accepted_at",
+        "consent_action_ref",
+        "verification_status",
+        "verified_at",
+        "verification_source",
+        "contact_value",
+        "customer_confirmed",
+        "customer_collection_ready",
+        "form_completed",
+        "collection_completed",
+        "active_collection_id",
+        "customer_record_id",
+        "identity_id",
+        "collection_id",
+        "context_nonce",
+        "context_expires_at",
+    }
+)
+
+
+def _customer_field_parts(key: str) -> tuple[str, ...]:
+    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).casefold().replace("-", "_")
+    return tuple(part for part in re.split(r"[.\[\]]+", normalized) if part)
+
+
+def is_protected_customer_field(key: str) -> bool:
+    """Reserved storage/control paths cannot be model-owned extraction fields."""
+    return any(part in _CUSTOMER_PROTECTED_FIELDS for part in _customer_field_parts(key))
+
+
+def is_customer_collection_data(value: object) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    origin = value.get("source", value.get("origin"))
+    if isinstance(origin, str) and origin in _CUSTOMER_PRIVATE_SOURCES:
+        return True
+    # A raw completed profile is also private if a caller omitted its envelope.
+    return {"name", "phone", "email"}.issubset({str(key).casefold() for key in value})
+
+
+def project_ai_data(value: Any) -> Any:
+    """An AI-only projection; never use this to store or serialize the owner profile."""
+    if isinstance(value, Mapping):
+        if is_customer_collection_data(value):
+            return {}
+        return {
+            str(key): project_ai_data(item)
+            for key, item in value.items()
+            if not any(part in _CUSTOMER_PRIVATE_SCOPES for part in _customer_field_parts(str(key)))
+            and not (
+                is_protected_customer_field(str(key))
+                and str(key).casefold() not in {"name", "phone", "email"}
+            )
+        }
+    if isinstance(value, (list, tuple)):
+        return [project_ai_data(item) for item in value if not is_customer_collection_data(item)]
+    if isinstance(value, str):
+        decoded = _structured_ai_text(value)
+        if decoded is not None:
+            safe = project_ai_data(decoded)
+            if safe != decoded:
+                return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+    return value
+
+
+def _structured_ai_text(value: str) -> object | None:
+    if not value.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        decoded = json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+    return decoded if isinstance(decoded, (dict, list)) else None
+
+
+def _has_customer_origin(value: object) -> bool:
+    if is_customer_collection_data(value):
+        return True
+    if isinstance(value, Mapping):
+        return any(
+            any(part in _CUSTOMER_PRIVATE_SCOPES for part in _customer_field_parts(str(key)))
+            or _has_customer_origin(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_has_customer_origin(item) for item in value)
+    if isinstance(value, str):
+        decoded = _structured_ai_text(value)
+        return decoded is not None and _has_customer_origin(decoded)
+    return False
+
+
+def project_ai_variables(
+    variables: Mapping[str, object], *, allowed_keys: set[str] | None = None
+) -> dict[str, object]:
+    return {
+        key: project_ai_data(value)
+        for key, value in variables.items()
+        if not is_protected_customer_field(key)
+        and (allowed_keys is None or key in allowed_keys)
+        and not is_customer_collection_data(value)
+    }
+
+
+def project_ai_history(history: Any) -> list[dict[str, object]]:
+    """Remove service turns before tracing, summaries and token counting."""
+    projected = []
+    for message in history:
+        if not isinstance(message, Mapping):
+            raise ValueError("Dialog history must contain message objects")
+        if _has_customer_origin(message):
+            continue
+        projected.append(project_ai_data(message))
+    return projected
+
+
+def contains_protected_customer_data(value: object) -> bool:
+    if is_customer_collection_data(value):
+        return True
+    if isinstance(value, Mapping):
+        return any(
+            is_protected_customer_field(str(key)) or contains_protected_customer_data(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(contains_protected_customer_data(item) for item in value)
+    if isinstance(value, str):
+        decoded = _structured_ai_text(value)
+        return decoded is not None and contains_protected_customer_data(decoded)
+    return False
 
 
 def _is_sensitive_key(key: str) -> bool:

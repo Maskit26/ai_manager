@@ -903,3 +903,77 @@ def test_gigachat_embedding_missing_usage_is_not_estimated(usage):
             },
             expected_count=2,
         )
+
+
+def test_provider_http_payloads_exclude_contact_sources():
+    import asyncio
+    import json
+
+    import httpx
+    from pydantic import SecretStr
+
+    from ai_seller_core.dialog.openai_compatible_provider import OpenAICompatibleProvider
+
+    async def verify():
+        marker = "НераспознаваемыеДанныеФормы987"
+        profile = {
+            "name": marker,
+            "phone": "+79123456789",
+            "email": "buyer@example.org",
+            "unknown_extra": marker + "_extra",
+        }
+        requests = []
+
+        def external(request):
+            body = json.loads(request.content)
+            requests.append(body)
+            if request.url.path.endswith("/tokens/count"):
+                return httpx.Response(200, json={"tokens": [{"tokens": 1} for _ in body["input"]]})
+            if request.url.path.endswith("/embeddings"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"index": i, "embedding": [1.0, 0.0]} for i in range(len(body["input"]))
+                        ],
+                        "usage": {"prompt_tokens": 1},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "Hello"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                },
+            )
+
+        messages = [
+            {"role": "user", "content": marker, "source": "customer_collection"},
+            {
+                "role": "assistant",
+                "content": json.dumps({"customer_profile": profile}, ensure_ascii=False),
+            },
+            {"role": "user", "content": "Ordinary business input"},
+        ]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(external)) as client:
+            provider = OpenAICompatibleProvider(
+                client=client,
+                base_url="https://privacy.invalid/v1",
+                api_key=SecretStr("ephemeral-privacy-key"),
+                model_id="privacy-model",
+                token_counter_protocol="tokens_count",
+            )
+            await provider.generate(messages=messages, tools=[])
+            await provider.count_request(messages=messages, tools=[])
+            await provider.embed(
+                texts=[
+                    json.dumps({"source": "customer_collection", **profile}, ensure_ascii=False),
+                    "business",
+                ]
+            )
+        captured = json.dumps(requests, ensure_ascii=False)
+        assert len(requests) == 3 and "Ordinary business input" in captured
+        for value in (marker, profile["phone"], profile["email"]):
+            assert value not in captured
+
+    asyncio.run(verify())

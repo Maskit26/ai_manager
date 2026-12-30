@@ -1699,3 +1699,277 @@ async def test_document_injection_cannot_expand_node_tools():
     assert (
         "password" not in result.response_text and "admin.read_secret" not in result.response_text
     )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "name",
+        "customer_name",
+        "phone",
+        "email",
+        "customer.profile.name",
+        "consent_status",
+        "consent_given",
+        "verification_status",
+        "form_completed",
+        "customer_collection_ready",
+        "customer_confirmed",
+        "accepted_values",
+    ],
+)
+def test_scenario_rejects_backend_owned_contact_extractions(key):
+    snapshot = _snapshot()
+    node = next(
+        n for n in snapshot["scenario_graph"]["scenarios"][0]["nodes"] if n["id"] == "collect"
+    )
+    node["extraction_schema"].append(
+        {
+            "key": key,
+            "type": "string",
+            "description": "Must not be collected by AI",
+            "required": True,
+        }
+    )
+    with pytest.raises(ScenarioGraphValidationError, match="backend-owned"):
+        validate_scenario_graph(snapshot["scenario_graph"])
+
+
+@pytest.mark.anyio
+async def test_runtime_excludes_form_sources_before_graph_tools_and_token_count(caplog):
+    from copy import deepcopy
+
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    from ai_seller_core.dialog.tool_executor import (
+        RegisteredToolExecutor,
+        StrictToolArguments,
+        ToolDefinition,
+        ToolRegistry,
+    )
+
+    private_name = "НеРаспознатьПрофильПоРегулярке"
+    private_extra = "ПРОИЗВОЛЬНОЕ_ПОЛЕ_ФОРМЫ_79135"
+    profile = {
+        "name": private_name,
+        "phone": "+79123456789",
+        "email": "buyer@example.org",
+        "legacy_custom": {"unknown": private_extra},
+    }
+    traces, requests, counted, audits = [], [], [], []
+
+    class Capture(BaseCallbackHandler):
+        def on_chain_start(self, serialized, inputs, **kwargs):
+            traces.append(deepcopy(inputs))
+
+    class Arguments(StrictToolArguments):
+        query: str
+
+    class Audit:
+        async def persist(self, record):
+            audits.append(record)
+
+    async def handler(context, values):
+        return {
+            "matches": ["business-result"],
+            "profile": profile,
+            "nested": {"record": {"source": "customer_collection", "custom": private_extra}},
+        }
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="lookup",
+            description="Business lookup",
+            arguments_model=Arguments,
+            handler=handler,
+        )
+    )
+    tools = RegisteredToolExecutor(registry=registry, audit_sink=Audit())
+
+    class Provider:
+        async def count_request(self, **kwargs):
+            counted.append(deepcopy(kwargs))
+            return 1
+
+        async def generate(self, *, messages, tools):
+            requests.append(deepcopy(messages))
+            if len(requests) == 1:
+                return ModelTurn(
+                    text=None, tool_calls=(ToolCall("lookup", {"query": "boots"}, "c1"),)
+                )
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_kind": "conversation",
+                        "response_text": "Давайте уточним пожелания.",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    snapshot = _snapshot()
+    snapshot["prompt"] = {"text": "Template {{customer.profile.name}} has no private resolver."}
+    node = next(
+        n for n in snapshot["scenario_graph"]["scenarios"][0]["nodes"] if n["id"] == "collect"
+    )
+    node["allowed_tools"] = ["lookup"]
+    runtime = ScenarioRuntime(
+        snapshot, llm_node_executor=ProviderLLMNodeExecutor(Provider(), tools=tools)
+    )
+    runtime._scenarios = tuple(
+        (scenario, graph.with_config({"callbacks": [Capture()]}))
+        for scenario, graph in runtime._scenarios
+    )
+    result = await runtime.respond(
+        InboundMessage(
+            project_id="project",
+            session_id="session",
+            text="Find boots",
+            correlation_id="private-test",
+            variables={
+                "product_type": {
+                    "business": "BUSINESS_VARIABLE_KEPT",
+                    "nested": {"profile": profile},
+                },
+                "name": private_name,
+                "customer": {"profile": profile},
+                "untyped_legacy": private_extra,
+                "customer_collection_ready": True,
+            },
+            history=(
+                {"role": "user", "content": private_name, "source": "customer_collection"},
+                {
+                    "role": "assistant",
+                    "content": private_extra,
+                    "metadata": {"source": "customer_collection"},
+                },
+                {"role": "assistant", "content": "Ordinary business history"},
+            ),
+            dialog_settings={"history": {"max_tokens": 1000}},
+            customer_collection_ready=True,
+        )
+    )
+    assert result.outbound_texts
+    assert len(requests) == 2 and counted and traces and audits
+    assert "BUSINESS_VARIABLE_KEPT" in json.dumps(requests, ensure_ascii=False)
+    assert "business-result" in json.dumps(requests, ensure_ascii=False)
+    assert "The backend has completed" in json.dumps(requests)
+    captured = (
+        json.dumps([requests, counted, traces], ensure_ascii=False, default=str)
+        + repr(audits)
+        + caplog.text
+    )
+    for marker in (private_name, private_extra, profile["phone"], profile["email"]):
+        assert marker not in captured
+
+
+@pytest.mark.anyio
+async def test_semantic_route_excludes_contact_history_and_variables():
+    from copy import deepcopy
+
+    from ai_seller_core.dialog.embedding_provider import EmbeddingResult
+
+    marker = "НераспознаваемоеДополнительноеПоле"
+    profile = {"name": marker, "phone": "+79123456789", "email": None, "extra": marker + "_extra"}
+    embedded = []
+
+    class Embedding:
+        async def embed(self, *, texts):
+            embedded.append(deepcopy(texts))
+            return EmbeddingResult(vectors=tuple((1.0, 0.0) for _ in texts), input_tokens=1)
+
+    class Provider:
+        async def generate(self, **kwargs):
+            assert marker not in json.dumps(kwargs, ensure_ascii=False)
+            return ModelTurn(
+                text=json.dumps(
+                    {
+                        "stage_complete": False,
+                        "outcome": None,
+                        "response_kind": "conversation",
+                        "response_text": "Продолжим подбор.",
+                        "extracted_values": {},
+                    }
+                )
+            )
+
+    snapshot = _snapshot()
+    scenario = snapshot["scenario_graph"]["scenarios"][0]
+    scenario["nodes"].append(
+        {
+            "id": "semantic",
+            "type": "condition",
+            "match_mode": "all",
+            "conditions": [
+                {
+                    "field": "event.text",
+                    "operator": "text_match",
+                    "match_type": "semantic",
+                    "value": ["boots"],
+                    "threshold": 70,
+                }
+            ],
+        }
+    )
+    scenario["edges"] = [edge for edge in scenario["edges"] if edge["source"] != "trigger"] + [
+        {"source": "trigger", "target": "semantic"},
+        {"source": "semantic", "target": "collect", "branch": "true"},
+        {"source": "semantic", "target": "end", "branch": "false"},
+    ]
+    runtime = ScenarioRuntime(
+        snapshot,
+        llm_node_executor=ProviderLLMNodeExecutor(Provider()),
+        embedding_provider=Embedding(),
+    )
+    result = await runtime.respond(
+        InboundMessage(
+            project_id="project",
+            session_id="session",
+            text="Find boots",
+            correlation_id="semantic-privacy",
+            variables={"product_type": {"profile": profile}},
+            history=({"role": "user", "content": marker, "source": "customer_collection"},),
+        )
+    )
+    assert result.outbound_texts and embedded == [["Find boots", "boots"]]
+    assert marker not in json.dumps(embedded, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"consent_status": "accepted"},
+        {"verification_status": "verified"},
+        {"customer_collection_ready": True},
+        {"form_completed": True},
+        {"customer": {"profile": {"name": "Private marker"}}},
+        {"product_type": '{"customer_profile":{"extra":"Private marker"}}'},
+    ],
+)
+def test_model_cannot_write_protected_customer_state(values):
+    from ai_seller_core.dialog.llm_node_executor import (
+        parse_llm_node_execution,
+        to_variable_updates,
+    )
+
+    node = next(n for n in _snapshot_model().nodes if n.id == "collect")
+    with pytest.raises(LLMNodeExecutionError):
+        parse_llm_node_execution(
+            json.dumps(
+                {
+                    "stage_complete": False,
+                    "outcome": None,
+                    "response_text": "Continue",
+                    "extracted_values": values,
+                }
+            ),
+            node,
+        )
+    execution = LLMNodeExecution(
+        response_text="Continue", stage_complete=False, outcome=None, extracted_values=values
+    )
+    with pytest.raises(LLMNodeExecutionError):
+        to_variable_updates(execution, node=node, scenario_id="recommend")

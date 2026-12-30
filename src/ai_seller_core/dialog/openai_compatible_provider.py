@@ -22,7 +22,11 @@ from ai_seller_core.dialog.provider_errors import (
     LLMProviderTemporaryError,
 )
 from ai_seller_core.dialog.runtime import ModelTurn, ToolCall
-from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.persistence.safe_json import (
+    project_ai_data,
+    project_ai_history,
+    redact_sensitive_data,
+)
 
 
 class ModelCatalogCache:
@@ -67,14 +71,14 @@ class OpenAICompatibleProvider:
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[str, str]]:
         safe_messages = [
             redact_sensitive_data(
-                message,
+                project_ai_data(message),
                 mask_personal_data=True,
                 preserve_commercial_numbers=isinstance(message, dict)
                 and message.get("role") == "tool",
             )
-            for message in messages
+            for message in project_ai_history(messages)
         ]
-        safe_tools = redact_sensitive_data(tools, mask_personal_data=True)
+        safe_tools = redact_sensitive_data(project_ai_data(tools), mask_personal_data=True)
         if not all(isinstance(message, dict) for message in safe_messages):
             raise TypeError("LLM messages must be a list of objects")
         if not isinstance(safe_tools, list) or not all(
@@ -273,7 +277,7 @@ class OpenAICompatibleProvider:
         elif any(message.get("tool_calls") for message in prepared_messages):
             request_body["tool_choice"] = "none"
         if response_format is not None:
-            request_body["response_format"] = response_format
+            request_body["response_format"] = project_ai_data(response_format)
 
         response = await self._request(
             "POST",
@@ -290,7 +294,7 @@ class OpenAICompatibleProvider:
             raise ValueError("Embedding texts must be a non-empty string list")
         if self._model_id is None:
             raise LLMProviderCallError("Embedding model ID is not configured")
-        safe_texts = redact_sensitive_data(texts, mask_personal_data=True)
+        safe_texts = redact_sensitive_data(project_ai_data(texts), mask_personal_data=True)
         if not isinstance(safe_texts, list) or not all(
             isinstance(text, str) for text in safe_texts
         ):
@@ -336,7 +340,7 @@ class OpenAICompatibleProvider:
         if response_format is not None:
             inputs.append(
                 json.dumps(
-                    response_format,
+                    project_ai_data(response_format),
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )

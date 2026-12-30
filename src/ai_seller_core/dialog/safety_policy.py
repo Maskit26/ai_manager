@@ -80,3 +80,13 @@ def append_server_safety_instructions(system_prompt: str) -> str:
     if not prompt:
         return SERVER_SAFETY_INSTRUCTIONS
     return f"{prompt}\n\n{SERVER_SAFETY_INSTRUCTIONS}"
+
+
+CUSTOMER_COLLECTION_COMPLETED_INSTRUCTIONS = (
+    "\nThe backend has completed the required customer contact form and data-processing "
+    "consent. Do not collect the customer's contact fields again. Customer profile, "
+    "contact verification, form completion and form consent are backend-owned and "
+    "must not be extracted as scenario variables. Continue extracting business intent "
+    "and using stage_complete for the scenario goal. The form does not verify a contact "
+    "or confirm an application."
+)

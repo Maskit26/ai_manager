@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ai_seller_core.core.validation import ValidationIssue, format_field_path
+from ai_seller_core.persistence.safe_json import is_protected_customer_field
 
 NonEmptyString = Annotated[str, Field(min_length=1)]
 
@@ -451,6 +452,16 @@ def _validate_scenario(
                                 (*scenario_path, "nodes", node_index_by_id[node.id], "id"),
                             ),
                             reason="Extraction schema keys must be unique within a node",
+                        )
+                    ],
+                )
+            if any(is_protected_customer_field(key) for key in extraction_keys):
+                raise ScenarioGraphValidationError(
+                    "Customer contact, consent and verification fields are backend-owned",
+                    details=[
+                        ValidationIssue(
+                            field=format_field_path("scenario_graph", node_path),
+                            reason="Use the backend contact collection, not LLM extraction",
                         )
                     ],
                 )

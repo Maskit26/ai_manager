@@ -20,7 +20,11 @@ from ai_seller_core.persistence.models import (
     DialogVariable,
     DomainEvent,
 )
-from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.persistence.safe_json import (
+    contains_protected_customer_data,
+    is_protected_customer_field,
+    redact_sensitive_data,
+)
 from ai_seller_core.persistence.session_lease import (
     SessionLease,
     acquire_session_lease,
@@ -191,9 +195,7 @@ async def open_or_resume_session(
                 )
             )
             if release is None:
-                raise LookupError(
-                    f"Active agent release {agent.active_release_id!r} was not found"
-                )
+                raise LookupError(f"Active agent release {agent.active_release_id!r} was not found")
             release_snapshot = await get_verified_release_runtime_snapshot(db, release)
             graph = validate_scenario_graph(release_snapshot.get("scenario_graph"))
             if not is_resumable_llm_cursor(
@@ -340,6 +342,11 @@ async def commit_turn(
         raise ValueError("Each outbound message must have exactly one outbox intent")
     if (active_scenario_id is None) != (active_node_id is None):
         raise ValueError("LLM cursor scenario and node must be set together")
+    if any(
+        is_protected_customer_field(update.key) or contains_protected_customer_data(update.value)
+        for update in variable_updates
+    ):
+        raise ValueError("Customer contact and consent state cannot be written as dialog variables")
 
     await assert_current_fence(db, lease=lease)
     dialog = await db.scalar(

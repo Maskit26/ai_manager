@@ -4,7 +4,13 @@ from decimal import Decimal
 from typing import Protocol
 
 from ai_seller_core.dialog.safety_policy import SERVER_SAFETY_INSTRUCTIONS
-from ai_seller_core.persistence.safe_json import redact_sensitive_data
+from ai_seller_core.persistence.safe_json import (
+    contains_protected_customer_data,
+    project_ai_data,
+    project_ai_history,
+    project_ai_variables,
+    redact_sensitive_data,
+)
 
 
 @dataclass(frozen=True)
@@ -19,6 +25,7 @@ class InboundMessage:
     variables: dict[str, object] = field(default_factory=dict)
     project_currency: str | None = None
     dialog_settings: dict[str, object] = field(default_factory=dict)
+    customer_collection_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,7 +154,7 @@ class DialogRuntime:
 
         safe_message = redact_sensitive_data(cleaned_text, mask_personal_data=True)
         safe_history: list[dict[str, object]] = []
-        for item in message.history:
+        for item in project_ai_history(message.history):
             redacted = redact_sensitive_data(item, mask_personal_data=True)
             if not isinstance(redacted, dict):
                 raise ValueError("Dialog history must contain message objects")
@@ -179,20 +186,24 @@ class DialogRuntime:
                         {
                             "id": call.call_id,
                             "name": call.name,
-                            "arguments": call.arguments,
+                            "arguments": project_ai_variables(call.arguments),
                         }
                         for call in turn.tool_calls
                     ],
                 }
             )
             for call in turn.tool_calls:
-                result = await self.tools.execute(
-                    project_id=message.project_id,
-                    session_id=message.session_id,
-                    call=call,
+                result = (
+                    {"outcome": "unavailable", "error_code": "tool_not_permitted"}
+                    if contains_protected_customer_data(call.arguments)
+                    else await self.tools.execute(
+                        project_id=message.project_id,
+                        session_id=message.session_id,
+                        call=call,
+                    )
                 )
                 safe_result = redact_sensitive_data(
-                    result,
+                    project_ai_data(result),
                     mask_personal_data=True,
                 )
                 if not isinstance(safe_result, dict):
