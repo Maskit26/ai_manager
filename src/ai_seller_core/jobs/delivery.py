@@ -49,6 +49,9 @@ class ChannelSenderRegistry:
             raise DeliveryPermanentError(
                 f"No channel sender is registered for provider {provider!r}"
             )
+        if "actions" in payload and getattr(sender, "supports_actions", False) is not True:
+            # Text-only adapters keep the explicit command printed in the text.
+            payload = {key: value for key, value in payload.items() if key != "actions"}
         return await sender.send(
             project_id=project_id,
             channel_id=channel_id,
@@ -80,7 +83,11 @@ class DeliveryPermanentError(Exception):
     """The request cannot be delivered without changing its data or configuration."""
 
 
-def _max_delivery_destination(external_chat_id: str, customer_id: str) -> str:
+def _max_delivery_destination(
+    external_chat_id: str, customer_id: str, *, channel_provider: str = "max"
+) -> str:
+    if channel_provider != "max":
+        return external_chat_id
     provider, separator, remainder = external_chat_id.partition(":")
     chat_type, type_separator, _ = remainder.partition(":")
     if provider != "max" or not separator or not type_separator or chat_type != "dialog":
@@ -213,7 +220,7 @@ class OutboxDelivery:
                     content.get("dialog_generation") != dialog.reopen_count
                     or content.get("dialog_version", dialog.version) != dialog.version
                     or collection is None
-                    or collection.status == "completed"
+                    or collection.status in {"completed", "skipped"}
                     or content.get("revision") != collection.revision
                 ):
                     await self._record_status(
@@ -238,6 +245,7 @@ class OutboxDelivery:
                 destination = _max_delivery_destination(
                     dialog.external_chat_id,
                     dialog.customer_id,
+                    channel_provider=channel_id.partition(":")[0],
                 )
             except DeliveryPermanentError as error:
                 await self._record_status(

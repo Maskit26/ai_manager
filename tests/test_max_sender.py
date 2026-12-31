@@ -1,4 +1,5 @@
 import asyncio
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -14,6 +15,50 @@ from ai_seller_core.jobs.delivery import (
 from ai_seller_core.jobs.max_sender import MaxChannelSender
 from ai_seller_core.jobs.production_handlers import build_production_handlers
 from ai_seller_core.persistence.models import Channel
+
+
+def test_max_sender_renders_common_actions_on_http_boundary(monkeypatch) -> None:
+    _patch_decryption(monkeypatch)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"message": {"body": {"mid": "actions-mid"}}})
+
+    payload = {
+        "text": "Continue without contacts",
+        "actions": [{"id": "skip_form", "label": "Continue", "payload": "a" * 32}],
+    }
+
+    async def verify():
+        sender = _sender(handle)
+        try:
+            assert (
+                await sender.send(
+                    project_id="project-1",
+                    channel_id="max:bot-1",
+                    destination="max:dialog:201",
+                    payload=payload,
+                    idempotency_key="common-action",
+                )
+                == "actions-mid"
+            )
+        finally:
+            await sender.client.aclose()
+
+    asyncio.run(verify())
+    assert len(requests) == 1
+    body = json.loads(requests[0].content)
+    assert "actions" not in body
+    assert body["attachments"] == [
+        {
+            "type": "inline_keyboard",
+            "payload": {
+                "buttons": [[{"type": "callback", "text": "Continue", "payload": "a" * 32}]]
+            },
+        }
+    ]
+    assert payload["actions"][0]["id"] == "skip_form"
 
 
 class _ChannelSession:

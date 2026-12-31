@@ -478,14 +478,14 @@ class CustomerContactCollection(Base):
             "project_id",
             "customer_id",
             unique=True,
-            postgresql_where=text("status <> 'completed'"),
+            postgresql_where=text("status IN ('pending', 'collecting')"),
         ),
         Index(
             "uq_customer_collections_pending_identity",
             "project_id",
             "identity_id",
             unique=True,
-            postgresql_where=text("status <> 'completed'"),
+            postgresql_where=text("status IN ('pending', 'collecting')"),
         ),
         ForeignKeyConstraint(
             ["project_id", "customer_id"],
@@ -519,7 +519,7 @@ class CustomerContactCollection(Base):
         CheckConstraint("schema_revision >= 1", name="ck_customer_collections_schema_revision"),
         CheckConstraint("dialog_generation >= 0", name="ck_customer_collections_generation"),
         CheckConstraint(
-            "status IN ('pending', 'collecting', 'completed')",
+            "status IN ('pending', 'collecting', 'completed', 'skipped')",
             name="ck_customer_collections_status",
         ),
         CheckConstraint(
@@ -531,12 +531,15 @@ class CustomerContactCollection(Base):
             name="ck_customer_collections_values_object",
         ),
         CheckConstraint(
-            "(status = 'completed' AND next_field IS NULL "
+            "((status = 'completed' AND next_field IS NULL "
             "AND accepted_values = '{}'::jsonb AND completed_at IS NOT NULL "
             "AND consent_accepted_at IS NOT NULL AND consent_action_ref IS NOT NULL) "
-            "OR (status <> 'completed' AND next_field IS NOT NULL "
+            "OR (status IN ('pending', 'collecting') AND next_field IS NOT NULL "
             "AND completed_at IS NULL AND consent_accepted_at IS NULL "
-            "AND consent_action_ref IS NULL)",
+            "AND consent_action_ref IS NULL)) AND skipped_at IS NULL "
+            "OR (status = 'skipped' AND next_field IS NULL AND accepted_values = '{}'::jsonb "
+            "AND skipped_at IS NOT NULL AND completed_at IS NULL "
+            "AND consent_accepted_at IS NULL AND consent_action_ref IS NULL)",
             name="ck_customer_collections_completion_proof",
         ),
     )
@@ -556,6 +559,7 @@ class CustomerContactCollection(Base):
     consent_action_ref: Mapped[str | None] = mapped_column(String(200))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    skipped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_field: Mapped[str | None] = mapped_column(String(20), default="name")
     accepted_values: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

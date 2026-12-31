@@ -43,12 +43,16 @@ from ai_seller_core.persistence.customer_service import (
     accept_customer_collection_answer,
     bind_session_customer,
     customer_collection_ready,
+    customer_collection_skipped,
     customer_context_closed_at,
     customer_pending_context,
     customer_pending_context_matches,
+    dialog_customer_identity,
     enqueue_customer_pending_event,
+    is_customer_collection_skip_text,
     prepare_customer_collection_question,
     resolve_inbound_customer,
+    skip_inbox_customer_collection,
 )
 from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
 from ai_seller_core.persistence.escalation_service import (
@@ -63,7 +67,6 @@ from ai_seller_core.persistence.models import (
     AgentRelease,
     Channel,
     ChatMessage,
-    CustomerIdentity,
     DialogSession,
     InboxEvent,
     OutboxMessage,
@@ -285,7 +288,8 @@ async def _deliver_collection_question(
             return
         dialog = await db.get(DialogSession, context.session_id)
         text = (
-            "Для продолжения напишите боту в личный чат."
+            "Для заполнения контактов напишите боту в личный чат. "
+            "Чтобы продолжить без контактов, отправьте «Пропустить форму»."
             if exc.code == "customer_collection_private_chat_required"
             else "Форма контактов пока недоступна. Пожалуйста, обратитесь к продавцу."
         )
@@ -324,18 +328,25 @@ async def _deliver_collection_question(
         return
     content = question.content
     text = content["text"]
+    if "«Пропустить форму»" not in text:
+        text += "\nЧтобы продолжить без контактов, отправьте «Пропустить форму»."
     if "consent" in content:
         text += "\n" + content["consent"]["text"]
     if error:
         text = error + "\n" + text
     body: dict[str, Any] = {"text": text}
-    labels = {"skip": "Пропустить", "accept": "Согласен", "decline": "Не согласен"}
-    buttons = [
-        {"type": "callback", "text": labels[action], "payload": token}
+    labels = {
+        "skip": "Пропустить",
+        "accept": "Согласен",
+        "decline": "Не согласен",
+        "skip_form": "Продолжить без контактов",
+    }
+    actions = [
+        {"id": action, "label": labels[action], "payload": token}
         for action, token in content.get("actions", {}).items()
     ]
-    if buttons:
-        body["attachments"] = [{"type": "inline_keyboard", "payload": {"buttons": [buttons]}}]
+    if actions:
+        body["actions"] = actions
     delivery = await enqueue_outbound_message(
         db,
         project_id=context.project_id,
@@ -356,30 +367,42 @@ async def _deliver_collection_question(
 
 
 async def _gate_customer_input(
-    db: AsyncSession, *, event: InboxEvent, context: SessionContext
+    db: AsyncSession,
+    *,
+    event: InboxEvent,
+    context: SessionContext,
+    decision: dict[str, bool] | None = None,
 ) -> bool:
     """Consume service answers or park business input before constructing any AI objects."""
     dialog = await db.get(DialogSession, context.session_id)
     event.session_id = dialog.id
     channel = await db.get(Channel, (event.project_id, event.channel_id))
-    identity = await db.scalar(
-        select(CustomerIdentity).where(
-            CustomerIdentity.project_id == event.project_id,
-            CustomerIdentity.customer_id == dialog.customer_record_id,
-            CustomerIdentity.channel_type == channel.provider,
-            (
-                CustomerIdentity.id == dialog.customer_id.removeprefix("website:")
-                if channel.provider == "website"
-                else CustomerIdentity.external_user_id == dialog.customer_id.removeprefix("max:")
-            ),
-        )
-    )
+    identity = await dialog_customer_identity(db, dialog=dialog, channel=channel)
     ready = identity is not None and await customer_collection_ready(
         db,
         project_id=event.project_id,
         customer_id=dialog.customer_record_id,
         identity_id=identity.id,
     )
+    skipped = identity is not None and await customer_collection_skipped(
+        db,
+        project_id=event.project_id,
+        customer_id=dialog.customer_record_id,
+        identity_id=identity.id,
+    )
+    if decision is not None:
+        decision.update(ready=ready, skipped=skipped)
+    allowed = ready or skipped
+    if event.event_type == "message" and is_customer_collection_skip_text(
+        event.normalized_event.get("text")
+    ):
+        # Whole-form refusal is independent of channel and current field.
+        await skip_inbox_customer_collection(db, inbox_event_id=event.id)
+        event.status = "processed"
+        event.last_error = "customer_collection_answer"
+        event.processed_at = datetime.now(UTC)
+        event.normalized_event = {**event.normalized_event, "text": ""}
+        return True
     questions = (
         await db.scalars(
             select(ChatMessage)
@@ -409,14 +432,18 @@ async def _gate_customer_input(
         )
     if question is None and not event.normalized_event.get("customer_pending"):
         question = next((q for q in questions if q.created_at <= event.received_at), None)
-        if ready and question is not None:
-            completed_at = await db.scalar(
-                select(CustomerContactCollection.completed_at).where(
+        if allowed and question is not None:
+            decided_at = await db.scalar(
+                select(
+                    func.coalesce(
+                        CustomerContactCollection.completed_at, CustomerContactCollection.skipped_at
+                    )
+                ).where(
                     CustomerContactCollection.id == question.content.get("collection_id"),
                     CustomerContactCollection.project_id == event.project_id,
                 )
             )
-            if completed_at is not None and event.received_at > completed_at:
+            if decided_at is not None and event.received_at > decided_at:
                 question = None
     if question is not None or bound is not None:
         if (
@@ -447,7 +474,7 @@ async def _gate_customer_input(
         event.normalized_event = {**event.normalized_event, "text": ""}
         return True
     oldest_ready_input = None
-    if ready:
+    if allowed:
         oldest_ready_input = await enqueue_customer_pending_event(
             db, dialog=dialog, current_event_id=event.id
         )
@@ -475,7 +502,7 @@ async def _gate_customer_input(
         e for e in earlier if await customer_pending_context_matches(db, event=e, dialog=dialog)
     ]
     if (
-        ready
+        allowed
         and oldest_ready_input in (None, event.id)
         and (not earlier or (event.received_at, event.id) < (earlier[0].received_at, earlier[0].id))
     ):
@@ -494,7 +521,7 @@ async def _gate_customer_input(
     event.status = "waiting_customer"
     event.processed_at = None
     event.last_error = None
-    if ready:
+    if allowed:
         await enqueue_customer_pending_event(db, dialog=dialog)
     else:
         await _deliver_collection_question(db, event=event, context=context)
@@ -666,8 +693,9 @@ def build_inbound_event_handler(
                 bind_session_customer(
                     dialog, customer=customer, external_customer_id=command.customer_id
                 )
+            collection_decision: dict[str, bool] = {}
             if not customer_limit_exceeded and await _gate_customer_input(
-                db, event=event, context=context
+                db, event=event, context=context, decision=collection_decision
             ):
                 await release_session_lease(db, lease=context.lease)
                 return
@@ -881,6 +909,8 @@ def build_inbound_event_handler(
                     dialog_settings=dialog_settings.model_dump(mode="json"),
                     correlation_id=correlation_id,
                     lease_seconds=lease_seconds,
+                    customer_collection_ready=collection_decision.get("ready", False),
+                    customer_collection_skipped=collection_decision.get("skipped", False),
                 )
         except asyncio.CancelledError:
             await _reset_inbox_event_for_retry(
@@ -1185,6 +1215,8 @@ async def _respond_with_heartbeat(
     dialog_settings: dict[str, object],
     correlation_id: str,
     lease_seconds: int,
+    customer_collection_ready: bool = True,
+    customer_collection_skipped: bool = False,
 ) -> str | DialogRuntimeResult:
     task = asyncio.create_task(
         runtime.respond(
@@ -1197,7 +1229,8 @@ async def _respond_with_heartbeat(
                 active_scenario_id=getattr(context, "active_scenario_id", None),
                 active_node_id=getattr(context, "active_node_id", None),
                 variables=project_ai_variables(getattr(context, "variables", {})),
-                customer_collection_ready=True,
+                customer_collection_ready=customer_collection_ready,
+                customer_collection_skipped=customer_collection_skipped,
                 project_currency=project_currency,
                 dialog_settings=dialog_settings,
             )

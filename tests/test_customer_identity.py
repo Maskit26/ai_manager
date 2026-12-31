@@ -34,7 +34,7 @@ from ai_seller_core.dialog.settings import (
     CollectionSettingsPatch,
 )
 from ai_seller_core.jobs import inbox_handler
-from ai_seller_core.jobs.delivery import build_outbox_delivery_handler
+from ai_seller_core.jobs.delivery import ChannelSenderRegistry, build_outbox_delivery_handler
 from ai_seller_core.jobs.development_handlers import ApiEventDecoder, IdentityMessageSanitizer
 from ai_seller_core.jobs.inbox import ingest_channel_event
 from ai_seller_core.jobs.production_handlers import build_production_handlers
@@ -50,10 +50,12 @@ from ai_seller_core.persistence.customer_service import (
     accept_customer_collection_answer,
     bind_session_customer,
     customer_collection_ready,
+    customer_collection_skipped,
     issue_collection_context,
     prepare_customer_collection_question,
     resolve_customer_identity,
     resolve_inbound_customer,
+    skip_customer_collection,
     submit_customer_collection,
     update_collection_settings,
 )
@@ -1840,6 +1842,10 @@ def test_customer_gate_postgresql(monkeypatch) -> None:
                     [
                         Channel(project_id=project_id, channel_id="max", provider="max"),
                         Channel(project_id=project_id, channel_id="site", provider="website"),
+                        Channel(project_id=project_id, channel_id="plain:demo", provider="plain"),
+                        Channel(
+                            project_id=project_id, channel_id="buttons:demo", provider="buttons"
+                        ),
                     ]
                 )
                 agent = Agent(project_id=project_id, status="active")
@@ -2018,10 +2024,12 @@ def test_customer_gate_postgresql(monkeypatch) -> None:
                             select(OutboxMessage).where(OutboxMessage.chat_message_id == consent.id)
                         )
                     ).all()
-                    assert (
-                        form_outbox[0].payload["attachments"][0]["payload"]["buttons"][0][0]["type"]
-                        == "callback"
-                    )
+                assert "attachments" not in form_outbox[0].payload
+                assert form_outbox[0].payload["actions"][0]["id"] == "accept"
+                assert (
+                    form_outbox[0].payload["actions"][0]["payload"]
+                    == consent.content["actions"]["accept"]
+                )
                 accepted = await accept("810", consent.content["actions"]["accept"], callback=True)
                 await run(accepted)
                 await run(accepted)
@@ -2323,6 +2331,485 @@ def test_customer_gate_postgresql(monkeypatch) -> None:
                 await run_resume(changed_original)
                 assert (await event_state(changed_original)).status == "ignored"
                 assert len(provider.requests) == before_stale
+
+                # Whole-form refusal is a separate, durable decision. It neither
+                # completes the form nor gives consent or verifies a contact.
+                for sender, callback in (("990", True), ("991", False)):
+                    before_skip = len(provider.requests)
+                    original = await accept(sender, "What are your business hours?")
+                    await run(original)
+                    skipped_session = (await event_state(original)).session_id
+                    question = await current_question(skipped_session)
+                    assert "skip_form" in question.content["actions"]
+                    if not callback:
+                        await run(await accept(sender, "PRIVATE_DRAFT_SKIP_NAME"))
+                        question = await current_question(skipped_session)
+                        assert question.content["field"] == "phone"
+                    refusal = await accept(
+                        sender,
+                        question.content["actions"]["skip_form"]
+                        if callback
+                        else "Пропустить форму",
+                        callback=callback,
+                    )
+                    await run(refusal)
+                    await run(refusal)
+                    assert len(provider.requests) == before_skip
+                    async with factory() as db, db.begin():
+                        record = await db.scalar(
+                            select(CustomerContactCollection).where(
+                                CustomerContactCollection.session_id == skipped_session
+                            )
+                        )
+                        customer = await db.get(Customer, record.customer_id)
+                        identity = await db.get(CustomerIdentity, record.identity_id)
+                        assert record.status == "skipped" and record.skipped_at is not None
+                        assert record.next_field is None and record.accepted_values == {}
+                        assert record.completed_at is None and record.consent_accepted_at is None
+                        assert record.consent_action_ref is None
+                        assert customer.profile == {} and customer.consent_status == "pending"
+                        assert customer.active_collection_id is None
+                        assert identity.verification_status == "unverified"
+                        assert await customer_collection_skipped(
+                            db,
+                            project_id=project_id,
+                            customer_id=customer.id,
+                            identity_id=identity.id,
+                        )
+                        assert not await customer_collection_ready(
+                            db,
+                            project_id=project_id,
+                            customer_id=customer.id,
+                            identity_id=identity.id,
+                        )
+                        assert (
+                            await db.scalar(
+                                select(func.count())
+                                .select_from(AuditLog)
+                                .where(
+                                    AuditLog.action == "customer.collection.skipped",
+                                    AuditLog.entity_id == customer.id,
+                                )
+                            )
+                            == 1
+                        )
+                    resumed = await run_resume(original)
+                    assert len(provider.requests) == before_skip + 1
+                    # Simulate a lost worker acknowledgement after the business
+                    # turn committed, rather than trying to claim a completed job.
+                    async with factory() as db, db.begin():
+                        retry = await db.get(BackgroundJob, resumed.id)
+                        retry.status = "pending"
+                        retry.lease_owner = None
+                        retry.lease_until = None
+                        retry.available_at = datetime.now(UTC)
+                    await execute_job(retry)
+                    assert len(provider.requests) == before_skip + 1
+                    await run(await accept(sender, "Продолжить без контактов"))
+                    assert len(provider.requests) == before_skip + 1
+                    captured = json.dumps(provider.requests[before_skip:], ensure_ascii=False)
+                    assert "What are your business hours?" in captured
+                    assert (
+                        "explicitly chose to continue without sharing contact details" in captured
+                    )
+                    assert "The backend has completed" not in captured
+                    assert "PRIVATE_DRAFT_SKIP_NAME" not in captured
+                    await run(await accept(sender, "And what is the price?"))
+                    assert len(provider.requests) == before_skip + 2
+                    await close(skipped_session)
+                    await run(await accept(sender, "Are you open tomorrow?"))
+                    assert len(provider.requests) == before_skip + 3
+                    assert (await current_question(skipped_session)).id == question.id
+
+                async def issue_skip_buyer(sender):
+                    async with factory() as db, db.begin():
+                        project = await db.scalar(
+                            select(Project).where(Project.id == project_id).with_for_update()
+                        )
+                        receipt = await issue_collection_context(
+                            db,
+                            project=project,
+                            channel=await db.get(Channel, (project_id, "site")),
+                            external_user_id=sender,
+                            external_chat_id=f"site:{sender}",
+                        )
+                        return BuyerContext.model_validate(receipt["context"])
+
+                buyer_skip = await issue_skip_buyer("site-skip")
+                site_original = await accept(
+                    f"website:{buyer_skip.identity_id}",
+                    "How much is a television?",
+                    channel="site",
+                    chat=buyer_skip.external_chat_id,
+                )
+                await run(site_original)
+                with pytest.raises(RuntimeError, match="rollback-skip"):
+                    async with factory() as db, db.begin():
+                        await skip_customer_collection(
+                            db,
+                            context=buyer_skip,
+                            expected_revision=1,
+                            idempotency_key="rollback-skip",
+                        )
+                        raise RuntimeError("rollback-skip")
+                async with factory() as db, db.begin():
+                    assert (
+                        await db.get(CustomerContactCollection, buyer_skip.collection_id)
+                    ).status == "pending"
+
+                app = FastAPI()
+                app.include_router(router)
+                register_exception_handlers(app)
+
+                async def skip_api_session():
+                    async with factory() as db:
+                        yield db
+
+                app.dependency_overrides[get_session] = skip_api_session
+                skip_path = next(
+                    path
+                    for path in app.openapi()["paths"]
+                    if path.endswith("/chat/customer-collection/skip")
+                )
+                token = create_buyer_token(
+                    buyer_skip, expires_at=datetime.now(UTC) + timedelta(minutes=20)
+                )
+                headers = {
+                    "Authorization": f"Bearer {token}",
+                    "If-Match": '"1"',
+                    "Idempotency-Key": "skip-once",
+                }
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    described = await client.get(skip_path.removesuffix("/skip"), headers=headers)
+                    assert described.status_code == 200
+                    assert any(
+                        action["action"] == "skip_form" for action in described.json()["actions"]
+                    )
+                    for missing in ("If-Match", "Idempotency-Key"):
+                        result = await client.post(
+                            skip_path,
+                            headers={k: v for k, v in headers.items() if k != missing},
+                            json={},
+                        )
+                        assert result.status_code == 428
+                    assert (
+                        await client.post(
+                            skip_path,
+                            headers=headers,
+                            json={"verification_status": "verified", "completed": True},
+                        )
+                    ).status_code == 422
+                    results = await asyncio.gather(
+                        *(client.post(skip_path, headers=headers, json={}) for _ in range(2))
+                    )
+                    assert [response.status_code for response in results] == [200, 200]
+                    assert results[0].json() == results[1].json()
+                    assert results[0].json()["status"] == "skipped"
+                    assert (
+                        await client.post(
+                            skip_path, headers={**headers, "Idempotency-Key": "stale-skip"}, json={}
+                        )
+                    ).status_code == 409
+                count_before_site = len(provider.requests)
+                await run_resume(site_original)
+                assert len(provider.requests) == count_before_site + 1
+                async with factory() as db, db.begin():
+                    saved_skip = await db.get(CustomerContactCollection, buyer_skip.collection_id)
+                    assert saved_skip.revision == 2
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(AuditLog)
+                            .where(
+                                AuditLog.action == "customer.collection.skipped",
+                                AuditLog.entity_id == buyer_skip.customer_id,
+                            )
+                        )
+                        == 1
+                    )
+                # A refreshed context reuses the refusal without displaying another form.
+                refreshed_skip = await issue_skip_buyer("site-skip")
+                assert refreshed_skip.collection_id == buyer_skip.collection_id
+                await run(
+                    await accept(
+                        f"website:{buyer_skip.identity_id}",
+                        "Where is your office?",
+                        channel="site",
+                        chat=buyer_skip.external_chat_id,
+                    )
+                )
+                assert len(provider.requests) == count_before_site + 2
+
+                # Different operations with different keys still compete on one revision.
+                race_buyer = await issue_skip_buyer("skip-submit-race")
+
+                async def race_choice(skip):
+                    try:
+                        async with factory() as db, db.begin():
+                            if skip:
+                                await skip_customer_collection(
+                                    db,
+                                    context=race_buyer,
+                                    expected_revision=1,
+                                    idempotency_key="race-skip",
+                                )
+                            else:
+                                await submit_customer_collection(
+                                    db,
+                                    context=race_buyer,
+                                    expected_revision=1,
+                                    idempotency_key="race-submit",
+                                    values={
+                                        "name": "Race customer",
+                                        "phone": "+79991234567",
+                                        "email": None,
+                                    },
+                                    consent_version="gate-v1",
+                                    accepted=True,
+                                )
+                        return 200
+                    except CustomerCollectionError as exc:
+                        return exc.status_code
+
+                assert sorted(await asyncio.gather(race_choice(True), race_choice(False))) == [
+                    200,
+                    409,
+                ]
+                async with factory() as db, db.begin():
+                    record = await db.get(CustomerContactCollection, race_buyer.collection_id)
+                    customer = await db.get(Customer, race_buyer.customer_id)
+                    assert record.revision == 2
+                    assert record.status in {"completed", "skipped"}
+                    assert (customer.consent_status == "accepted") == (record.status == "completed")
+                    assert bool(customer.profile) == (record.status == "completed")
+
+                # Skipped collections cannot masquerade as completed profile evidence.
+                with pytest.raises(DBAPIError):
+                    async with factory() as db, db.begin():
+                        customer = await db.get(Customer, buyer_skip.customer_id)
+                        customer.active_collection_id = buyer_skip.collection_id
+                        await db.flush()
+
+                # A late website refusal may save the decision, but cannot reopen
+                # the closed dialog or resume its old business input.
+                late_skip = await issue_skip_buyer("late-skip")
+                late_original = await accept(
+                    f"website:{late_skip.identity_id}",
+                    "Is this still available?",
+                    channel="site",
+                    chat=late_skip.external_chat_id,
+                )
+                await run(late_original)
+                await close(late_skip.session_id)
+                before_late_skip = len(provider.requests)
+                async with factory() as db, db.begin():
+                    await skip_customer_collection(
+                        db,
+                        context=late_skip,
+                        expected_revision=1,
+                        idempotency_key="late-skip",
+                    )
+                async with factory() as db, db.begin():
+                    assert (await db.get(DialogSession, late_skip.session_id)).state == "closed"
+                    assert (await db.get(InboxEvent, late_original)).status == "ignored"
+                    assert not await db.scalar(
+                        select(BackgroundJob.id).where(
+                            BackgroundJob.idempotency_key.like(f"customer-resume:{late_original}:%")
+                        )
+                    )
+                assert len(provider.requests) == before_late_skip
+
+                # Voluntarily submitting a valid form later still requires consent
+                # and replaces skipped with genuine completed evidence atomically.
+                async with factory() as db, db.begin():
+                    completed = await submit_customer_collection(
+                        db,
+                        context=refreshed_skip,
+                        expected_revision=2,
+                        idempotency_key="voluntary-after-skip",
+                        values={
+                            "name": "Voluntary customer",
+                            "phone": "+79991234567",
+                            "email": None,
+                        },
+                        consent_version="gate-v1",
+                        accepted=True,
+                    )
+                    assert completed["status"] == "completed"
+                    record = await db.get(CustomerContactCollection, refreshed_skip.collection_id)
+                    assert record.skipped_at is None and record.consent_accepted_at is not None
+                assert len(provider.requests) == before_late_skip
+
+                # The website text command has the same semantics as its form button.
+                web_text = await issue_skip_buyer("website-text-command")
+                before_web_text = len(provider.requests)
+                web_original = await accept(
+                    f"website:{web_text.identity_id}",
+                    "What time do you open?",
+                    channel="site",
+                    chat=web_text.external_chat_id,
+                )
+                await run(web_original)
+                web_skip = await accept(
+                    f"website:{web_text.identity_id}",
+                    "Пропустить форму",
+                    channel="site",
+                    chat=web_text.external_chat_id,
+                )
+                await run(web_skip)
+                assert len(provider.requests) == before_web_text
+                await run_resume(web_original)
+                assert len(provider.requests) == before_web_text + 1
+                async with factory() as db, db.begin():
+                    assert (await db.get(Customer, web_text.customer_id)).profile == {}
+                    assert (
+                        await db.get(CustomerContactCollection, web_text.collection_id)
+                    ).status == "skipped"
+
+                class AdapterSender:
+                    def __init__(self, *, supports_actions=False):
+                        self.supports_actions = supports_actions
+                        self.calls = []
+
+                    async def send(self, **kwargs):
+                        self.calls.append(kwargs)
+                        return uuid4().hex
+
+                plain_sender = AdapterSender()
+                button_sender = AdapterSender(supports_actions=True)
+                generic_delivery = build_outbox_delivery_handler(
+                    sender=ChannelSenderRegistry({"plain": plain_sender, "buttons": button_sender}),
+                    session_factory=factory,
+                )
+
+                # Opaque chat/user identifiers require no MAX formatting. An
+                # unknown privacy scope permits refusal, never contact collection.
+                before_plain = len(provider.requests)
+                plain_chat = "opaque-room-without-max-prefix"
+                plain_user = "plain:opaque:buyer-A"
+                plain_original = await accept(
+                    plain_user, "How much is the service?", channel="plain:demo", chat=plain_chat
+                )
+                await run(plain_original)
+                plain_session = (await event_state(plain_original)).session_id
+                async with factory() as db, db.begin():
+                    notice = await db.scalar(
+                        select(OutboxMessage)
+                        .where(OutboxMessage.session_id == plain_session)
+                        .limit(1)
+                    )
+                    assert "Пропустить форму" in notice.payload["text"]
+                await generic_delivery({"project_id": project_id, "outbox_id": notice.id})
+                assert plain_sender.calls[-1]["destination"] == plain_chat
+                assert "attachments" not in plain_sender.calls[-1]["payload"]
+                await run(
+                    await accept(
+                        plain_user,
+                        "Продолжить без контактов",
+                        channel="plain:demo",
+                        chat=plain_chat,
+                    )
+                )
+                assert len(provider.requests) == before_plain
+                await run_resume(plain_original)
+                assert len(provider.requests) == before_plain + 1
+                async with factory() as db, db.begin():
+                    skipped = await db.scalar(
+                        select(CustomerContactCollection).where(
+                            CustomerContactCollection.session_id == plain_session
+                        )
+                    )
+                    assert skipped.status == "skipped"
+                    assert (await db.get(Customer, skipped.customer_id)).profile == {}
+
+                # Private text-only adapters can also fill the ordinary form
+                # using explicit field actions, without callback buttons or AI.
+                plain_private = "plain:dialog:opaque-private-room"
+                private_user = "plain:opaque:buyer-B"
+                private_original = await accept(
+                    private_user,
+                    "Which services do you offer?",
+                    channel="plain:demo",
+                    chat=plain_private,
+                )
+                await run(private_original)
+                private_session = (await event_state(private_original)).session_id
+                private_question = await current_question(private_session)
+                async with factory() as db, db.begin():
+                    question_outbox = await db.scalar(
+                        select(OutboxMessage).where(
+                            OutboxMessage.chat_message_id == private_question.id
+                        )
+                    )
+                    assert question_outbox.payload["actions"]
+                await generic_delivery({"project_id": project_id, "outbox_id": question_outbox.id})
+                assert "actions" not in plain_sender.calls[-1]["payload"]
+                assert "attachments" not in plain_sender.calls[-1]["payload"]
+                assert "Пропустить форму" in plain_sender.calls[-1]["payload"]["text"]
+                for value in (
+                    "PRIVATE_TEXT_ONLY_CUSTOMER",
+                    "+79991234567",
+                    "Пропустить email",
+                    "Согласен",
+                ):
+                    await run(
+                        await accept(private_user, value, channel="plain:demo", chat=plain_private)
+                    )
+                before_private_resume = len(provider.requests)
+                await run_resume(private_original)
+                assert len(provider.requests) == before_private_resume + 1
+                assert "PRIVATE_TEXT_ONLY_CUSTOMER" not in json.dumps(
+                    provider.requests, ensure_ascii=False
+                )
+                async with factory() as db, db.begin():
+                    filled = await db.scalar(
+                        select(CustomerContactCollection).where(
+                            CustomerContactCollection.session_id == private_session
+                        )
+                    )
+                    assert filled.status == "completed" and filled.consent_action_ref.startswith(
+                        "inbox:"
+                    )
+                    assert (await db.get(Customer, filled.customer_id)).profile["email"] is None
+
+                # Callback classification belongs to adapters: their raw update
+                # type need not be MAX's message_callback.
+                button_user = "buttons:opaque:buyer-C"
+                button_chat = "buttons:dialog:opaque-button-room"
+                button_original = await accept(
+                    button_user, "Where are you located?", channel="buttons:demo", chat=button_chat
+                )
+                await run(button_original)
+                button_session = (await event_state(button_original)).session_id
+                button_question = await current_question(button_session)
+                async with factory() as db, db.begin():
+                    button_outbox = await db.scalar(
+                        select(OutboxMessage).where(
+                            OutboxMessage.chat_message_id == button_question.id
+                        )
+                    )
+                await generic_delivery({"project_id": project_id, "outbox_id": button_outbox.id})
+                assert button_sender.calls[-1]["payload"]["actions"]
+                assert "attachments" not in button_sender.calls[-1]["payload"]
+                generic_callback = await accept(
+                    button_user,
+                    button_question.content["actions"]["skip_form"],
+                    callback=True,
+                    channel="buttons:demo",
+                    chat=button_chat,
+                )
+                async with factory() as db, db.begin():
+                    callback_event = await db.get(InboxEvent, generic_callback)
+                    callback_event.normalized_event = {
+                        **callback_event.normalized_event,
+                        "update_type": "foreign_callback_type",
+                    }
+                await run(generic_callback)
+                before_button_resume = len(provider.requests)
+                await run_resume(button_original)
+                assert len(provider.requests) == before_button_resume + 1
         finally:
             if created:
                 async with engine.begin() as connection:

@@ -1288,14 +1288,14 @@ class FormRead(BaseModel):
 
 class CollectionActionRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["skip"]
+    action: Literal["skip", "skip_form"]
     label: str
 
 
 class CollectionRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
     collection_id: str
-    status: Literal["pending", "collecting", "completed"]
+    status: Literal["pending", "collecting", "completed", "skipped"]
     next_field: Literal["name", "phone", "email", "consent"] | None
     revision: int = Field(ge=1)
     form: FormRead = Field(alias="schema")
@@ -1317,9 +1317,13 @@ class CustomerCollectionSubmit(BaseModel):
     consent: CustomerCollectionConsent
 
 
+class CustomerCollectionSkip(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
 class CustomerCollectionReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid")
     collection_id: str
-    status: Literal["pending", "collecting", "completed"]
+    status: Literal["pending", "collecting", "completed", "skipped"]
     next_field: Literal["name", "phone", "email", "consent"] | None
     revision: int = Field(ge=1)

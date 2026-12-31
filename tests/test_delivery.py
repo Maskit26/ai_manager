@@ -1,9 +1,51 @@
+import asyncio
+
 import pytest
 
 from ai_seller_core.jobs.delivery import (
+    ChannelSenderRegistry,
     DeliveryPermanentError,
     _max_delivery_destination,
 )
+
+
+@pytest.mark.parametrize("destination", ["max:dialog:opaque", "max:chat:opaque"])
+def test_other_adapter_destination_is_not_interpreted_as_max(destination):
+    assert (
+        _max_delivery_destination(destination, "plain:opaque-user", channel_provider="plain")
+        == destination
+    )
+
+
+@pytest.mark.parametrize("supports_actions", [False, True])
+def test_registry_respects_adapter_actions_capability(supports_actions):
+    class Sender:
+        async def send(self, **kwargs):
+            self.received = kwargs
+            return "sent"
+
+    sender = Sender()
+    if supports_actions:
+        sender.supports_actions = True
+    payload = {
+        "text": "To continue without contacts, send Skip form",
+        "actions": [{"id": "skip_form", "label": "Continue", "payload": "nonce"}],
+    }
+    registry = ChannelSenderRegistry({"plain": sender})
+    result = asyncio.run(
+        registry.send(
+            project_id="project",
+            channel_id="plain:channel",
+            destination="opaque-room",
+            payload=payload,
+            idempotency_key="once",
+        )
+    )
+    assert result == "sent"
+    assert sender.received["destination"] == "opaque-room"
+    assert sender.received["payload"]["text"] == payload["text"]
+    assert ("actions" in sender.received["payload"]) is supports_actions
+    assert payload["actions"][0]["id"] == "skip_form"
 
 
 @pytest.mark.parametrize(

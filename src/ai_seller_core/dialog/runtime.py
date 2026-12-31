@@ -26,6 +26,7 @@ class InboundMessage:
     project_currency: str | None = None
     dialog_settings: dict[str, object] = field(default_factory=dict)
     customer_collection_ready: bool = False
+    customer_collection_skipped: bool = False
 
 
 @dataclass(frozen=True)

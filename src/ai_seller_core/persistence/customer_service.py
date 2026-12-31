@@ -188,15 +188,20 @@ async def resolve_inbound_customer(
             raise CustomerIdentityMismatch("Invalid authenticated website identity")
         return customer
     if (
-        channel.provider != "max"
-        or provider != channel.provider
+        provider != channel.provider
         or separator != ":"
         or len(external_customer_id) > 100
-        or not external_chat_id.startswith("max:")
+        or not sender
+        or any(unicodedata.category(char).startswith("C") for char in sender)
+        or not external_chat_id
         or len(external_chat_id) > 200
-        or not sender.isascii()
-        or not sender.isdecimal()
-        or int(sender) <= 0
+        or channel.provider == "max"
+        and (
+            not external_chat_id.startswith("max:")
+            or not sender.isascii()
+            or not sender.isdecimal()
+            or int(sender) <= 0
+        )
     ):
         raise CustomerIdentityMismatch("Invalid authenticated channel sender")
     existing_dialog = await db.scalar(
@@ -697,6 +702,7 @@ async def _complete_contact_collection(
     previous = dict(customer.profile or {})
     now = datetime.now(UTC)
     record.status = "completed"
+    record.skipped_at = None
     record.next_field = None
     record.accepted_values = {}
     record.consent_accepted_at = now
@@ -810,6 +816,7 @@ async def submit_customer_collection(
         ):
             record.accepted_values = normalized
             record.status = "collecting"
+            record.skipped_at = None
             record.next_field = "consent"
             record.revision += 1
             await _flush_contact_collection(db)
@@ -854,12 +861,162 @@ async def customer_collection_ready(
     return record is not None
 
 
+async def customer_collection_skipped(
+    db: AsyncSession, *, project_id: str, customer_id: str, identity_id: str
+) -> bool:
+    """A durable refusal permits conversation without claiming contact readiness."""
+    _require_transaction(db)
+    return (
+        await db.scalar(
+            select(CustomerContactCollection.id).where(
+                CustomerContactCollection.project_id == project_id,
+                CustomerContactCollection.customer_id == customer_id,
+                CustomerContactCollection.identity_id == identity_id,
+                CustomerContactCollection.status == "skipped",
+                CustomerContactCollection.skipped_at.is_not(None),
+            )
+        )
+        is not None
+    )
+
+
+def is_customer_collection_skip_text(value: object) -> bool:
+    return isinstance(value, str) and value.strip().casefold() in {
+        "пропустить форму",
+        "продолжить без контактов",
+    }
+
+
+async def _skip_contact_collection(
+    db: AsyncSession, record: CustomerContactCollection, *, source: str
+) -> None:
+    if record.status in {"completed", "skipped"}:
+        return
+    skipped_at = await db.scalar(select(func.clock_timestamp()))
+    record.status = "skipped"
+    record.next_field = None
+    record.accepted_values = {}
+    record.skipped_at = skipped_at
+    record.revision += 1
+    project = await db.get(Project, record.project_id)
+    db.add(
+        AuditLog(
+            account_id=project.account_id,
+            project_id=record.project_id,
+            actor_id=None,
+            system_actor="customer_collection",
+            action="customer.collection.skipped",
+            entity_type="customer",
+            entity_id=record.customer_id,
+            diff={"collection_id": record.id, "revision": str(record.revision), "source": source},
+        )
+    )
+    await _flush_contact_collection(db)
+    dialog = await db.get(DialogSession, record.session_id)
+    if dialog is not None and dialog.reopen_count == record.dialog_generation:
+        await enqueue_customer_pending_event(db, dialog=dialog)
+
+
+@_private_contact_storage
+async def skip_customer_collection(
+    db: AsyncSession,
+    *,
+    context: BuyerContext,
+    expected_revision: int,
+    idempotency_key: str,
+) -> dict[str, object]:
+    record, _ = await load_buyer_collection(db, context, for_update=True)
+
+    async def apply() -> dict[str, object]:
+        _collection_revision(record, expected_revision)
+        await _skip_contact_collection(db, record, source="website")
+        return collection_receipt(record)
+
+    result, _ = await execute_idempotently(
+        db,
+        scope=_collection_scope(record, "buyer_chat"),
+        operation=f"customer.collection.skip:{record.id}",
+        key=idempotency_key,
+        request_data={"action": "skip_form"},
+        action=apply,
+    )
+    return result
+
+
+async def dialog_customer_identity(
+    db: AsyncSession, *, dialog: DialogSession, channel: Channel
+) -> CustomerIdentity | None:
+    """Use the channel's canonical sender namespace, never another adapter's prefix."""
+    provider, separator, sender = dialog.customer_id.partition(":")
+    if provider != channel.provider or not separator or not sender:
+        return None
+    if provider == "max" and (not sender.isascii() or not sender.isdecimal() or int(sender) <= 0):
+        return None
+    return await db.scalar(
+        select(CustomerIdentity).where(
+            CustomerIdentity.project_id == dialog.project_id,
+            CustomerIdentity.customer_id == dialog.customer_record_id,
+            CustomerIdentity.channel_type == channel.provider,
+            CustomerIdentity.id == sender
+            if channel.provider == "website"
+            else CustomerIdentity.external_user_id == sender,
+        )
+    )
+
+
+@_private_contact_storage
+async def skip_inbox_customer_collection(
+    db: AsyncSession, *, inbox_event_id: str
+) -> dict[str, object]:
+    """An explicit whole-form command is independent of channel and current field."""
+    event = await db.scalar(
+        select(InboxEvent).where(InboxEvent.id == inbox_event_id).with_for_update()
+    )
+    if (
+        event is None
+        or event.event_type != "message"
+        or event.status in {"ignored", "failed"}
+        or not event.session_id
+        or not is_customer_collection_skip_text(event.normalized_event.get("text"))
+    ):
+        raise CustomerCollectionError(401, "invalid_buyer_context", "Invalid collection event")
+    record, dialog, _ = await _locked_chat_collection(
+        db, project_id=event.project_id, session_id=event.session_id, require_private=False
+    )
+    if (
+        event.channel_id != dialog.channel_id
+        or event.normalized_event.get("customer_id") != dialog.customer_id
+        or event.normalized_event.get("external_chat_id") != dialog.external_chat_id
+        or dialog.state != "active"
+    ):
+        raise CustomerCollectionError(401, "customer_identity_mismatch", "Invalid chat identity")
+
+    async def apply() -> dict[str, object]:
+        event.normalized_event = {
+            **event.normalized_event,
+            "customer_collection": {"collection_id": record.id, "action": "skip_form"},
+        }
+        await _skip_contact_collection(db, record, source="inbox")
+        return collection_receipt(record)
+
+    receipt, _ = await execute_idempotently(
+        db,
+        scope=_collection_scope(record, "inbox"),
+        operation=f"customer.collection.skip:{record.id}",
+        key=event.id,
+        request_data={"inbox_event_id": event.id, "action": "skip_form"},
+        action=apply,
+    )
+    return receipt
+
+
 async def _locked_chat_collection(
     db: AsyncSession,
     *,
     project_id: str,
     session_id: str,
     refresh_schema: bool = True,
+    require_private: bool = True,
 ) -> tuple[CustomerContactCollection, DialogSession, StoredCollectionSettings]:
     _require_transaction(db)
     project = await db.scalar(
@@ -882,25 +1039,16 @@ async def _locked_chat_collection(
     if (
         dialog is None
         or channel is None
-        or channel.provider != "max"
-        or not dialog.external_chat_id.startswith("max:dialog:")
-        or not dialog.customer_id.startswith("max:")
-        or not dialog.customer_id[4:].isascii()
-        or not dialog.customer_id[4:].isdigit()
+        or require_private
+        and channel.provider != "website"
+        and not dialog.external_chat_id.startswith(f"{channel.provider}:dialog:")
     ):
         raise CustomerCollectionError(
             422,
             "customer_collection_private_chat_required",
             "A private authenticated chat is required",
         )
-    identity = await db.scalar(
-        select(CustomerIdentity).where(
-            CustomerIdentity.project_id == project_id,
-            CustomerIdentity.channel_type == channel.provider,
-            CustomerIdentity.external_user_id == dialog.customer_id[4:],
-            CustomerIdentity.customer_id == dialog.customer_record_id,
-        )
-    )
+    identity = await dialog_customer_identity(db, dialog=dialog, channel=channel)
     if identity is None:
         raise CustomerCollectionError(401, "customer_identity_mismatch", "Invalid chat identity")
     settings = await collection_settings(db, project)
@@ -961,7 +1109,7 @@ async def prepare_customer_collection_question(
         project_id=project_id,
         session_id=session_id,
     )
-    if record.status == "completed":
+    if record.status in {"completed", "skipped"}:
         return None
     if dialog.state != "active":
         raise CustomerCollectionError(409, "customer_collection_step_conflict", "Chat is closed")
@@ -997,8 +1145,10 @@ async def prepare_customer_collection_question(
     content = {
         "source": "customer_collection",
         **binding,
-        "text": QUESTIONS[record.next_field],
-        "actions": {action: uuid4().hex for action in actions},
+        "text": QUESTIONS[record.next_field]
+        + "\nЧтобы продолжить без контактов, нажмите «Продолжить без контактов» "
+        "или отправьте «Пропустить форму».",
+        "actions": {action: uuid4().hex for action in [*actions, "skip_form"]},
     }
     if record.next_field == "consent":
         content["consent"] = {"version": record.consent_version, "text": settings.consent_text}
@@ -1086,7 +1236,7 @@ async def accept_customer_collection_answer(
                 409, "customer_collection_step_conflict", "Collection dialog has changed"
             )
         if (
-            record.status == "completed"
+            record.status in {"completed", "skipped"}
             or field != record.next_field
             or binding["revision"] != record.revision
         ):
@@ -1098,11 +1248,24 @@ async def accept_customer_collection_answer(
         try:
             action = None
             value = payload.get("text")
-            if event.event_type == "callback" and payload.get("update_type") == "message_callback":
+            if event.event_type == "callback":
                 action = _collection_callback_action(value, question.content.get("actions", {}))
+            elif event.event_type == "message" and isinstance(value, str):
+                command = value.strip().casefold()
+                if field == "email" and command == "пропустить email":
+                    action = "skip"
+                elif field == "consent":
+                    action = {"согласен": "accept", "не согласен": "decline"}.get(command)
+            if action == "skip_form" or (
+                event.event_type == "message" and is_customer_collection_skip_text(value)
+            ):
+                await _skip_contact_collection(db, record, source="inbox")
+                return collection_receipt(record)
             if field == "consent":
                 if action not in {"accept", "decline"}:
-                    raise _contact_error("consent", "Подтвердите или отклоните согласие кнопкой.")
+                    raise _contact_error(
+                        "consent", "Ответьте «Согласен» / «Не согласен» или используйте кнопку."
+                    )
                 if action == "accept":
                     if set(record.accepted_values) != {"name", "phone", "email"}:
                         raise CustomerCollectionError(

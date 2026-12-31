@@ -26,7 +26,10 @@ from ai_seller_core.dialog.runtime import (
     LLMUsage,
     aggregate_llm_usage,
 )
-from ai_seller_core.dialog.safety_policy import CUSTOMER_COLLECTION_COMPLETED_INSTRUCTIONS
+from ai_seller_core.dialog.safety_policy import (
+    CUSTOMER_COLLECTION_COMPLETED_INSTRUCTIONS,
+    CUSTOMER_COLLECTION_SKIPPED_INSTRUCTIONS,
+)
 from ai_seller_core.persistence.safe_json import project_ai_history, project_ai_variables
 from ai_seller_core.scenarios.config import (
     ActionNode,
@@ -60,6 +63,7 @@ class _ScenarioState(TypedDict, total=False):
     session_id: str
     correlation_id: str
     customer_collection_ready: bool
+    customer_collection_skipped: bool
 
 
 def _history_token_limit(settings: dict[str, object]) -> int | None:
@@ -202,6 +206,7 @@ class ScenarioRuntime:
                     "session_id": message.session_id,
                     "correlation_id": message.correlation_id,
                     "customer_collection_ready": message.customer_collection_ready,
+                    "customer_collection_skipped": message.customer_collection_skipped,
                 },
                 config={"recursion_limit": 66},
             )
@@ -411,6 +416,8 @@ def _build_node(
                     agent_prompt=(
                         (agent_prompt or "") + CUSTOMER_COLLECTION_COMPLETED_INSTRUCTIONS
                         if state.get("customer_collection_ready") is True
+                        else (agent_prompt or "") + CUSTOMER_COLLECTION_SKIPPED_INSTRUCTIONS
+                        if state.get("customer_collection_skipped") is True
                         else agent_prompt
                     ),
                     agent_tone=agent_tone,

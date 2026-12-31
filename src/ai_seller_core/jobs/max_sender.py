@@ -20,6 +20,8 @@ from ai_seller_core.persistence.tenant_secret_service import decode_tenant_secre
 
 
 class MaxChannelSender:
+    supports_actions = True
+
     def __init__(
         self,
         *,
@@ -86,9 +88,7 @@ class MaxChannelSender:
             try:
                 token = decrypt_secret(
                     channel.max_bot_access_token_encrypted,
-                    context=(
-                        f"channel:{project_id}:{channel_id}:max-bot-access-token"
-                    ),
+                    context=(f"channel:{project_id}:{channel_id}:max-bot-access-token"),
                 )
             except (SecretDecryptionError, SecretEncryptionNotConfigured) as error:
                 raise DeliveryPermanentError(
@@ -102,7 +102,7 @@ class MaxChannelSender:
                 "/messages",
                 params=params,
                 headers={"Authorization": token},
-                json=payload,
+                json=self._render_payload(payload),
             )
         except (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout) as error:
             raise DeliveryRetryableError(
@@ -131,16 +131,41 @@ class MaxChannelSender:
                 "MAX accepted the request but returned an unreadable response"
             ) from error
         if not isinstance(result, dict):
-            raise DeliveryUnknownError(
-                "MAX accepted the request but returned an invalid response"
-            )
+            raise DeliveryUnknownError("MAX accepted the request but returned an invalid response")
 
         remote_id = self._remote_message_id(result)
         if remote_id is None:
-            raise DeliveryUnknownError(
-                "MAX accepted the request but returned no message ID"
-            )
+            raise DeliveryUnknownError("MAX accepted the request but returned no message ID")
         return remote_id
+
+    @staticmethod
+    def _render_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        body = dict(payload)
+        actions = body.pop("actions", None)
+        if actions is None:
+            return body
+        if not isinstance(actions, list) or any(
+            not isinstance(action, dict)
+            or any(
+                not isinstance(action.get(key), str) or not action[key]
+                for key in ("id", "label", "payload")
+            )
+            for action in actions
+        ):
+            raise DeliveryPermanentError("Channel actions are invalid")
+        if actions:
+            attachments = body.get("attachments", [])
+            if not isinstance(attachments, list):
+                raise DeliveryPermanentError("Channel attachments are invalid")
+            buttons = [
+                {"type": "callback", "text": action["label"], "payload": action["payload"]}
+                for action in actions
+            ]
+            body["attachments"] = [
+                *attachments,
+                {"type": "inline_keyboard", "payload": {"buttons": [buttons]}},
+            ]
+        return body
 
     @staticmethod
     def _destination_params(destination: str) -> dict[str, str]:

@@ -23,6 +23,7 @@ from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
     CollectionRead,
     CustomerCollectionReceipt,
+    CustomerCollectionSkip,
     CustomerCollectionSubmit,
     DialogEscalationFinishResponse,
     DialogIngressAccepted,
@@ -55,6 +56,7 @@ from ai_seller_core.persistence.authorization_service import (
 )
 from ai_seller_core.persistence.customer_service import (
     load_buyer_collection,
+    skip_customer_collection,
     submit_customer_collection,
 )
 from ai_seller_core.persistence.escalation_service import ESCALATION_CLOSING_TEXT
@@ -985,6 +987,11 @@ async def get_customer_collection(
             "schema": form_description(settings),
             "question": QUESTIONS.get(record.next_field),
             "actions": (
+                []
+                if record.status in {"completed", "skipped"}
+                else [{"action": "skip_form", "label": "Продолжить без контактов"}]
+            )
+            + (
                 [
                     {
                         "action": "skip",
@@ -1021,6 +1028,27 @@ async def post_customer_collection(
             values={"name": body.name, "phone": body.phone, "email": body.email},
             consent_version=body.consent.version,
             accepted=body.consent.accepted,
+        )
+    response.headers.update({"ETag": f'"{receipt["revision"]}"', "Cache-Control": "no-store"})
+    return receipt
+
+
+@router.post("/chat/customer-collection/skip", response_model=CustomerCollectionReceipt)
+async def post_skip_customer_collection(
+    body: CustomerCollectionSkip,
+    response: Response,
+    session: DatabaseSession,
+    context: BuyerPrincipal,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, object]:
+    async with session.begin():
+        await load_buyer_collection(session, context, for_update=True)
+        receipt = await skip_customer_collection(
+            session,
+            context=context,
+            expected_revision=parse_customer_collection_revision(if_match),
+            idempotency_key=require_customer_context_idempotency_key(key),
         )
     response.headers.update({"ETag": f'"{receipt["revision"]}"', "Cache-Control": "no-store"})
     return receipt

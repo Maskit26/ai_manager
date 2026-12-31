@@ -90,3 +90,12 @@ CUSTOMER_COLLECTION_COMPLETED_INSTRUCTIONS = (
     "and using stage_complete for the scenario goal. The form does not verify a contact "
     "or confirm an application."
 )
+
+CUSTOMER_COLLECTION_SKIPPED_INSTRUCTIONS = (
+    "\nThe customer explicitly chose to continue without sharing contact details. "
+    "Do not repeat contact collection for ordinary questions about products, services, "
+    "prices, availability or business hours. Contact details remain unavailable; "
+    "contact-form completion, data-processing consent and contact verification "
+    "have not been granted by this choice. Continue the business conversation "
+    "without inventing contact details or claiming that an application is confirmed."
+)
