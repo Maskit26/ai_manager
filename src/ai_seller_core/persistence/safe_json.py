@@ -205,7 +205,7 @@ def project_ai_history(history: Any) -> list[dict[str, object]]:
     for message in history:
         if not isinstance(message, Mapping):
             raise ValueError("Dialog history must contain message objects")
-        if _has_customer_origin(message):
+        if _has_customer_origin(message) or _has_server_business_history(message):
             continue
         projected.append(project_ai_data(message))
     return projected
@@ -332,3 +332,20 @@ class PrivacyRedactedJSONB(RedactedJSONB):
 
     def process_bind_param(self, value: Any, dialect: Any) -> Any:
         return redact_sensitive_data(value, mask_personal_data=True)
+
+
+def _has_server_business_history(value):
+    if isinstance(value, Mapping):
+        if isinstance(value.get("source"), str) and value["source"] in {
+            "business_options",
+            "lead_confirmation",
+            "lead_preview",
+        }:
+            return True
+        return any(_has_server_business_history(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_server_business_history(item) for item in value)
+    if isinstance(value, str):
+        decoded = _structured_ai_text(value)
+        return decoded is not None and _has_server_business_history(decoded)
+    return False

@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import wraps
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -413,6 +416,11 @@ class RegisteredToolExecutor:
             if not isinstance(result, dict):
                 raise ToolExecutionError(f"Tool {call.name!r} returned a non-object result")
             result = project_ai_data(result)
+            run = current_buyer_business_run()
+            if run is not None and call.name in {"search_products", "get_product"}:
+                for card in result.get("products", []):
+                    if isinstance(card, dict) and isinstance(card.get("id"), str):
+                        run.catalog_cards[card["id"]] = dict(card)
             if _json_size(result) > definition.max_result_bytes:
                 raise ToolExecutionError(
                     f"Tool {call.name!r} result exceeds the configured size limit"
@@ -457,3 +465,99 @@ def _json_size(value: Any) -> int:
 
 
 DEFAULT_TOOL_REGISTRY = ToolRegistry()
+
+
+@dataclass
+class BuyerBusinessRun:
+    """Trusted Inbox envelope and staged business writes, never serialized wholesale."""
+
+    project_id: str
+    session_id: str
+    inbox_id: str
+    release_id: str
+    generation: int
+    lease_fence: int
+    lease_owner: str
+    message: str = field(repr=False)
+    inbound_message_id: str
+    safe_context: dict[str, object] = field(default_factory=dict)
+    need_id: str = ""
+    operations: list[dict[str, object]] = field(default_factory=list)
+    catalog_cards: dict[str, dict[str, object]] = field(default_factory=dict)
+    rendered_messages: list[dict[str, object]] = field(default_factory=list)
+    parameter_labels: dict[str, str] = field(default_factory=dict)
+    proposal: dict[str, object] | None = field(default=None, repr=False)
+    node_id: str = ""
+    scenario_id: str = ""
+    allowed_names: tuple[str, ...] = ()
+    is_llm_node: bool = False
+
+
+_BUYER_BUSINESS_RUN: ContextVar[BuyerBusinessRun | None] = ContextVar(
+    "buyer_business_run", default=None
+)
+
+
+def current_buyer_business_run() -> BuyerBusinessRun | None:
+    return _BUYER_BUSINESS_RUN.get()
+
+
+@contextmanager
+def buyer_business_run(run: BuyerBusinessRun | None):
+    marker = _BUYER_BUSINESS_RUN.set(run)
+    try:
+        yield run
+    finally:
+        _BUYER_BUSINESS_RUN.reset(marker)
+
+
+@contextmanager
+def buyer_llm_node(*, project_id, session_id, scenario_id, node_id, allowed_names):
+    run = current_buyer_business_run()
+    if run is None or (run.project_id, run.session_id) != (project_id, session_id):
+        yield None
+        return
+    previous = run.node_id, run.scenario_id, run.allowed_names, run.is_llm_node
+    run.node_id, run.scenario_id = node_id, scenario_id
+    run.allowed_names, run.is_llm_node = tuple(allowed_names), True
+    try:
+        yield run
+    finally:
+        run.node_id, run.scenario_id, run.allowed_names, run.is_llm_node = previous
+
+
+def buyer_node(function):
+    @wraps(function)
+    async def bound(self, *args, **kwargs):
+        node = kwargs["node"]
+        with buyer_llm_node(
+            project_id=kwargs.get("project_id", ""),
+            session_id=kwargs.get("session_id", ""),
+            scenario_id=kwargs["scenario_id"],
+            node_id=node.id,
+            allowed_names=node.allowed_tools,
+        ):
+            return await function(self, *args, **kwargs)
+
+    return bound
+
+
+class BusinessTurnUpdate(StrictToolArguments):
+    new_need: bool = False
+    need: str | None = Field(default=None, min_length=1, max_length=4000)
+    question_topics: list[str] = Field(default_factory=list, max_length=10)
+    offered_product_ids: list[str] = Field(default_factory=list, max_length=5)
+
+    @field_validator("question_topics")
+    @classmethod
+    def bounded_topics(cls, values):
+        if any(not value.strip() or len(value) > 200 for value in values):
+            raise ValueError("Invalid question topic")
+        return [value.strip() for value in values]
+
+    @field_validator("offered_product_ids")
+    @classmethod
+    def product_identifiers(cls, values):
+        from uuid import UUID
+
+        return list(dict.fromkeys(str(UUID(value)) for value in values))

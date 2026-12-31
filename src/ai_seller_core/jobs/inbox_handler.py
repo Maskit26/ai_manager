@@ -28,6 +28,7 @@ from ai_seller_core.dialog.settings import (
     outbound_delay_seconds,
     split_outbound_texts,
 )
+from ai_seller_core.dialog.tool_executor import buyer_business_run
 from ai_seller_core.jobs.outbox import enqueue_outbound_message
 from ai_seller_core.persistence.agent_release_projection_service import (
     get_verified_release_runtime_snapshot,
@@ -42,6 +43,7 @@ from ai_seller_core.persistence.customer_service import (
     _collection_callback_action,
     accept_customer_collection_answer,
     bind_session_customer,
+    build_buyer_business_messages,
     customer_collection_ready,
     customer_collection_skipped,
     customer_context_closed_at,
@@ -50,9 +52,12 @@ from ai_seller_core.persistence.customer_service import (
     dialog_customer_identity,
     enqueue_customer_pending_event,
     is_customer_collection_skip_text,
+    load_buyer_business_run,
+    persist_buyer_business_run,
     prepare_customer_collection_question,
     resolve_inbound_customer,
     skip_inbox_customer_collection,
+    validate_buyer_business_proposal,
 )
 from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
 from ai_seller_core.persistence.escalation_service import (
@@ -565,6 +570,13 @@ def build_inbound_event_handler(
 
             if payload.get("project_id") != event.project_id:
                 raise ValueError("Inbound job project_id does not match the inbox event")
+            if event.normalized_event.get("lead_action"):
+                # Preparation is shipped before action consumption (Part 10 step 9).
+                # Never reinterpret a backend capability as ordinary model input.
+                event.status = "ignored"
+                event.last_error = "lead_confirmation_not_enabled"
+                event.processed_at = datetime.now(UTC)
+                return
 
             resume_root_id = payload.get("customer_pending_root_id")
             if isinstance(resume_root_id, str) and not event.normalized_event.get(
@@ -873,6 +885,16 @@ def build_inbound_event_handler(
                 limit=effective_history_limit,
                 max_age_seconds=dialog_settings.history.max_age_seconds,
             )
+            business_run = (
+                await load_buyer_business_run(
+                    db,
+                    context=context,
+                    inbox_id=inbox_event_id,
+                    text=sanitized_text,
+                )
+                if _snapshot_has_buyer_llm(release_snapshot)
+                else None
+            )
 
         try:
             if response_suppressed:
@@ -899,19 +921,31 @@ def build_inbound_event_handler(
                     release_snapshot,
                     active_embedding_model_id,
                 )
-                response_text = await _respond_with_heartbeat(
-                    runtime=runtime,
-                    command=command,
-                    context=context,
-                    text=sanitized_text,
-                    history=history,
-                    project_currency=project_currency,
-                    dialog_settings=dialog_settings.model_dump(mode="json"),
-                    correlation_id=correlation_id,
-                    lease_seconds=lease_seconds,
-                    customer_collection_ready=collection_decision.get("ready", False),
-                    customer_collection_skipped=collection_decision.get("skipped", False),
-                )
+                if business_run is not None:
+                    from ai_seller_core.persistence.customer_service import buyer_business_variables
+
+                    context = replace(
+                        context,
+                        variables=buyer_business_variables(
+                            business_run,
+                            context.variables,
+                            release_snapshot,
+                        ),
+                    )
+                with buyer_business_run(business_run):
+                    response_text = await _respond_with_heartbeat(
+                        runtime=runtime,
+                        command=command,
+                        context=context,
+                        text=sanitized_text,
+                        history=history,
+                        project_currency=project_currency,
+                        dialog_settings=dialog_settings.model_dump(mode="json"),
+                        correlation_id=correlation_id,
+                        lease_seconds=lease_seconds,
+                        customer_collection_ready=collection_decision.get("ready", False),
+                        customer_collection_skipped=collection_decision.get("skipped", False),
+                    )
         except asyncio.CancelledError:
             await _reset_inbox_event_for_retry(
                 inbox_event_id,
@@ -1000,6 +1034,36 @@ def build_inbound_event_handler(
                 ):
                     raise RuntimeError("Dialog runtime returned no response or handoff")
 
+                await validate_buyer_business_proposal(db, run=business_run)
+                business_messages = build_buyer_business_messages(business_run)
+                split_business_messages = []
+                for item in business_messages:
+                    if item["source"] != "lead_confirmation":
+                        split_business_messages.append(item)
+                        continue
+                    chunks = split_outbound_texts(
+                        (item["text"],), dialog_settings.outbound_splitting
+                    )
+                    for chunk in chunks[:-1]:
+                        split_business_messages.append(
+                            {**item, "id": str(uuid4()), "source": "lead_preview", "text": chunk}
+                        )
+                    split_business_messages.append({**item, "text": chunks[-1]})
+                business_messages = split_business_messages
+                if business_run is not None:
+                    business_run.rendered_messages = business_messages
+                first_business_index = len(result.outbound_texts)
+                result = replace(
+                    result,
+                    outbound_texts=(
+                        *result.outbound_texts,
+                        *(item["text"] for item in business_messages),
+                    ),
+                )
+                business_by_index = {
+                    first_business_index + index: item
+                    for index, item in enumerate(business_messages)
+                }
                 inbound_content: dict[str, Any] = {"text": sanitized_text}
                 if buffered_media_items:
                     inbound_content["media"] = [
@@ -1011,6 +1075,7 @@ def build_inbound_event_handler(
                         for item in buffered_media_items
                     ]
                 inbound = MessageInput(
+                    id=business_run.inbound_message_id if business_run is not None else None,
                     role="user",
                     content=inbound_content,
                     external_message_id=(
@@ -1020,8 +1085,15 @@ def build_inbound_event_handler(
                 guarded_dialog = await db.get(DialogSession, context.session_id)
                 outbound = tuple(
                     MessageInput(
+                        id=business_by_index.get(index, {}).get("id"),
+                        trusted_business_text=index in business_by_index,
                         role="assistant",
                         content={
+                            **{
+                                key: value
+                                for key, value in business_by_index.get(index, {}).items()
+                                if key in {"source", "proposal_id", "revision"}
+                            },
                             "text": text,
                             "dialog_context": {
                                 "generation": guarded_dialog.reopen_count,
@@ -1038,14 +1110,27 @@ def build_inbound_event_handler(
                             },
                         },
                     )
-                    for text in result.outbound_texts
+                    for index, text in enumerate(result.outbound_texts)
                 )
                 outbox_items: list[OutboundIntent] = []
                 available_at = datetime.now(UTC)
                 for index, text in enumerate(result.outbound_texts):
                     outbox_items.append(
                         OutboundIntent(
-                            payload={"text": text},
+                            payload={
+                                "text": text,
+                                **(
+                                    {
+                                        "lead_confirmation": {
+                                            "proposal_id": business_by_index[index]["proposal_id"],
+                                            "revision": business_by_index[index]["revision"],
+                                        }
+                                    }
+                                    if business_by_index.get(index, {}).get("source")
+                                    == "lead_confirmation"
+                                    else {}
+                                ),
+                            },
                             idempotency_key=(
                                 f"inbox-reply:{inbox_event_id}"
                                 if len(result.outbound_texts) == 1
@@ -1095,7 +1180,7 @@ def build_inbound_event_handler(
                         "handoff": result.handoff_reason is not None,
                     },
                 )
-                await commit_turn(
+                committed_turn = await commit_turn(
                     db,
                     lease=context.lease,
                     inbound=inbound,
@@ -1107,6 +1192,7 @@ def build_inbound_event_handler(
                     update_llm_cursor=result.stage_complete is not None,
                     variable_updates=result.variable_updates,
                 )
+                await persist_buyer_business_run(db, run=business_run, turn=committed_turn)
                 event.status = "processed"
                 event.processed_at = datetime.now(UTC)
                 event.last_error = "customer_limit_exceeded" if customer_limit_exceeded else None
@@ -1175,7 +1261,9 @@ async def _load_history(
         return ()
     history_query = select(ChatMessage).where(
         ChatMessage.session_id == session_id,
-        func.coalesce(ChatMessage.content["source"].as_string(), "") != "customer_collection",
+        func.coalesce(ChatMessage.content["source"].as_string(), "").not_in(
+            ["customer_collection", "business_options", "lead_confirmation", "lead_preview"]
+        ),
     )
     if max_age_seconds is not None:
         history_query = history_query.where(
@@ -1258,3 +1346,13 @@ async def _respond_with_heartbeat(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         raise
+
+
+def _snapshot_has_buyer_llm(value):
+    if isinstance(value, dict):
+        return value.get("type") == "llm" or any(
+            _snapshot_has_buyer_llm(item) for item in value.values()
+        )
+    if isinstance(value, list):
+        return any(_snapshot_has_buyer_llm(item) for item in value)
+    return False

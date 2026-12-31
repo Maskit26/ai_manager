@@ -51,6 +51,7 @@ class MessageInput:
     content: dict[str, Any]
     external_message_id: str | None = None
     id: str | None = None
+    trusted_business_text: bool = False
 
 
 @dataclass(frozen=True)
@@ -404,10 +405,7 @@ async def commit_turn(
             session_id=dialog.id,
             channel_id=dialog.channel_id,
             role=message_input.role,
-            content=redact_sensitive_data(
-                message_input.content,
-                mask_personal_data=True,
-            ),
+            content=_redact_outbound_content(message_input),
             external_message_id=message_input.external_message_id,
             delivery_status="pending",
         )
@@ -561,3 +559,18 @@ async def commit_internal_message(
     )
     await db.flush()
     return chat_message
+
+
+def _redact_outbound_content(message_input: MessageInput) -> dict[str, Any]:
+    safe = redact_sensitive_data(message_input.content, mask_personal_data=True)
+    if (
+        message_input.trusted_business_text
+        and message_input.role == "assistant"
+        and message_input.content.get("source")
+        in {"business_options", "lead_preview", "lead_confirmation"}
+        and isinstance(message_input.content.get("text"), str)
+    ):
+        # Only backend compositions qualify: free text is redacted before SQL
+        # commercial numbers are inserted. Never mark user or LLM prose trusted.
+        safe["text"] = redact_sensitive_data(message_input.content["text"])
+    return safe

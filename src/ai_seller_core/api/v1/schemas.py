@@ -1348,6 +1348,7 @@ class CustomerSummaryFactRead(BaseModel):
 
 
 class CustomerNeedRead(BaseModel):
+    revision: int = 1
     model_config = ConfigDict(extra="forbid")
     id: str
     status: Literal["active", "resolved", "closed"]
@@ -1503,3 +1504,25 @@ class CustomerCapacityPurchaseRead(BaseModel):
     expires_at: None = None
     capacity_revision: int
     effective_limit: int
+
+
+class LeadProposalActionRead(BaseModel):
+    id: Literal["confirm", "reject"]
+    label: str
+    payload: str
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class BuyerLeadProposalRead(BaseModel):
+    proposal_id: str
+    revision: int
+    status: Literal["pending", "confirmed", "cancelled", "expired"]
+    need: str
+    items: list[dict[str, Any]]
+    parameters: dict[str, Any]
+    expires_at: datetime
+    question: str
+    actions: list[LeadProposalActionRead]
+
+    model_config = ConfigDict(extra="forbid")

@@ -32,9 +32,12 @@ from ai_seller_core.dialog.runtime import (
 from ai_seller_core.dialog.safety_policy import append_server_safety_instructions
 from ai_seller_core.dialog.source_answers import AnswerSources
 from ai_seller_core.dialog.tool_executor import (
+    BusinessTurnUpdate,
     ToolArgumentError,
     ToolConfigurationError,
     ToolExecutionError,
+    buyer_node,
+    current_buyer_business_run,
 )
 from ai_seller_core.persistence.safe_json import (
     contains_protected_customer_data,
@@ -77,6 +80,7 @@ def _llm_node_output_schema(node: LlmNode) -> dict[str, object]:
                 "items": {"type": "string", "minLength": 1, "maxLength": 200},
                 "maxItems": 20,
             },
+            "business_update": BusinessTurnUpdate.model_json_schema(),
             "extracted_values": {
                 "type": "object",
                 "properties": extraction_properties,
@@ -122,6 +126,7 @@ class LLMNodeExecution:
     usage: LLMUsage | None = None
     citations: tuple[str, ...] = ()
     response_kind: str = "answer"
+    business_update: dict[str, object] | None = None
 
 
 _TOOLS_UNAVAILABLE_RESPONSE = (
@@ -228,6 +233,7 @@ class ProviderLLMNodeExecutor:
 
     @retrieval_response
     @retrieval_node
+    @buyer_node
     async def execute(
         self,
         *,
@@ -270,6 +276,28 @@ class ProviderLLMNodeExecutor:
                 raise LLMNodeExecutionError("LLM provider has no model_id")
             model_id = provider_model_id
 
+        buyer_run = current_buyer_business_run()
+        if buyer_run is not None:
+            agent_prompt = (
+                (agent_prompt or "")
+                + "\nBUSINESS_CONTEXT (business facts only):\n"
+                + json.dumps(buyer_run.safe_context, ensure_ascii=False, default=str)
+                + (
+                    "\nUpdate business_update using the buyer message: new_need only for a "
+                    "separate inquiry; "
+                    "need is a business summary, question_topics retain additional questions. "
+                    "offered_product_ids contains at most five IDs from actual catalog tool "
+                    "results. "
+                    "When offering options, use response_kind=answer and cite their returned "
+                    "price references in citations. "
+                    "The server renders their ordered list; do not duplicate or invent "
+                    "commercial details. "
+                    "Never infer a buyer selection from your recommendation. prepare_lead only "
+                    "prepares "
+                    "a preview; only a separate server action can confirm it. Do not claim a "
+                    "request is created."
+                )
+            )
         allowed_tools = allowed_retrieval_tools(node.allowed_tools)
         sources = AnswerSources()
 
@@ -732,6 +760,15 @@ class ProviderLLMNodeExecutor:
                     "source_outcome": source_failure,
                 },
             )
+        if not source_failure:
+            from ai_seller_core.persistence.customer_service import record_buyer_business_output
+
+            record_buyer_business_output(
+                node=node,
+                scenario_id=scenario_id,
+                extracted_values=execution.extracted_values,
+                business_update=execution.business_update,
+            )
         return LLMNodeExecution(
             response_text=response_text,
             stage_complete=False if source_failure else execution.stage_complete,
@@ -786,10 +823,24 @@ def parse_llm_node_execution(
         "extracted_values",
         "citations",
         "response_kind",
+        "business_update",
     }
     unknown_keys = set(raw) - allowed_keys
     if unknown_keys:
         raise LLMNodeExecutionError("LLM node response contains unknown keys")
+
+    business_update = None
+    if "business_update" in raw:
+        try:
+            if contains_protected_customer_data(raw["business_update"]):
+                raise ValueError("Protected business fields")
+            business_update = BusinessTurnUpdate.model_validate(raw["business_update"]).model_dump(
+                mode="json"
+            )
+        except (ValueError, TypeError):
+            raise LLMNodeExecutionError(
+                "Invalid business update", code="invalid_llm_output"
+            ) from None
 
     stage_complete = raw.get("stage_complete")
     if not isinstance(stage_complete, bool):
@@ -862,6 +913,7 @@ def parse_llm_node_execution(
         extracted_values=extracted,
         citations=tuple(citations),
         response_kind=response_kind,
+        business_update=business_update,
     )
 
 

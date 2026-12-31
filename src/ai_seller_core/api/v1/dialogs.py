@@ -23,6 +23,7 @@ from ai_seller_core.api.dependencies import (
 )
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
+    BuyerLeadProposalRead,
     CollectionRead,
     CustomerCapacityPurchaseCommand,
     CustomerCapacityPurchaseRead,
@@ -1221,4 +1222,19 @@ async def post_project_customer_capacity_purchase(
     response.headers.update(
         {"ETag": f'"{result["capacity_revision"]}"', "Cache-Control": "no-store"}
     )
+    return result
+
+
+@router.get("/chat/lead-proposals/{proposal_id}", response_model=BuyerLeadProposalRead)
+async def get_buyer_lead_proposal(
+    proposal_id: str,
+    response: Response,
+    session: DatabaseSession,
+    context: BuyerPrincipal,
+):
+    from ai_seller_core.persistence.customer_service import read_buyer_lead_proposal
+
+    async with session.begin():
+        result = await read_buyer_lead_proposal(session, context=context, proposal_id=proposal_id)
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
     return result

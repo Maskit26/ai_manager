@@ -248,6 +248,8 @@ def register_catalog_tools(registry, *, session_factory, embedding_provider_fact
             )
         )
 
+    register_lead_preparation_tool(registry, session_factory=session_factory)
+
 
 async def _unconfigured(_context, _arguments):
     raise ToolExecutionError("Catalog tool runtime is not configured")
@@ -271,3 +273,113 @@ for _name, _model, _description in (
             max_result_bytes=32_768,
         )
     )
+
+
+class LeadPreparationItem(StrictToolArguments):
+    product_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+    quantity: str = "1"
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def positive_quantity(cls, value):
+        from decimal import Decimal, InvalidOperation
+
+        if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+            raise ValueError("Invalid quantity")
+        try:
+            number = Decimal(str(value))
+            if (
+                not number.is_finite()
+                or number <= 0
+                or number > Decimal("999999999.999")
+                or number != number.quantize(Decimal("0.001"))
+            ):
+                raise ValueError("Invalid quantity")
+        except (InvalidOperation, ValueError):
+            raise ValueError("Invalid quantity") from None
+        return format(number.normalize(), "f")
+
+
+class PrepareLeadArguments(StrictToolArguments):
+    need: str = Field(min_length=1, max_length=4000)
+    items: list[LeadPreparationItem] = Field(default_factory=list, max_length=50)
+
+    @field_validator("need")
+    @classmethod
+    def nonblank_need(cls, value):
+        if not value.strip():
+            raise ValueError("Need must not be blank")
+        return value.strip()
+
+
+def register_lead_preparation_tool(registry, *, session_factory):
+    async def ready(context):
+        from ai_seller_core.core.config import get_settings
+
+        if get_settings().secret_encryption_key is None:
+            return False
+        from ai_seller_core.dialog.tool_executor import current_buyer_business_run
+        from ai_seller_core.persistence.customer_service import (
+            CustomerCollectionError,
+            _buyer_run_binding,
+            customer_collection_ready,
+        )
+
+        run = current_buyer_business_run()
+        if run is None or not run.is_llm_node or "prepare_lead" not in run.allowed_names:
+            return False
+        async with session_factory() as session, session.begin():
+            try:
+                _, customer, identity = await _buyer_run_binding(session, run)
+                return await customer_collection_ready(
+                    session,
+                    project_id=context.project_id,
+                    customer_id=customer.id,
+                    identity_id=identity.id,
+                )
+            except CustomerCollectionError:
+                return False
+
+    async def prepare(context, arguments):
+        from ai_seller_core.dialog.tool_executor import current_buyer_business_run
+        from ai_seller_core.persistence.customer_service import (
+            CustomerCollectionError,
+            stage_lead_preparation,
+        )
+
+        run = current_buyer_business_run()
+        if (
+            run is None
+            or not run.is_llm_node
+            or "prepare_lead" not in run.allowed_names
+            or (run.project_id, run.session_id) != (context.project_id, context.session_id)
+        ):
+            raise ToolExecutionError("Buyer LLM node context is required")
+        async with session_factory() as session, session.begin():
+            await require_catalog_tool_session(session, context)
+            try:
+                return await stage_lead_preparation(session, run=run, arguments=arguments)
+            except CustomerCollectionError as error:
+                return {"outcome": "unavailable", "error_code": error.code}
+
+    registry.register(
+        ToolDefinition(
+            name="prepare_lead",
+            description="Подготовить итог заявки; подтверждение выполняет покупатель.",
+            arguments_model=PrepareLeadArguments,
+            handler=prepare,
+            readiness=ready,
+            timeout_seconds=30,
+        )
+    )
+
+
+DEFAULT_TOOL_REGISTRY.register(
+    ToolDefinition(
+        name="prepare_lead",
+        description="Подготовить заявку для явного подтверждения покупателем.",
+        arguments_model=PrepareLeadArguments,
+        handler=_unconfigured,
+        timeout_seconds=30,
+    )
+)

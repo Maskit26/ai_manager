@@ -122,6 +122,13 @@ class Lead(Base):
     __tablename__ = "leads"
     __table_args__ = (
         UniqueConstraint("project_id", "id", name="uq_leads_project_id"),
+        UniqueConstraint("project_id", "proposal_id", name="uq_leads_project_proposal"),
+        ForeignKeyConstraint(
+            ["project_id", "proposal_id"],
+            ["lead_proposals.project_id", "lead_proposals.id"],
+            name="fk_leads_proposal",
+            ondelete="RESTRICT",
+        ),
         UniqueConstraint("project_id", "idempotency_key", name="uq_leads_project_idempotency"),
         ForeignKeyConstraint(
             ["project_id", "session_id"],
@@ -144,6 +151,7 @@ class Lead(Base):
     project_id: Mapped[str] = mapped_column(String(100), nullable=False)
     session_id: Mapped[str] = mapped_column(String(100), nullable=False)
     customer_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    proposal_id: Mapped[str | None] = mapped_column(String(36))
     idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
@@ -419,6 +427,172 @@ class UsageCounter(Base):
     period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     metric: Mapped[str] = mapped_column(String(100), nullable=False)
     value: Mapped[Decimal] = mapped_column(Numeric(20, 6), nullable=False, default=Decimal("0"))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class CustomerNeed(Base):
+    """Business-only inquiry state, independent of bounded model history."""
+
+    __tablename__ = "customer_needs"
+    __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_customer_needs_project_id"),
+        ForeignKeyConstraint(
+            ["project_id", "customer_id"],
+            ["customers.project_id", "customers.id"],
+            name="fk_customer_needs_customer",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "session_id"],
+            ["dialog_sessions.project_id", "dialog_sessions.id"],
+            name="fk_customer_needs_session",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "revision >= 1 AND dialog_generation >= 0", name="ck_customer_needs_revision"
+        ),
+        CheckConstraint(
+            "status IN ('active', 'resolved', 'closed')", name="ck_customer_needs_status"
+        ),
+        Index("ix_customer_needs_customer", "project_id", "customer_id", "created_at", "id"),
+        Index(
+            "uq_customer_needs_active_context",
+            "project_id",
+            "session_id",
+            "dialog_generation",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    customer_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    dialog_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    description: Mapped[str] = mapped_column(String(4000), nullable=False, default="")
+    parameters: Mapped[dict[str, Any]] = mapped_column(
+        RedactedJSONB(), nullable=False, default=dict
+    )
+    facts: Mapped[list[dict[str, Any]]] = mapped_column(
+        RedactedJSONB(), nullable=False, default=list
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class LeadProposal(Base):
+    """A server-bound preview; preparation never inserts a confirmed Lead."""
+
+    __tablename__ = "lead_proposals"
+    __table_args__ = (
+        UniqueConstraint("project_id", "id", name="uq_lead_proposals_project_id"),
+        ForeignKeyConstraint(
+            ["project_id", "session_id", "presentation_message_id"],
+            ["chat_messages.project_id", "chat_messages.session_id", "chat_messages.id"],
+            name="fk_lead_proposals_presentation",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "customer_id"],
+            ["customers.project_id", "customers.id"],
+            name="fk_lead_proposals_customer",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "session_id", "channel_id"],
+            ["dialog_sessions.project_id", "dialog_sessions.id", "dialog_sessions.channel_id"],
+            name="fk_lead_proposals_session_channel",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "identity_id", "customer_id"],
+            [
+                "customer_identities.project_id",
+                "customer_identities.id",
+                "customer_identities.customer_id",
+            ],
+            name="fk_lead_proposals_identity",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "need_id"],
+            ["customer_needs.project_id", "customer_needs.id"],
+            name="fk_lead_proposals_need",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["project_id", "collection_id", "customer_id"],
+            [
+                "customer_contact_collections.project_id",
+                "customer_contact_collections.id",
+                "customer_contact_collections.customer_id",
+            ],
+            name="fk_lead_proposals_collection",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "revision >= 1 AND dialog_generation >= 0 AND contact_revision >= 1",
+            name="ck_lead_proposals_revision",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'confirmed', 'cancelled', 'expired')",
+            name="ck_lead_proposals_status",
+        ),
+        Index("ix_lead_proposals_customer", "project_id", "customer_id", "created_at", "id"),
+        Index(
+            "uq_lead_proposals_pending_context",
+            "project_id",
+            "session_id",
+            "dialog_generation",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    customer_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    channel_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    identity_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    collection_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    need_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    dialog_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    need: Mapped[str] = mapped_column(String(4000), nullable=False)
+    items: Mapped[list[dict[str, Any]]] = mapped_column(
+        RedactedJSONB(), nullable=False, default=list
+    )
+    parameters: Mapped[dict[str, Any]] = mapped_column(
+        RedactedJSONB(), nullable=False, default=dict
+    )
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    contact_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    private_buyer_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB(), nullable=False)
+    action_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    action_token_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    source_inbox_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    source_scenario_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    source_node_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    presentation_text: Mapped[str] = mapped_column(Text, nullable=False)
+    presentation_message_id: Mapped[str | None] = mapped_column(String(36))
+    accepted_action_source: Mapped[str | None] = mapped_column(String(32))
+    accepted_action_id: Mapped[str | None] = mapped_column(String(200))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

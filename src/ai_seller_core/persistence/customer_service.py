@@ -4,7 +4,7 @@ import hmac
 import json
 import re
 import unicodedata
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import wraps
 from hashlib import sha256
@@ -1739,6 +1739,9 @@ async def read_customer_card(
         )
     ).all()
     stats, leads = await _customer_read_stats(db, principal, project_id, [customer_id])
+    business = await read_customer_business_state(
+        db, principal=principal, project_id=project_id, customer_id=customer_id
+    )
     contacts_visible = customer_contacts_visible(principal)
     return {
         "id": row.id,
@@ -1778,14 +1781,8 @@ async def read_customer_card(
             }
             for collection in collections
         ],
-        "summary": {
-            "needs": [],
-            "additional_questions": [],
-            "shown_options": [],
-            "selections": [],
-            "confirmed_results": [],
-        },
-        "prepared_results": [],
+        "summary": business["summary"],
+        "prepared_results": business["prepared_results"],
         "dialog_count": stats.get(customer_id, (0, None))[0],
         "lead_count": leads.get(customer_id, 0),
         "dialogs_url": f"/api/v1/projects/{project_id}/dialogs?customer_record_id={customer_id}",
@@ -2079,4 +2076,959 @@ async def purchase_customer_capacity(
         request_data=request_data,
         action=apply,
     )
+    return result
+
+
+def _business_id(run, kind):
+    from uuid import NAMESPACE_URL, uuid5
+
+    return str(
+        uuid5(
+            NAMESPACE_URL,
+            f"{kind}:{run.project_id}:{run.session_id}:{run.generation}:{run.inbox_id}",
+        )
+    )
+
+
+def _business_fact(run, *, kind, text, parameters=None, source_options=(), origin="buyer"):
+    from ai_seller_core.persistence.safe_json import project_ai_data
+
+    return {
+        "id": str(uuid4()),
+        "need_id": run.need_id,
+        "kind": kind,
+        "origin": origin,
+        "text": project_ai_data(text),
+        "parameters": project_ai_data(parameters or {}),
+        "source_messages": [{"session_id": run.session_id, "message_id": run.inbound_message_id}],
+        "source_options": list(source_options),
+    }
+
+
+async def load_buyer_business_run(db, *, context, inbox_id, text):
+    from ai_seller_core.dialog.tool_executor import BuyerBusinessRun
+    from ai_seller_core.persistence.application_models import CustomerNeed, LeadProposal
+    from ai_seller_core.persistence.safe_json import project_ai_data
+
+    dialog = await db.get(DialogSession, context.session_id)
+    run = BuyerBusinessRun(
+        project_id=context.project_id,
+        session_id=context.session_id,
+        inbox_id=inbox_id,
+        release_id=context.release_id,
+        generation=dialog.reopen_count,
+        lease_fence=context.lease.fence,
+        lease_owner=context.lease.owner,
+        message=text,
+        inbound_message_id=str(uuid4()),
+    )
+    need = await db.scalar(
+        select(CustomerNeed).where(
+            CustomerNeed.project_id == run.project_id,
+            CustomerNeed.session_id == run.session_id,
+            CustomerNeed.customer_id == dialog.customer_record_id,
+            CustomerNeed.dialog_generation == run.generation,
+            CustomerNeed.status == "active",
+        )
+    )
+    run.need_id = need.id if need is not None else _business_id(run, "need")
+    options = []
+    if need is not None:
+        for fact in need.facts:
+            if fact.get("kind") != "option":
+                continue
+            if fact.get("criteria_hash") != _business_criteria_hash(need.parameters):
+                continue
+            refs = fact.get("source_messages", [])
+            if not refs:
+                continue
+            shown = await db.get(ChatMessage, refs[0]["message_id"])
+            if (
+                shown is not None
+                and shown.project_id == run.project_id
+                and shown.session_id == run.session_id
+                and shown.delivery_status in {"sent", "delivered", "read"}
+            ):
+                options.append(fact)
+    # Only the most recently rendered option set has meaningful ordinal positions.
+    if options:
+        last_message = options[-1]["source_messages"][0]["message_id"]
+        options = [f for f in options if f["source_messages"][0]["message_id"] == last_message]
+    run.safe_context = {
+        "need_id": run.need_id,
+        "description": need.description if need else "",
+        "parameters": project_ai_data(need.parameters if need else {}),
+        "shown_options": [_business_ai_option(option) for option in options],
+        "selection": [
+            _business_ai_option(f)
+            for f in (need.facts if need else [])
+            if f.get("kind") == "selection" and not f.get("superseded")
+        ],
+    }
+    pending = await db.scalar(
+        select(LeadProposal).where(
+            LeadProposal.project_id == run.project_id,
+            LeadProposal.session_id == run.session_id,
+            LeadProposal.dialog_generation == run.generation,
+            LeadProposal.need_id == run.need_id,
+            LeadProposal.status == "pending",
+            LeadProposal.expires_at > func.clock_timestamp(),
+        )
+    )
+    if pending is not None:
+        run.safe_context["pending_proposal"] = {
+            "proposal_id": pending.id,
+            "revision": pending.revision,
+            "status": pending.status,
+            "need": pending.need,
+            "expires_at": pending.expires_at.isoformat(),
+        }
+    choice = _resolve_business_choice(run.message, options)
+    if choice is not None:
+        run.safe_context["selection"] = [_business_ai_option(choice)]
+        run.operations.append(
+            _business_fact(
+                run,
+                kind="selection",
+                text=choice["text"],
+                parameters=choice["parameters"],
+                source_options=[choice["id"]],
+            )
+        )
+    return run
+
+
+def _resolve_business_choice(message, options):
+    import re
+
+    normalized = message.strip().casefold().rstrip(".!")
+    if "?" in normalized or not options:
+        return None
+    ordinals = {
+        "1": 1,
+        "2": 2,
+        "3": 3,
+        "4": 4,
+        "5": 5,
+        "первый": 1,
+        "второй": 2,
+        "третий": 3,
+        "четвертый": 4,
+        "четвёртый": 4,
+        "пятый": 5,
+    }
+    match = re.fullmatch(
+        r"(?:(?:выбираю|беру|подходит|вариант)\s+)?"
+        r"([1-5]|первый|второй|третий|четвертый|четвёртый|пятый)(?:\s+вариант)?",
+        normalized,
+    )
+    if match:
+        ordinal = ordinals[match[1]]
+        matches = [f for f in options if f["parameters"].get("ordinal") == ordinal]
+    elif re.match(r"^(?:выбираю|беру|мне подходит|остановлюсь на)\s+", normalized):
+        matches = [f for f in options if f["text"].strip().casefold() in normalized]
+    else:
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def record_buyer_business_output(*, node, scenario_id, extracted_values, business_update):
+    from ai_seller_core.dialog.tool_executor import current_buyer_business_run
+    from ai_seller_core.persistence.safe_json import project_ai_data
+
+    run = current_buyer_business_run()
+    if run is None:
+        return
+    update = business_update or {}
+    old_parameters = dict(run.safe_context.get("parameters", {}))
+    inherited_selection = bool(run.safe_context.get("selection")) and not any(
+        item.get("kind") == "selection" for item in run.operations
+    )
+    run.parameter_labels.update(
+        {
+            field.key: field.description or field.key.replace("_", " ")
+            for field in node.extraction_schema
+        }
+    )
+    if update.get("new_need") and (old_parameters or run.safe_context.get("description")):
+        run.need_id = _business_id(run, "new-need")
+        run.safe_context = {
+            "need_id": run.need_id,
+            "description": "",
+            "parameters": {},
+            "shown_options": [],
+            "selection": [],
+        }
+        run.operations.append({"kind": "new_need", "need_id": run.need_id})
+        inherited_selection = False
+        if run.proposal is not None:
+            # Preparation can precede the final structured new_need update in one turn.
+            # Preserve the old inquiry's proposal rather than moving its history.
+            run.proposal.update(
+                id=_business_id(run, "new-need-proposal"),
+                need_id=run.need_id,
+                base_hash=None,
+                base_revision=0,
+                base_valid=False,
+                unchanged=False,
+                revision=1,
+                expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            )
+    parameters = dict(run.safe_context.get("parameters", {}))
+    for key, value in extracted_values.items():
+        if key not in {f.key for f in node.extraction_schema}:
+            continue
+        parameters[key] = project_ai_data(value)
+        fact = _business_fact(
+            run, kind=f"parameter:{key}", text=f"{key}: {value}", parameters={key: value}
+        )
+        run.operations.append(fact)
+    run.safe_context["parameters"] = parameters
+    if parameters != old_parameters:
+        run.safe_context["shown_options"] = []
+    if inherited_selection and parameters != old_parameters:
+        run.safe_context["selection"] = []
+        run.operations.append({"kind": "clear_selection", "need_id": run.need_id})
+        if run.proposal is not None and run.proposal["items"]:
+            run.proposal = None
+    question_only = (
+        update.get("question_topics")
+        and not update.get("new_need")
+        and not extracted_values
+        and bool(run.safe_context.get("description"))
+    )
+    if update.get("need") and not question_only and _business_need_is_safe(update["need"]):
+        run.safe_context["description"] = project_ai_data(update["need"])
+        run.operations.append(
+            _business_fact(run, kind="description", text=update["need"], origin="ai")
+        )
+    for topic in update.get("question_topics", []):
+        run.operations.append(_business_fact(run, kind="question", text=topic))
+    offered = update.get("offered_product_ids", [])
+    if offered and all(product_id in run.catalog_cards for product_id in offered):
+        # A separate, server-rendered list defines stable positions for the buyer.
+        run.operations.append(
+            {
+                "kind": "offer",
+                "need_id": run.need_id,
+                "product_ids": list(dict.fromkeys(offered))[:5],
+            }
+        )
+
+
+async def _buyer_run_binding(db, run):
+    dialog = await db.scalar(
+        select(DialogSession).where(
+            DialogSession.id == run.session_id,
+            DialogSession.project_id == run.project_id,
+            DialogSession.state == "active",
+            DialogSession.reopen_count == run.generation,
+            DialogSession.release_id == run.release_id,
+            DialogSession.lease_fence == run.lease_fence,
+            DialogSession.lease_owner == run.lease_owner,
+            DialogSession.lease_until > func.clock_timestamp(),
+        )
+    )
+    if dialog is None or dialog.customer_record_id is None:
+        raise CustomerCollectionError(
+            409, "lead_preparation_context_stale", "Buyer context is stale"
+        )
+    customer = await db.get(Customer, dialog.customer_record_id)
+    provider, _, sender = dialog.customer_id.partition(":")
+    identity = await db.scalar(
+        select(CustomerIdentity).where(
+            CustomerIdentity.project_id == run.project_id,
+            CustomerIdentity.customer_id == customer.id,
+            CustomerIdentity.channel_type == provider,
+            CustomerIdentity.id == sender
+            if provider == "website"
+            else CustomerIdentity.external_user_id == sender,
+        )
+    )
+    if identity is None:
+        raise CustomerCollectionError(
+            409, "lead_preparation_context_stale", "Buyer identity is stale"
+        )
+    return dialog, customer, identity
+
+
+async def stage_lead_preparation(db, *, run, arguments):
+    _require_transaction(db)
+    from ai_seller_core.persistence import catalog_search
+    from ai_seller_core.persistence.application_models import LeadProposal
+
+    if not _business_need_is_safe(arguments["need"]):
+        raise CustomerCollectionError(
+            422, "lead_need_invalid", "Commercial terms must come from the catalog"
+        )
+    dialog, customer, identity = await _buyer_run_binding(db, run)
+    if not await customer_collection_ready(
+        db, project_id=run.project_id, customer_id=customer.id, identity_id=identity.id
+    ):
+        raise CustomerCollectionError(
+            409, "customer_collection_not_ready", "Contact form is required"
+        )
+    items = []
+    selected = run.safe_context.get("selection", [])
+    selected_ids = {f["parameters"].get("product_id") for f in selected}
+    for item in arguments["items"]:
+        from ai_seller_core.persistence.price_service import CatalogUploadError
+
+        try:
+            card = await catalog_search.get_product(
+                db, run.project_id, item["product_id"], tool=True
+            )
+        except CatalogUploadError:
+            raise CustomerCollectionError(
+                409, "lead_product_unavailable", "Catalog source is unavailable"
+            ) from None
+        if card is None:
+            raise CustomerCollectionError(
+                422, "lead_product_invalid", "Catalog item is unavailable"
+            )
+        explicit = _business_explicit_product_choice(run.message, card.get("name", ""))
+        if item["product_id"] not in selected_ids and not (
+            explicit and len(card.get("name", "")) >= 4
+        ):
+            raise CustomerCollectionError(
+                409, "lead_selection_required", "Please clarify the selected option"
+            )
+        items.append(
+            {
+                "product_id": card["id"],
+                "quantity": item["quantity"],
+                "product_snapshot": _business_commercial_card(card),
+            }
+        )
+    previous = await db.scalar(
+        select(LeadProposal).where(
+            LeadProposal.project_id == run.project_id,
+            LeadProposal.session_id == run.session_id,
+            LeadProposal.dialog_generation == run.generation,
+            LeadProposal.status == "pending",
+        )
+    )
+    content = {
+        "need": arguments["need"],
+        "items": items,
+        "parameters": run.safe_context.get("parameters", {}),
+        "contact_revision": customer.revision,
+    }
+    digest = sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
+    unchanged = (
+        previous is not None
+        and previous.content_hash == digest
+        and previous.expires_at > datetime.now(UTC)
+    )
+    proposal_id = previous.id if previous is not None else _business_id(run, "proposal")
+    revision = previous.revision if unchanged else (previous.revision + 1 if previous else 1)
+    expires_at = previous.expires_at if unchanged else datetime.now(UTC) + timedelta(minutes=30)
+    run.proposal = {
+        **content,
+        "id": proposal_id,
+        "revision": revision,
+        "content_hash": digest,
+        "expires_at": expires_at,
+        "customer_id": customer.id,
+        "identity_id": identity.id,
+        "collection_id": customer.active_collection_id,
+        "private_buyer_snapshot": {
+            "profile": dict(customer.profile or {}),
+            "collection_id": customer.active_collection_id,
+        },
+        "source_node_id": run.node_id,
+        "source_scenario_id": run.scenario_id,
+        "unchanged": unchanged,
+        "base_hash": previous.content_hash if previous else None,
+        "base_revision": previous.revision if previous else 0,
+        "base_valid": previous is not None and previous.expires_at > datetime.now(UTC),
+    }
+    return {
+        "proposal_id": proposal_id,
+        "revision": revision,
+        "status": "pending",
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+def _business_commercial_card(card):
+    from ai_seller_core.persistence.safe_json import project_ai_data
+
+    fields = {
+        "id",
+        "sku",
+        "name",
+        "brand",
+        "unit",
+        "price",
+        "currency",
+        "availability",
+        "stock",
+        "in_stock",
+        "attributes",
+        "description",
+        "as_of",
+        "freshness",
+        "source_id",
+        "last_seen_import_id",
+        "authoritative_fields",
+        "version",
+        "min_order_quantity",
+        "package_multiple",
+    }
+    return project_ai_data({key: value for key, value in card.items() if key in fields})
+
+
+def _business_price_line(card, quantity=None):
+    from ai_seller_core.dialog.source_answers import safe_label
+
+    name = safe_label(card.get("name") or "Позиция каталога")
+    price = card.get("price")
+    if isinstance(price, dict):
+        currency = price.get("currency") or card.get("currency")
+        price = price.get("amount", price.get("value"))
+    else:
+        currency = card.get("currency")
+    cost = (
+        f"{price} {currency or ''}".strip() if price is not None else "стоимость требует уточнения"
+    )
+    availability = card.get("availability", card.get("stock"))
+    if isinstance(availability, dict):
+        availability = availability.get("status", availability.get("quantity"))
+    state = (
+        str(availability)
+        if availability is not None
+        else "наличие/свободное время требует уточнения"
+    )
+    amount = f", количество: {quantity}" if quantity is not None else ""
+    return f"{name}{amount} — {cost}; {state}"
+
+
+def build_buyer_business_messages(run):
+    from ai_seller_core.persistence.safe_json import redact_sensitive_data
+
+    if run is None:
+        return []
+    messages = []
+    offers = [operation for operation in run.operations if operation.get("kind") == "offer"]
+    if offers:
+        offer = offers[-1]
+        cards = [run.catalog_cards[value] for value in offer["product_ids"]]
+        message = {
+            "id": str(uuid4()),
+            "source": "business_options",
+            "cards": cards,
+            "text": "Подходящие варианты из каталога:\n"
+            + "\n".join(
+                f"{index}. {_business_price_line(card)}" for index, card in enumerate(cards, 1)
+            )
+            + "\nКакой вариант вам подходит?",
+        }
+        messages.append(message)
+    draft = run.proposal
+    if draft is not None:
+        content = {key: draft[key] for key in ("need", "items", "contact_revision")}
+        content["parameters"] = dict(run.safe_context.get("parameters", {}))
+        draft["parameters"] = content["parameters"]
+        digest = sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
+        draft["unchanged"] = draft.get("base_hash") == digest and draft.get("base_valid", False)
+        draft["content_hash"] = digest
+        draft["revision"] = draft.get("base_revision", 0) + (0 if draft["unchanged"] else 1)
+        if not draft["unchanged"]:
+            lines = [redact_sensitive_data(draft["need"], mask_personal_data=True)]
+            lines.extend(
+                _business_price_line(item["product_snapshot"], item["quantity"])
+                for item in draft["items"]
+            )
+            if draft["parameters"]:
+                lines.append(
+                    redact_sensitive_data(
+                        "; ".join(
+                            f"{run.parameter_labels.get(key, key.replace('_', ' '))}: {value}"
+                            for key, value in draft["parameters"].items()
+                        ),
+                        mask_personal_data=True,
+                    )
+                )
+            if not draft["items"]:
+                lines.append(
+                    "Стоимость и доступное время требуют уточнения, если не подтверждены "
+                    "источником."
+                )
+            message = {
+                "id": str(uuid4()),
+                "source": "lead_confirmation",
+                "proposal_id": draft["id"],
+                "revision": draft["revision"],
+                "text": "Подготовил предварительный итог:\n"
+                + "\n".join(lines)
+                + "\nСоздать заявку с этими данными? Ответьте отдельным сообщением «Да» или «Нет». "
+                "Если хотите что-то уточнить — напишите вопрос.",
+            }
+            draft["presentation_message_id"] = message["id"]
+            draft["presentation_text"] = message["text"]
+            messages.append(message)
+    run.rendered_messages = messages
+    return messages
+
+
+async def validate_buyer_business_proposal(db, *, run):
+    if run is None or run.proposal is None:
+        return
+    draft = run.proposal
+    customer = await db.scalar(
+        select(Customer)
+        .where(
+            Customer.id == draft["customer_id"],
+            Customer.project_id == run.project_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if (
+        customer is None
+        or customer.revision != draft["contact_revision"]
+        or customer.active_collection_id != draft["collection_id"]
+    ):
+        run.proposal = None
+
+
+@_private_contact_storage
+async def persist_buyer_business_run(db, *, run, turn):
+    import secrets
+
+    from ai_seller_core.core.secret_store import encrypt_secret
+    from ai_seller_core.persistence.application_models import CustomerNeed, LeadProposal
+    from ai_seller_core.persistence.models import DialogVariable
+
+    if run is None or turn.duplicate or turn.inbound_message is None:
+        return
+    _require_transaction(db)
+    dialog = await db.get(DialogSession, run.session_id)
+    if (
+        dialog is None
+        or dialog.project_id != run.project_id
+        or dialog.reopen_count != run.generation
+        or dialog.release_id != run.release_id
+    ):
+        raise CustomerCollectionError(
+            409, "lead_preparation_context_stale", "Buyer context is stale"
+        )
+    if not run.operations and (run.proposal is None or run.proposal["unchanged"]):
+        return
+    active = await db.scalar(
+        select(CustomerNeed)
+        .where(
+            CustomerNeed.project_id == run.project_id,
+            CustomerNeed.session_id == run.session_id,
+            CustomerNeed.dialog_generation == run.generation,
+            CustomerNeed.status == "active",
+        )
+        .with_for_update()
+    )
+    new_need = active is not None and active.id != run.need_id
+    if new_need:
+        active.status = "closed"
+        await db.flush()
+        # Old inquiry parameters must not reappear via the global variable mirror.
+        keys = set(active.parameters) - set(run.safe_context.get("parameters", {}))
+        if keys:
+            from sqlalchemy import delete
+
+            await db.execute(
+                delete(DialogVariable).where(
+                    DialogVariable.project_id == run.project_id,
+                    DialogVariable.session_id == run.session_id,
+                    DialogVariable.key.in_(keys),
+                )
+            )
+            dialog.variables = {
+                key: value for key, value in (dialog.variables or {}).items() if key not in keys
+            }
+        active = None
+    if active is None:
+        active = CustomerNeed(
+            id=run.need_id,
+            project_id=run.project_id,
+            customer_id=dialog.customer_record_id,
+            session_id=run.session_id,
+            dialog_generation=run.generation,
+            status="active",
+            parameters={},
+            facts=[],
+            description="",
+        )
+        db.add(active)
+    previous_parameters = dict(active.parameters or {})
+    facts = [dict(value) for value in active.facts or []]
+    for operation in run.operations:
+        if operation.get("need_id") != run.need_id or operation.get("kind") in {
+            "new_need",
+            "offer",
+        }:
+            continue
+        if operation["kind"] == "clear_selection":
+            for previous in facts:
+                if previous.get("kind") == "selection":
+                    previous["superseded"] = True
+            continue
+        fact = dict(operation)
+        fact["source_messages"] = [
+            {"session_id": run.session_id, "message_id": turn.inbound_message.id}
+        ]
+        if fact["kind"].startswith("parameter:") or fact["kind"] in {"description", "selection"}:
+            for older in facts:
+                if older.get("kind") == fact["kind"]:
+                    older["superseded"] = True
+        facts.append(fact)
+    for message in getattr(run, "rendered_messages", []):
+        if message["source"] != "business_options":
+            continue
+        for ordinal, card in enumerate(message["cards"], 1):
+            fact = _business_fact(
+                run,
+                kind="option",
+                text=str(card.get("name") or "Позиция каталога"),
+                origin="ai",
+                parameters={
+                    "product_id": card["id"],
+                    "ordinal": ordinal,
+                    "commercial_terms": _business_price_line(card),
+                },
+            )
+            fact["source_messages"] = [{"session_id": run.session_id, "message_id": message["id"]}]
+            fact["criteria_hash"] = _business_criteria_hash(run.safe_context.get("parameters", {}))
+            facts.append(fact)
+    active.parameters = dict(run.safe_context.get("parameters", {}))
+    active.description = str(
+        run.safe_context.get("description") or active.description or run.message
+    )[:4000]
+    active.facts = facts
+    active.revision = (active.revision or 0) + 1
+    await db.flush()
+    pending = (
+        await db.scalars(
+            select(LeadProposal)
+            .where(
+                LeadProposal.project_id == run.project_id,
+                LeadProposal.session_id == run.session_id,
+                LeadProposal.status == "pending",
+            )
+            .with_for_update()
+        )
+    ).all()
+    draft = run.proposal
+    for proposal in pending:
+        if (
+            proposal.dialog_generation != run.generation
+            or proposal.need_id != run.need_id
+            or (draft is None and previous_parameters != active.parameters)
+        ):
+            proposal.status = "expired"
+    await db.flush()
+    if draft is None or draft["unchanged"]:
+        return
+    proposal = await db.get(LeadProposal, draft["id"])
+    if proposal is None:
+        proposal = LeadProposal(id=draft["id"], project_id=run.project_id)
+        db.add(proposal)
+    token = secrets.token_urlsafe(24)
+    for key in (
+        "customer_id",
+        "identity_id",
+        "collection_id",
+        "need",
+        "items",
+        "parameters",
+        "content_hash",
+        "contact_revision",
+        "private_buyer_snapshot",
+        "expires_at",
+        "source_node_id",
+        "source_scenario_id",
+        "presentation_message_id",
+        "presentation_text",
+        "revision",
+    ):
+        setattr(proposal, key, draft[key])
+    proposal.need_id, proposal.session_id = active.id, run.session_id
+    proposal.channel_id, proposal.dialog_generation = dialog.channel_id, run.generation
+    proposal.source_inbox_id, proposal.status = run.inbox_id, "pending"
+    proposal.action_token_hash = sha256(token.encode()).hexdigest()
+    proposal.action_token_encrypted = encrypt_secret(
+        token, context=_proposal_secret_context(proposal)
+    )
+    await db.flush()
+
+
+def _proposal_secret_context(proposal):
+    return f"lead-proposal:{proposal.project_id}:{proposal.id}:{proposal.revision}"
+
+
+def lead_proposal_actions(proposal):
+    from ai_seller_core.core.secret_store import decrypt_secret
+
+    token = decrypt_secret(
+        proposal.action_token_encrypted, context=_proposal_secret_context(proposal)
+    )
+    return [
+        {"id": "confirm", "label": "Подтвердить заявку", "payload": f"lc:{token}"},
+        {"id": "reject", "label": "Отказаться", "payload": f"lr:{token}"},
+    ]
+
+
+async def lead_proposal_delivery(db, *, dialog, content):
+    from ai_seller_core.persistence.application_models import LeadProposal
+
+    proposal = await db.get(LeadProposal, content.get("proposal_id"))
+    if (
+        proposal is None
+        or proposal.project_id != dialog.project_id
+        or proposal.session_id != dialog.id
+        or proposal.customer_id != dialog.customer_record_id
+        or proposal.dialog_generation != dialog.reopen_count
+        or dialog.state != "active"
+        or proposal.status != "pending"
+        or proposal.revision != content.get("revision")
+        or proposal.expires_at <= datetime.now(UTC)
+    ):
+        return None
+    customer = await db.get(Customer, proposal.customer_id)
+    if customer is None or customer.revision != proposal.contact_revision:
+        return None
+    return lead_proposal_actions(proposal)
+
+
+async def read_customer_business_state(db, *, principal, project_id, customer_id):
+    from ai_seller_core.persistence.application_models import CustomerNeed, LeadProposal
+
+    needs = (
+        await db.scalars(
+            select(CustomerNeed)
+            .where(
+                CustomerNeed.project_id == project_id,
+                CustomerNeed.customer_id == customer_id,
+                CustomerNeed.session_id.in_(visible_dialog_ids(principal, project_id=project_id)),
+            )
+            .order_by(CustomerNeed.created_at, CustomerNeed.id)
+        )
+    ).all()
+    summary = {
+        key: []
+        for key in (
+            "needs",
+            "additional_questions",
+            "shown_options",
+            "selections",
+            "confirmed_results",
+        )
+    }
+    keys = {"id", "need_id", "origin", "text", "parameters", "source_messages", "source_options"}
+    for need in needs:
+        facts = []
+        for fact in need.facts:
+            if fact.get("superseded"):
+                continue
+            if fact.get("kind") == "option":
+                references = fact.get("source_messages", [])
+                message = (
+                    await db.get(ChatMessage, references[0]["message_id"]) if references else None
+                )
+                if (
+                    message is None
+                    or message.project_id != project_id
+                    or message.session_id != need.session_id
+                    or message.delivery_status not in {"sent", "delivered", "read"}
+                ):
+                    continue
+            facts.append(fact)
+        projected = [{key: value for key, value in fact.items() if key in keys} for fact in facts]
+        summary["needs"].append(
+            {
+                "id": need.id,
+                "status": need.status,
+                "description": need.description,
+                "revision": need.revision,
+                "facts": projected,
+            }
+        )
+        for fact, value in zip(facts, projected, strict=True):
+            target = {
+                "question": "additional_questions",
+                "option": "shown_options",
+                "selection": "selections",
+            }.get(fact["kind"])
+            if target:
+                summary[target].append(value)
+    proposals = (
+        await db.scalars(
+            select(LeadProposal)
+            .where(
+                LeadProposal.project_id == project_id,
+                LeadProposal.customer_id == customer_id,
+                LeadProposal.session_id.in_(visible_dialog_ids(principal, project_id=project_id)),
+            )
+            .order_by(LeadProposal.created_at, LeadProposal.id)
+        )
+    ).all()
+    prepared = []
+    customer = await db.get(Customer, customer_id)
+    for proposal in proposals:
+        dialog = await db.get(DialogSession, proposal.session_id)
+        stale = (
+            proposal.expires_at <= datetime.now(UTC)
+            or dialog.state != "active"
+            or dialog.reopen_count != proposal.dialog_generation
+            or customer is None
+            or customer.revision != proposal.contact_revision
+        )
+        prepared.append(
+            {
+                "id": proposal.id,
+                "revision": proposal.revision,
+                "status": "expired" if stale and proposal.status == "pending" else proposal.status,
+                "session_id": proposal.session_id,
+                "expires_at": proposal.expires_at,
+                "need": proposal.need,
+                "items": proposal.items,
+                "lead_id": None,
+            }
+        )
+    return {"summary": summary, "prepared_results": prepared}
+
+
+def buyer_business_variables(run, variables, snapshot):
+    declared = set()
+
+    def collect(value):
+        if isinstance(value, dict):
+            if value.get("type") == "llm":
+                declared.update(
+                    field["key"]
+                    for field in value.get("extraction_schema", [])
+                    if isinstance(field, dict) and isinstance(field.get("key"), str)
+                )
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    collect(snapshot)
+    return {
+        **{key: value for key, value in variables.items() if key not in declared},
+        **dict(run.safe_context.get("parameters", {})),
+    }
+
+
+async def read_buyer_lead_proposal(db, *, context, proposal_id):
+    from ai_seller_core.persistence.application_models import LeadProposal
+
+    await load_buyer_collection(db, context)
+    proposal = await db.scalar(
+        select(LeadProposal).where(
+            LeadProposal.id == proposal_id,
+            LeadProposal.project_id == context.project_id,
+            LeadProposal.customer_id == context.customer_id,
+            LeadProposal.identity_id == context.identity_id,
+            LeadProposal.session_id == context.session_id,
+            LeadProposal.channel_id == context.channel_id,
+            LeadProposal.dialog_generation == context.dialog_generation,
+        )
+    )
+    if proposal is None:
+        raise LookupError("Lead proposal not found")
+    dialog = await db.get(DialogSession, context.session_id)
+    message = await db.get(ChatMessage, proposal.presentation_message_id)
+    if (
+        message is None
+        or message.project_id != context.project_id
+        or message.session_id != dialog.id
+    ):
+        raise LookupError("Lead proposal not found")
+    actions = await lead_proposal_delivery(
+        db, dialog=dialog, content={"proposal_id": proposal.id, "revision": proposal.revision}
+    )
+    return {
+        "proposal_id": proposal.id,
+        "revision": proposal.revision,
+        "status": "expired"
+        if actions is None and proposal.status == "pending"
+        else proposal.status,
+        "need": proposal.need,
+        "items": proposal.items,
+        "parameters": proposal.parameters,
+        "expires_at": proposal.expires_at,
+        "question": proposal.presentation_text,
+        "actions": actions or [],
+    }
+
+
+def protect_lead_action_event(event, *, event_type):
+    """Keep callback capabilities out of durable incoming text and AI projections."""
+    import re
+
+    result = {key: value for key, value in event.items() if key != "lead_action"}
+    value = result.get("text")
+    if not isinstance(value, str):
+        return result
+    pattern = r"(?<![A-Za-z0-9_-])(lc|lr):([A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])"
+    match = re.fullmatch(pattern, value)
+    if match:
+        result["lead_action"] = {
+            "kind": "confirm" if match[1] == "lc" else "reject",
+            "token_hash": sha256(match[2].encode()).hexdigest(),
+            "transport": event_type,
+        }
+    result["text"] = re.sub(pattern, "[lead action]", value)
+    return result
+
+
+def _business_need_is_safe(value):
+    import re
+
+    return not re.search(
+        r"[₽$€]|\b(?:руб(?:лей|ля)?|RUB|USD|EUR)\b|"
+        r"(?:цена|стоимость|price|cost)\s*[:=]?\s*\d|"
+        r"в наличии|забронирован|записан[аоы]?\b|свободн[аоы]\b",
+        value,
+        re.IGNORECASE,
+    )
+
+
+def _business_criteria_hash(parameters):
+    return sha256(json.dumps(parameters, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _business_explicit_product_choice(message, name):
+    import re
+
+    value = message.strip().casefold()
+    if "?" in value or len(name.strip()) < 4:
+        return False
+    if re.search(r"\b(?:не|нет|not|no|don't|dont)\b", value):
+        return False
+    return (
+        bool(
+            re.match(
+                r"^(?:беру|выбираю|мне подходит|остановлюсь на|хочу купить|куплю|"
+                r"choose|i choose|i want to buy|i will take|i'll take)\s+",
+                value,
+            )
+        )
+        and name.strip().casefold() in value
+    )
+
+
+def _business_ai_option(fact):
+    result = {
+        key: value
+        for key, value in fact.items()
+        if key in {"id", "need_id", "origin", "text", "source_messages", "source_options"}
+    }
+    result["parameters"] = {
+        key: value
+        for key, value in fact.get("parameters", {}).items()
+        if key in {"product_id", "ordinal"}
+    }
     return result

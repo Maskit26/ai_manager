@@ -255,7 +255,19 @@ class OutboxDelivery:
                     str(error),
                 )
                 return
-            body = message.payload
+            body = dict(message.payload)
+            if content.get("source") in {"lead_confirmation", "lead_preview"}:
+                from ai_seller_core.persistence.customer_service import lead_proposal_delivery
+
+                actions = await lead_proposal_delivery(session, dialog=dialog, content=content)
+                if actions is None:
+                    await self._record_status(
+                        session, message, "held", "Proposal is no longer current"
+                    )
+                    return
+                if content.get("source") == "lead_confirmation":
+                    body["actions"] = actions
+                body.pop("lead_confirmation", None)
             key = message.idempotency_key
             session_id = message.session_id
             message.attempts += 1

@@ -3968,3 +3968,1244 @@ def test_customer_cards_and_capacity_postgresql() -> None:
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+def test_customer_business_preparation_postgresql(monkeypatch) -> None:
+    """Real Inbox/graph/tools/SQL/Outbox; fake external model, search index and transport."""
+    from collections import deque
+
+    from ai_seller_core.core.config import get_settings
+    from ai_seller_core.dialog.catalog_tools import build_catalog_tool_executor
+    from ai_seller_core.dialog.runtime import ToolCall
+    from ai_seller_core.dialog.scenario_runtime import ScenarioRuntime
+    from ai_seller_core.jobs.inbox_handler import build_inbound_event_handler
+    from ai_seller_core.persistence.access_policy import scopes_for_role
+    from ai_seller_core.persistence.application_models import CustomerNeed, LeadProposal
+    from ai_seller_core.persistence.catalog_models import CatalogSource, Product
+    from ai_seller_core.persistence.catalog_pipeline_models import (
+        CatalogGeneration,
+        CatalogSettings,
+    )
+    from ai_seller_core.persistence.customer_service import lead_proposal_actions
+
+    monkeypatch.setenv("MEILISEARCH_FILTERABLE_PRODUCT_ATTRIBUTES", '["screen_size"]')
+    get_settings.cache_clear()
+    settings = Settings()
+    assert "screen_size" in get_settings().meilisearch_filterable_product_attributes
+    assert settings.app_env == "production" and settings.secret_encryption_key is not None
+
+    async def verify():
+        schema = f"customer_business_{uuid4().hex}"
+        engine = create_async_engine(
+            settings.database_url.get_secret_value(),
+            hide_parameters=True,
+            pool_size=8,
+            max_overflow=0,
+            connect_args={
+                "timeout": 15,
+                "command_timeout": 60,
+                "server_settings": {
+                    "search_path": schema,
+                    "application_name": "customer-business-live",
+                    "lock_timeout": "15000",
+                    "statement_timeout": "60000",
+                },
+            },
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        created = False
+
+        async def migrate(target="head", downgrade=False):
+            async with engine.begin() as connection:
+
+                def apply(sync_connection):
+                    config = Config()
+                    config.set_main_option("script_location", str(ROOT / "migrations"))
+                    config.attributes["connection"] = sync_connection
+                    (command.downgrade if downgrade else command.upgrade)(config, target)
+
+                await connection.run_sync(apply)
+
+        class Provider:
+            def __init__(self):
+                self.turns = deque()
+                self.requests = []
+                self.count_requests = []
+                self.pause_final = False
+                self.started, self.finish = asyncio.Event(), asyncio.Event()
+
+            async def count_request(self, **kwargs):
+                self.count_requests.append(deepcopy(kwargs))
+                return 1
+
+            async def generate(self, *, messages, tools):
+                self.requests.append(deepcopy({"messages": messages, "tools": tools}))
+                assert self.turns, "Unexpected external model call"
+                turn = self.turns.popleft()
+                if turn.text is not None:
+                    data = json.loads(turn.text)
+                    if data.get("business_update", {}).get("offered_product_ids"):
+                        references = [
+                            card["reference_id"]
+                            for message in messages
+                            if message.get("role") == "tool"
+                            and isinstance(message.get("content"), dict)
+                            for card in message["content"].get("products", [])
+                            if card.get("reference_id")
+                        ]
+                        data["citations"] = references
+                        data["response_kind"] = "answer"
+                        turn = ModelTurn(text=json.dumps(data), input_tokens=2, output_tokens=1)
+                if self.pause_final and turn.text is not None:
+                    self.pause_final = False
+                    self.started.set()
+                    await self.finish.wait()
+                return turn
+
+        class Sender:
+            supports_actions = True
+
+            def __init__(self):
+                self.payloads = []
+
+            async def send(self, **kwargs):
+                self.payloads.append(deepcopy(kwargs["payload"]))
+                return "remote:" + kwargs["idempotency_key"]
+
+        provider, sender = Provider(), Sender()
+        snapshot = {
+            "response_settings": {"unmatched_action": "handoff_to_operator"},
+            "scenario_graph": {
+                "schema_version": 2,
+                "groups": [{"id": "default", "name": "Default"}],
+                "scenarios": [
+                    {
+                        "id": "buyer",
+                        "group_id": "default",
+                        "enabled": True,
+                        "priority": 10,
+                        "entry_node_id": "start",
+                        "nodes": [
+                            {"id": "start", "type": "trigger", "event": "message.received"},
+                            {
+                                "id": "answer",
+                                "type": "llm",
+                                "goal": "Clarify buyer needs and offer catalog options",
+                                "completion_condition": "Continue unless buyer finishes",
+                                "outcomes": [{"id": "done", "description": "Finished"}],
+                                "rag_sources": ["prices"],
+                                "allowed_tools": ["search_products", "get_product", "prepare_lead"],
+                                "extraction_schema": [
+                                    {
+                                        "key": key,
+                                        "type": kind,
+                                        "description": key,
+                                        "required": False,
+                                    }
+                                    for key, kind in (
+                                        ("category", "string"),
+                                        ("brand", "string"),
+                                        ("screen_size", "integer"),
+                                        ("preferred_time", "string"),
+                                    )
+                                ],
+                            },
+                            {"id": "end", "type": "end"},
+                        ],
+                        "edges": [
+                            {"source": "start", "target": "answer"},
+                            {"source": "answer", "target": "end", "branch": "done"},
+                        ],
+                    }
+                ],
+            },
+        }
+
+        def reply(values=None, business=None, complete=False):
+            data = {
+                "stage_complete": complete,
+                "outcome": "done" if complete else None,
+                "response_text": "Let us clarify your request.",
+                "extracted_values": values or {},
+                "citations": [],
+                "response_kind": "conversation",
+            }
+            if business is not None:
+                data["business_update"] = business
+            return ModelTurn(text=json.dumps(data), input_tokens=2, output_tokens=1)
+
+        def tool(name, arguments):
+            return ModelTurn(
+                text=None,
+                tool_calls=(ToolCall(name=name, arguments=arguments, call_id=uuid4().hex),),
+                input_tokens=2,
+                output_tokens=1,
+            )
+
+        try:
+            async with engine.begin() as connection:
+                await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            created = True
+            await migrate()
+            await migrate("20270119_customer_capacity", downgrade=True)
+            await migrate()
+            async with factory() as db, db.begin():
+                accounts = [Account(status="active"), Account(status="active")]
+                db.add_all(accounts)
+                owner = User()
+                db.add(owner)
+                await db.flush()
+                db.add(
+                    UserIdentity(
+                        user_id=owner.id, identity_provider="bitrix", external_user_id=owner.id
+                    )
+                )
+                db.add(AccountMembership(account_id=accounts[0].id, user_id=owner.id, role="owner"))
+                projects = [
+                    Project(
+                        id=new_id(),
+                        account_id=account.id,
+                        locale="ru",
+                        timezone="Europe/Samara",
+                        settings={"currency": "RUB"},
+                        status="active",
+                    )
+                    for account in accounts
+                ]
+                db.add_all(projects)
+                await db.flush()
+                project_id, other_project = [project.id for project in projects]
+                releases = {}
+                sources = {}
+                for project in projects:
+                    db.add(
+                        ProjectDialogSettings(
+                            project_id=project.id,
+                            revision=1,
+                            settings=deepcopy(DEFAULT_DIALOG_SETTINGS),
+                        )
+                    )
+                    db.add(
+                        Channel(project_id=project.id, channel_id="max:business", provider="max")
+                    )
+                    agent = Agent(project_id=project.id, status="active")
+                    db.add(agent)
+                    await db.flush()
+                    release = AgentRelease(
+                        project_id=project.id,
+                        agent_id=agent.id,
+                        version=1,
+                        snapshot=deepcopy(snapshot),
+                    )
+                    db.add(release)
+                    await db.flush()
+                    agent.active_release_id = release.id
+                    releases[project.id] = release.id
+                    source = CatalogSource(
+                        project_id=project.id,
+                        kind="csv",
+                        status="active",
+                        is_authoritative=True,
+                        mapping={"attributes": ["screen_size"]},
+                    )
+                    db.add(source)
+                    await db.flush()
+                    sources[project.id] = source.id
+                    generation = CatalogGeneration(
+                        project_id=project.id,
+                        target_revision=1,
+                        status="active",
+                        total_products=0,
+                        indexed_products=0,
+                    )
+                    db.add(generation)
+                    await db.flush()
+                    db.add(
+                        CatalogSettings(
+                            project_id=project.id,
+                            source_id=source.id,
+                            active_generation_id=generation.id,
+                        )
+                    )
+                product_ids = []
+                for index in range(6):
+                    product = Product(
+                        project_id=project_id,
+                        source_id=sources[project_id],
+                        external_id=f"TV-{index}",
+                        sku=f"TV-{index}",
+                        name=f"Samsung television {index}",
+                        category="TV",
+                        brand="Samsung",
+                        currency="RUB",
+                        price=Decimal(1000 + index),
+                        stock=Decimal(index + 1),
+                        in_stock=True,
+                        attributes={"screen_size": "55" if index < 5 else "65"},
+                        price_confirmed_at=datetime.now(UTC),
+                        stock_confirmed_at=datetime.now(UTC),
+                    )
+                    db.add(product)
+                    await db.flush()
+                    product_ids.append(product.id)
+                foreign = Product(
+                    project_id=other_project,
+                    source_id=sources[other_project],
+                    external_id="FOREIGN",
+                    sku="FOREIGN",
+                    name="Foreign only product",
+                    currency="RUB",
+                    price=Decimal("1"),
+                    attributes={},
+                )
+                db.add(foreign)
+                await db.flush()
+                foreign_product = foreign.id
+                await update_collection_settings(
+                    db,
+                    project=projects[0],
+                    actor_id=owner.id,
+                    expected_revision=1,
+                    patch=CollectionSettingsPatch.model_validate(
+                        {
+                            "phone_default_region": "RU",
+                            "consent": {"version": "business-v1", "text": "Consent"},
+                        }
+                    ),
+                )
+                customer = await resolve_customer_identity(
+                    db, project_id=project_id, channel_type="max", external_user_id="101"
+                )
+                customer.profile = {
+                    "name": "FormOnlyBuyer2026",
+                    "phone": "+79995550987",
+                    "email": "form-only@example.test",
+                    "extra": "FormOnlyMedicalSentinel",
+                }
+                customer.consent_status, customer.consent_version = "accepted", "business-v1"
+                identity = await db.scalar(
+                    select(CustomerIdentity).where(CustomerIdentity.customer_id == customer.id)
+                )
+                dialog = DialogSession(
+                    id=new_id(),
+                    project_id=project_id,
+                    channel_id="max:business",
+                    customer_id="max:101",
+                    customer_record_id=customer.id,
+                    external_chat_id="max:chat:101",
+                    release_id=releases[project_id],
+                    state="active",
+                )
+                db.add(dialog)
+                await db.flush()
+                collection = CustomerContactCollection(
+                    project_id=project_id,
+                    customer_id=customer.id,
+                    identity_id=identity.id,
+                    channel_id="max:business",
+                    session_id=dialog.id,
+                    dialog_generation=0,
+                    schema_revision=2,
+                    consent_version="business-v1",
+                    status="completed",
+                    next_field=null(),
+                    accepted_values={},
+                    consent_accepted_at=datetime.now(UTC),
+                    consent_action_ref="fixture:explicit-consent",
+                    completed_at=datetime.now(UTC),
+                    context_nonce=new_id(),
+                    context_expires_at=datetime.now(UTC) + timedelta(minutes=30),
+                )
+                db.add(collection)
+                await db.flush()
+                customer.active_collection_id = collection.id
+                customer_id, session_id = customer.id, dialog.id
+
+            monkeypatch.setattr(inbox_handler, "SessionFactory", factory)
+
+            class SearchIndex:
+                async def search_catalog_documents(self, **kwargs):
+                    assert kwargs["project_id"] == project_id
+                    assert kwargs["mode"] == "keyword"
+                    ranked = [foreign.id, *product_ids]
+                    offset, limit = kwargs["offset"], kwargs["limit"]
+                    return [(identifier, 1.0) for identifier in ranked[offset : offset + limit]]
+
+            tool_executor = build_catalog_tool_executor(
+                session_factory=factory, embedding_provider_factory=None, search_index=SearchIndex()
+            )
+            runtimes = []
+
+            def runtime_for_project(pid, release_id, release_snapshot, model_id=None):
+                assert pid == project_id and release_id == releases[pid]
+                runtime = ScenarioRuntime(
+                    release_snapshot,
+                    session_factory=factory,
+                    llm_node_executor=ProviderLLMNodeExecutor(
+                        provider, tools=tool_executor, legacy_unpinned_prices=True
+                    ),
+                )
+                runtimes.append(runtime)
+                return runtime
+
+            handlers = {
+                "process_inbound_event": build_inbound_event_handler(
+                    worker_id="business-live",
+                    decoder=ApiEventDecoder(),
+                    sanitizer=IdentityMessageSanitizer(),
+                    runtime_for_project=runtime_for_project,
+                    lease_seconds=120,
+                    history_limit=0,
+                ),
+                "deliver_outbox_message": build_outbox_delivery_handler(
+                    sender=ChannelSenderRegistry({"max": sender, "website": sender}),
+                    session_factory=factory,
+                ),
+            }
+
+            async def drain(queue):
+                worker = Worker(
+                    queue=queue,
+                    handlers=handlers,
+                    worker_id=f"worker-{queue}",
+                    session_factory=factory,
+                    settings=settings,
+                )
+                for _ in range(30):
+                    async with factory() as db:
+                        outstanding = await db.scalar(
+                            select(func.count())
+                            .select_from(BackgroundJob)
+                            .where(
+                                BackgroundJob.queue == queue,
+                                BackgroundJob.status.not_in(
+                                    ["completed", "dead_letter", "cancelled"]
+                                ),
+                            )
+                        )
+                    if not outstanding:
+                        return
+                    job = await _claim_ready_job(worker)
+                    assert job is not None, f"No ready job on {queue}"
+                    executing = asyncio.create_task(worker._execute(job))
+                    done, _ = await asyncio.wait({executing}, timeout=90)
+                    if not done:
+                        frames = []
+                        for task in asyncio.all_tasks():
+                            current = task.get_coro()
+                            chain = []
+                            for _ in range(30):
+                                frame = getattr(
+                                    current, "cr_frame", getattr(current, "ag_frame", None)
+                                )
+                                if frame is not None:
+                                    chain.append(
+                                        (
+                                            frame.f_code.co_filename,
+                                            frame.f_code.co_name,
+                                            frame.f_lineno,
+                                        )
+                                    )
+                                current = getattr(
+                                    current, "cr_await", getattr(current, "ag_await", None)
+                                )
+                                if current is None:
+                                    break
+                            frames.append(chain)
+                        executing.cancel()
+                        raise AssertionError(f"Timed out durable job {job.kind}: {frames}")
+                    await executing
+                    async with factory() as db:
+                        stored = await db.get(BackgroundJob, job.id)
+                        assert stored.status == "completed", stored.last_error
+                raise AssertionError("Unexpected queue length")
+
+            async def message(
+                text_value,
+                *turns,
+                event_id=None,
+                event_type="message",
+                channel_id="max:business",
+                customer_transport="max:101",
+                external_chat_id="max:chat:101",
+            ):
+                provider.turns.extend(turns)
+                async with factory() as db, db.begin():
+                    result = await ingest_channel_event(
+                        db,
+                        project_id=project_id,
+                        channel_id=channel_id,
+                        provider_event_id=event_id or uuid4().hex,
+                        event_type=event_type,
+                        normalized_event={
+                            "customer_id": customer_transport,
+                            "external_chat_id": external_chat_id,
+                            "external_message_id": event_id or uuid4().hex,
+                            "text": text_value,
+                        },
+                        correlation_id=uuid4().hex,
+                    )
+                await drain("inbound_dialog")
+                await drain("outbound_delivery")
+                assert not provider.turns, "Unused model turns would shift the next buyer event"
+                return result
+
+            async def active_need():
+                async with factory() as db:
+                    return await db.scalar(
+                        select(CustomerNeed).where(
+                            CustomerNeed.project_id == project_id, CustomerNeed.status == "active"
+                        )
+                    )
+
+            await message("Need a television", reply({"category": "TV"}, {"need": "Television"}))
+            first_need = await active_need()
+            assert first_need.parameters == {"category": "TV"}
+            await message("Samsung", reply({"brand": "Samsung"}))
+            await message("55 inches", reply({"screen_size": 55}))
+            current = await active_need()
+            assert current.id == first_need.id and current.parameters == {
+                "category": "TV",
+                "brand": "Samsung",
+                "screen_size": 55,
+            }
+            assert len(runtimes) == 3
+            assert "BUSINESS_CONTEXT" in str(provider.requests[-1])
+            assert "Samsung" in str(provider.requests[-1]) and "TV" in str(provider.requests[-1])
+            await message(
+                "Show options",
+                tool(
+                    "search_products",
+                    {
+                        "query": "Samsung",
+                        "filters": {"attributes": {"screen_size": "55"}},
+                        "top_k": 5,
+                    },
+                ),
+                reply(business={"offered_product_ids": product_ids[:5]}),
+            )
+            current = await active_need()
+            options = [fact for fact in current.facts if fact["kind"] == "option"]
+            assert len(options) == 5, [
+                {"content": str(item.get("content"))[:16000]}
+                for request in provider.requests[-2:]
+                for item in request["messages"]
+                if item.get("role") == "tool"
+            ]
+            assert [fact["parameters"]["product_id"] for fact in options] == product_ids[:5]
+            assert not [fact for fact in current.facts if fact["kind"] == "selection"]
+            assert "1." in sender.payloads[-1]["text"] and "5." in sender.payloads[-1]["text"]
+            await message(
+                "How many HDMI ports on option two?", reply(business={"question_topics": ["HDMI"]})
+            )
+            await message(
+                "Opening hours and office address?",
+                reply(business={"question_topics": ["Opening hours", "Office address"]}),
+            )
+            current = await active_need()
+            assert current.parameters["screen_size"] == 55
+            assert not [fact for fact in current.facts if fact["kind"] == "selection"]
+            # Unicode escape avoids console encoding dependence of this Russian buyer answer.
+            preparation = {
+                "need": "Samsung television 55 inches",
+                "items": [{"product_id": product_ids[1], "quantity": "1"}],
+            }
+            await message(
+                "\u0432\u0442\u043e\u0440\u043e\u0439", tool("prepare_lead", preparation), reply()
+            )
+            async with factory() as db:
+                proposal = await db.scalar(
+                    select(LeadProposal).where(LeadProposal.project_id == project_id)
+                )
+                assert (
+                    proposal is not None and proposal.status == "pending" and proposal.revision == 1
+                )
+                assert proposal.items[0]["product_id"] == product_ids[1]
+                assert Decimal(proposal.items[0]["product_snapshot"]["price"]) == Decimal("1001")
+                assert proposal.private_buyer_snapshot["profile"]["name"] == "FormOnlyBuyer2026"
+                assert await db.scalar(select(func.count()).select_from(Lead)) == 0
+                proposal_id, token_hash = proposal.id, proposal.action_token_hash
+                actions = lead_proposal_actions(proposal)
+                token_value = actions[0]["payload"].split(":", 1)[1]
+                assert token_value not in proposal.action_token_encrypted
+                question = await db.get(ChatMessage, proposal.presentation_message_id)
+                assert question.delivery_status == "sent"
+                assert "1001" in proposal.presentation_text
+                preview_messages = (
+                    await db.scalars(
+                        select(ChatMessage).where(
+                            ChatMessage.session_id == session_id,
+                            ChatMessage.content["proposal_id"].astext == proposal_id,
+                        )
+                    )
+                ).all()
+                assert all(message.delivery_status == "sent" for message in preview_messages)
+                assert "1001" in "\n".join(message.content["text"] for message in preview_messages)
+                assert token_value not in json.dumps(question.content)
+                out = await db.scalar(
+                    select(OutboxMessage).where(OutboxMessage.chat_message_id == question.id)
+                )
+                assert token_value not in json.dumps(out.payload)
+                assert len(sender.payloads[-1]["actions"]) == 2
+                assert all(
+                    len(action["payload"].encode()) <= 64
+                    for action in sender.payloads[-1]["actions"]
+                )
+            await message("Please repeat", tool("prepare_lead", preparation), reply())
+            async with factory() as db:
+                replay = await db.get(LeadProposal, proposal_id)
+                assert replay.revision == 1 and replay.action_token_hash == token_hash
+                assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 1
+                assert await db.scalar(select(func.count()).select_from(Lead)) == 0
+            # Commands are durable and deduplicated; callback capabilities never become model input.
+            before = len(provider.requests)
+            callback = await message(
+                actions[0]["payload"], event_id="confirmation-action", event_type="callback"
+            )
+            assert len(provider.requests) == before
+            async with factory() as db:
+                action_event = await db.get(InboxEvent, callback.event_id)
+                assert token_value not in json.dumps(action_event.normalized_event)
+                assert action_event.normalized_event["lead_action"]["token_hash"] == token_hash
+                assert await db.scalar(select(func.count()).select_from(Lead)) == 0
+            changed_preparation = deepcopy(preparation)
+            changed_preparation["items"][0]["quantity"] = "2"
+            await message("Make it two units", tool("prepare_lead", changed_preparation), reply())
+            async with factory() as db, db.begin():
+                revised = await db.get(LeadProposal, proposal_id)
+                assert revised.revision == 2 and revised.action_token_hash != token_hash
+                assert revised.items[0]["quantity"] == "2"
+                revised_hash = revised.action_token_hash
+                revised.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            from ai_seller_core.persistence.customer_service import lead_proposal_delivery
+
+            async with factory() as db:
+                current_dialog = await db.get(DialogSession, session_id)
+                assert (
+                    await lead_proposal_delivery(
+                        db,
+                        dialog=current_dialog,
+                        content={"proposal_id": proposal_id, "revision": 2},
+                    )
+                    is None
+                )
+            await message(
+                "Refresh the expired preview", tool("prepare_lead", changed_preparation), reply()
+            )
+            async with factory() as db:
+                refreshed = await db.get(LeadProposal, proposal_id)
+                assert refreshed.revision == 3 and refreshed.action_token_hash != revised_hash
+                assert refreshed.expires_at > datetime.now(UTC)
+                assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 1
+                assert await db.scalar(select(func.count()).select_from(Lead)) == 0
+            await message("Actually 60 inches", reply({"screen_size": 60}))
+            current = await active_need()
+            assert current.parameters == {"category": "TV", "brand": "Samsung", "screen_size": 60}
+            assert not [
+                f for f in current.facts if f["kind"] == "selection" and not f.get("superseded")
+            ]
+            async with factory() as db:
+                assert (await db.get(LeadProposal, proposal_id)).status == "expired"
+            await message(
+                "A separate consultation request",
+                reply({"category": "consultation"}, {"new_need": True, "need": "Consultation"}),
+            )
+            service_need = await active_need()
+            assert service_need.id != first_need.id and service_need.parameters == {
+                "category": "consultation"
+            }
+            async with factory() as db, db.begin():
+                unavailable_catalog = await db.get(CatalogSource, sources[project_id])
+                unavailable_catalog.is_authoritative = False
+            await message(
+                "Book the consultation request",
+                tool("prepare_lead", {"need": "Consultation", "items": []}),
+                reply(),
+            )
+            async with factory() as db:
+                service = await db.scalar(
+                    select(LeadProposal).where(LeadProposal.need_id == service_need.id)
+                )
+                assert service is not None and service.items == [] and service.status == "pending"
+                assert await db.scalar(select(func.count()).select_from(CustomerNeed)) == 2
+                assert await db.scalar(select(func.count()).select_from(Lead)) == 0
+            async with factory() as db, db.begin():
+                available_catalog = await db.get(CatalogSource, sources[project_id])
+                available_catalog.is_authoritative = True
+            await message(
+                "I choose Foreign only product",
+                tool(
+                    "prepare_lead",
+                    {
+                        "need": "Foreign only product",
+                        "items": [{"product_id": foreign_product, "quantity": "1"}],
+                    },
+                ),
+                reply(),
+            )
+            async with factory() as db:
+                unchanged_service = await db.get(LeadProposal, service.id)
+                assert unchanged_service.items == [] and unchanged_service.revision == 1
+            await message(
+                "Try protected fields",
+                tool("prepare_lead", {**preparation, "customer_confirmed": True}),
+            )
+            await message("Finish information branch", reply(complete=True))
+            async with factory() as db:
+                assert await db.scalar(select(func.count()).select_from(Lead)) == 0
+                assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 2
+
+            # A staged tool result cannot survive closing the actual dialog before commit.
+            from ai_seller_core.persistence.customer_service import (
+                buyer_business_variables,
+                load_buyer_business_run,
+            )
+            from ai_seller_core.persistence.session_lease import SessionLease
+
+            provider.pause_final = True
+            provider.started.clear()
+            provider.finish.clear()
+            stale_task = asyncio.create_task(
+                message(
+                    "Revise the preview",
+                    tool("prepare_lead", {"need": "Consultation follow-up", "items": []}),
+                    reply(),
+                )
+            )
+            await asyncio.wait_for(provider.started.wait(), timeout=60)
+            async with factory() as db, db.begin():
+                current_dialog = await db.get(DialogSession, session_id)
+                lease = SessionLease(
+                    session_id=session_id,
+                    project_id=project_id,
+                    owner=current_dialog.lease_owner,
+                    fence=current_dialog.lease_fence,
+                    lease_until=current_dialog.lease_until,
+                )
+                await close_session(db, lease=lease, reason="manual", closed_by=owner.id)
+            provider.finish.set()
+            await stale_task
+            async with factory() as db, db.begin():
+                assert (await db.get(LeadProposal, service.id)).revision == 1
+                reopened = await open_or_resume_session(
+                    db,
+                    project_id=project_id,
+                    channel_id="max:business",
+                    customer_id="max:101",
+                    external_chat_id="max:chat:101",
+                    worker_id="reopen-business",
+                    lease_seconds=120,
+                )
+                assert reopened is not None and reopened.session_id == session_id
+                fresh = await load_buyer_business_run(
+                    db, context=reopened, inbox_id=new_id(), text="new inquiry"
+                )
+                assert fresh.safe_context["parameters"] == {}
+                assert buyer_business_variables(fresh, reopened.variables, snapshot) == {}
+                await release_session_lease(db, lease=reopened.lease)
+
+            # Real administrative card API reads the facts, not an on-read model summary.
+            async def db_override():
+                async with factory() as db:
+                    yield db
+
+            app = FastAPI()
+            app.include_router(router)
+            register_exception_handlers(app)
+            app.dependency_overrides[get_session] = db_override
+            owner_token = create_access_token(
+                subject=owner.id,
+                account_id=accounts[0].id,
+                scopes=scopes_for_role(AccountRole.OWNER),
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.get(
+                    f"/api/v1/projects/{project_id}/customers/{customer_id}",
+                    headers={"Authorization": f"Bearer {owner_token}"},
+                )
+                assert response.status_code == 200, response.text
+                card = response.json()
+                assert (
+                    len(card["summary"]["needs"]) == 2
+                    and len(card["summary"]["shown_options"]) == 5
+                )
+                assert {fact["text"] for fact in card["summary"]["additional_questions"]} == {
+                    "HDMI",
+                    "Opening hours",
+                    "Office address",
+                }
+                assert len(card["prepared_results"]) == 2 and card["lead_count"] == 0
+                assert card["summary"]["confirmed_results"] == []
+                for need in card["summary"]["needs"]:
+                    for fact in need["facts"]:
+                        for ref in fact["source_messages"]:
+                            async with factory() as db:
+                                assert await db.get(ChatMessage, ref["message_id"]) is not None
+            # Roll back after writing every row, then resume the same durable Inbox job.
+            persisted = inbox_handler.persist_buyer_business_run
+
+            async def fail_after_persist(db, *, run, turn):
+                await persisted(db, run=run, turn=turn)
+                raise RuntimeError("business rollback probe")
+
+            async with factory() as db, db.begin():
+                rollback_event = await ingest_channel_event(
+                    db,
+                    project_id=project_id,
+                    channel_id="max:business",
+                    provider_event_id="rollback-business",
+                    event_type="message",
+                    normalized_event={
+                        "customer_id": "max:101",
+                        "external_chat_id": "max:chat:101",
+                        "external_message_id": "rollback-business",
+                        "text": "New consultation",
+                    },
+                    correlation_id=uuid4().hex,
+                )
+            provider.turns.extend(
+                [tool("prepare_lead", {"need": "New consultation", "items": []}), reply()]
+            )
+            monkeypatch.setattr(inbox_handler, "persist_buyer_business_run", fail_after_persist)
+            with pytest.raises(RuntimeError, match="business rollback probe"):
+                await handlers["process_inbound_event"](
+                    {"project_id": project_id, "inbox_event_id": rollback_event.event_id}
+                )
+            monkeypatch.setattr(inbox_handler, "persist_buyer_business_run", persisted)
+            async with factory() as db:
+                assert await db.scalar(select(func.count()).select_from(CustomerNeed)) == 2
+                assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 2
+            provider.turns.extend(
+                [tool("prepare_lead", {"need": "New consultation", "items": []}), reply()]
+            )
+            await drain("inbound_dialog")
+            await drain("outbound_delivery")
+            async with factory() as db:
+                assert await db.scalar(select(func.count()).select_from(CustomerNeed)) == 3
+                assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 3
+                assert await db.scalar(select(func.count()).select_from(Lead)) == 0
+
+            # A real website form and buyer JWT expose only their own prepared preview.
+            async with factory() as db, db.begin():
+                project = await db.get(Project, project_id)
+                website = Channel(
+                    project_id=project_id, channel_id="website:business", provider="website"
+                )
+                db.add(website)
+                await db.flush()
+                issued = await issue_collection_context(
+                    db,
+                    project=project,
+                    channel=website,
+                    external_user_id="browser-business",
+                    external_chat_id="browser-business-chat",
+                )
+                buyer = BuyerContext.model_validate(issued["context"])
+                await submit_customer_collection(
+                    db,
+                    context=buyer,
+                    expected_revision=1,
+                    idempotency_key="website-business-form",
+                    values={
+                        "name": "WebsiteFormOnlyName",
+                        "phone": "+79995550987",
+                        "email": "website-form@example.org",
+                    },
+                    consent_version="business-v1",
+                    accepted=True,
+                )
+                assert buyer.customer_id != customer_id
+            website_transport = "website:" + buyer.identity_id
+            await message(
+                "Need Samsung television 55 inches",
+                reply(
+                    {"category": "TV", "brand": "Samsung", "screen_size": 55},
+                    {"need": "Television"},
+                ),
+                channel_id="website:business",
+                customer_transport=website_transport,
+                external_chat_id=buyer.external_chat_id,
+            )
+            async with factory() as db:
+                one_message_need = await db.scalar(
+                    select(CustomerNeed).where(CustomerNeed.customer_id == buyer.customer_id)
+                )
+                assert one_message_need.parameters == {
+                    "category": "TV",
+                    "brand": "Samsung",
+                    "screen_size": 55,
+                }
+                sources = {
+                    fact["source_messages"][0]["message_id"]
+                    for fact in one_message_need.facts
+                    if fact["kind"].startswith("parameter:")
+                }
+                assert len(sources) == 1
+            await message(
+                "Also a consultation request",
+                tool("prepare_lead", {"need": "Consultation", "items": []}),
+                reply({"category": "consultation"}, {"new_need": True, "need": "Consultation"}),
+                channel_id="website:business",
+                customer_transport=website_transport,
+                external_chat_id=buyer.external_chat_id,
+            )
+            async with factory() as db:
+                website_proposal = await db.scalar(
+                    select(LeadProposal).where(LeadProposal.customer_id == buyer.customer_id)
+                )
+                assert website_proposal is not None
+            buyer_token = create_buyer_token(
+                buyer, expires_at=datetime.now(UTC) + timedelta(minutes=5)
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                view = await client.get(
+                    f"/api/v1/chat/lead-proposals/{website_proposal.id}",
+                    headers={"Authorization": f"Bearer {buyer_token}"},
+                )
+                assert view.status_code == 200, view.text
+                assert len(view.json()["actions"]) == 2 and view.json()["status"] == "pending"
+                assert "question" in view.json() and view.headers["cache-control"] == "no-store"
+                foreign_view = await client.get(
+                    f"/api/v1/chat/lead-proposals/{proposal_id}",
+                    headers={"Authorization": f"Bearer {buyer_token}"},
+                )
+                assert foreign_view.status_code == 404, foreign_view.text
+                cannot_list = await client.get(
+                    f"/api/v1/projects/{project_id}/customers",
+                    headers={"Authorization": f"Bearer {buyer_token}"},
+                )
+                assert cannot_list.status_code == 401
+            captured_sites = json.dumps(provider.requests + provider.count_requests, default=str)
+            assert "WebsiteFormOnlyName" not in captured_sites
+            assert "website-form@example.org" not in captured_sites
+            for payload in sender.payloads:
+                for action in payload.get("actions", []):
+                    assert action["payload"] not in captured_sites
+                    assert action["payload"].split(":", 1)[1] not in captured_sites
+
+            captured = json.dumps(provider.requests + provider.count_requests, default=str)
+            for private in (
+                "FormOnlyBuyer2026",
+                "+79995550987",
+                "form-only@example.test",
+                "FormOnlyMedicalSentinel",
+                token_value,
+            ):
+                assert private not in captured
+            with pytest.raises(DBAPIError):
+                await migrate("20270119_customer_capacity", downgrade=True)
+            # Explicit erasure also knows the new dependent tables and permanent packages.
+            from ai_seller_core.persistence.customer_service import customer_capacity_revision
+
+            async with factory() as db, db.begin():
+                db.add(DancoinBalance(account_id=accounts[0].id, grant_balance=Decimal("100")))
+                await db.flush()
+                project = await db.get(Project, project_id)
+                await purchase_customer_capacity(
+                    db,
+                    account_id=accounts[0].id,
+                    project_id=project_id,
+                    actor_id=owner.id,
+                    expected_revision=customer_capacity_revision(project),
+                    idempotency_key="erasure-capacity-package",
+                    request_data={},
+                )
+            async with factory() as db, db.begin():
+                await _delete_project_rows(db, project_id)
+            async with factory() as db:
+                assert await db.scalar(select(func.count()).select_from(CustomerNeed)) == 0
+                assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 0
+        finally:
+            if created:
+                async with engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            await engine.dispose()
+
+    try:
+        asyncio.run(verify())
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "quantity", [True, False, None, "0", "-1", "NaN", "Infinity", "1.0001", "1000000000"]
+)
+def test_prepare_lead_rejects_invalid_quantity(quantity):
+    from pydantic import ValidationError
+
+    from ai_seller_core.dialog.catalog_tools import PrepareLeadArguments
+
+    with pytest.raises(ValidationError):
+        PrepareLeadArguments.model_validate(
+            {
+                "need": "Consultation",
+                "items": [
+                    {"product_id": "00000000-0000-4000-8000-000000000001", "quantity": quantity}
+                ],
+            }
+        )
+
+
+def test_prepare_lead_cannot_supply_protected_state():
+    from pydantic import ValidationError
+
+    from ai_seller_core.dialog.catalog_tools import PrepareLeadArguments
+    from ai_seller_core.dialog.tool_executor import DEFAULT_TOOL_REGISTRY, BusinessTurnUpdate
+
+    for field in (
+        "customer_confirmed",
+        "consent_given",
+        "project_id",
+        "customer_id",
+        "session_id",
+        "verification_status",
+    ):
+        with pytest.raises(ValidationError):
+            PrepareLeadArguments.model_validate({"need": "Consultation", "items": [], field: True})
+        with pytest.raises(ValidationError):
+            BusinessTurnUpdate.model_validate({field: True})
+    tools = DEFAULT_TOOL_REGISTRY.available_tools(
+        project_id="project", allowed_names={"prepare_lead"}
+    )
+    assert [tool["function"]["name"] for tool in tools] == ["prepare_lead"]
+    assert set(tools[0]["function"]["parameters"]["properties"]) == {"need", "items"}
+
+
+def test_business_action_capability_is_not_persisted_as_text():
+    from ai_seller_core.persistence.customer_service import protect_lead_action_event
+
+    token = "a" * 32
+    event = protect_lead_action_event(
+        {"text": "lc:" + token, "lead_action": {"kind": "forged"}}, event_type="callback"
+    )
+    assert token not in json.dumps(event)
+    assert event["lead_action"]["kind"] == "confirm"
+    assert event["lead_action"]["token_hash"] != token
+    embedded = protect_lead_action_event(
+        {"text": "example lc:" + token + " end"}, event_type="message"
+    )
+    assert token not in json.dumps(embedded)
+    assert "lead_action" not in embedded
+    assert "lead_action" not in protect_lead_action_event(
+        {"text": "hello", "lead_action": {"kind": "confirm"}}, event_type="message"
+    )
+
+
+def test_prepare_lead_requires_actual_buyer_node_scope():
+    from ai_seller_core.dialog.catalog_tools import register_lead_preparation_tool
+    from ai_seller_core.dialog.runtime import ToolCall
+    from ai_seller_core.dialog.tool_executor import (
+        BuyerBusinessRun,
+        RegisteredToolExecutor,
+        ToolExecutionError,
+        ToolRegistry,
+        buyer_business_run,
+        buyer_llm_node,
+    )
+
+    class Audit:
+        async def persist(self, record):
+            pass
+
+    def no_database():
+        raise AssertionError("Unauthorized preparation reached the database")
+
+    async def verify():
+        registry = ToolRegistry()
+        register_lead_preparation_tool(registry, session_factory=no_database)
+        executor = RegisteredToolExecutor(registry, audit_sink=Audit())
+        call = ToolCall(
+            name="prepare_lead", arguments={"need": "Consultation", "items": []}, call_id="call"
+        )
+        denied = await executor.execute(
+            project_id="p", session_id="s", call=call, allowed_names={"prepare_lead"}
+        )
+        assert denied["outcome"] == "unavailable"
+        with pytest.raises(ToolExecutionError):
+            await executor.execute(project_id="p", session_id="s", call=call, allowed_names=set())
+        run = BuyerBusinessRun(
+            project_id="p",
+            session_id="s",
+            inbox_id="i",
+            release_id="r",
+            generation=0,
+            lease_fence=1,
+            lease_owner="worker",
+            message="request",
+            inbound_message_id="m",
+        )
+        with (
+            buyer_business_run(run),
+            buyer_llm_node(
+                project_id="p",
+                session_id="s",
+                scenario_id="scenario",
+                node_id="node",
+                allowed_names=[],
+            ),
+        ):
+            denied = await executor.execute(
+                project_id="p", session_id="s", call=call, allowed_names={"prepare_lead"}
+            )
+            assert denied["outcome"] == "unavailable"
+
+    asyncio.run(verify())
+
+
+def test_business_history_projection_excludes_server_quote_actions():
+    from ai_seller_core.persistence.customer_service import (
+        _business_ai_option,
+        _business_explicit_product_choice,
+    )
+    from ai_seller_core.persistence.safe_json import project_ai_history
+
+    history = [{"role": "user", "content": {"text": "Need a television"}}]
+    for source in ("business_options", "lead_confirmation", "lead_preview"):
+        history.append(
+            {"role": "assistant", "content": {"source": source, "text": "private transport action"}}
+        )
+        history.append(
+            {
+                "role": "assistant",
+                "content": json.dumps({"source": source, "text": "transport action"}),
+            }
+        )
+    projected = project_ai_history(history)
+    assert len(projected) == 1 and projected[0]["role"] == "user"
+    assert project_ai_history(
+        [{"role": "user", "content": {"source": [], "text": "ordinary message"}}]
+    )
+    fact = {
+        "id": "option",
+        "text": "Samsung television",
+        "parameters": {
+            "product_id": "product",
+            "ordinal": 2,
+            "commercial_terms": "old price 1000 RUB",
+        },
+    }
+    assert _business_ai_option(fact)["parameters"] == {"product_id": "product", "ordinal": 2}
+    assert not _business_explicit_product_choice(
+        "Does Samsung television have HDMI?", "Samsung television"
+    )
+    assert not _business_explicit_product_choice(
+        "I choose not Samsung television", "Samsung television"
+    )
+    assert _business_explicit_product_choice("I choose Samsung television", "Samsung television")
+
+
+def test_business_new_need_same_turn_keeps_previous_proposal_separate():
+    from types import SimpleNamespace
+
+    from ai_seller_core.dialog.tool_executor import BuyerBusinessRun, buyer_business_run
+    from ai_seller_core.persistence.customer_service import record_buyer_business_output
+
+    run = BuyerBusinessRun(
+        project_id="p",
+        session_id="s",
+        inbox_id="next-inbox",
+        release_id="r",
+        generation=0,
+        lease_fence=1,
+        lease_owner="worker",
+        message="New consultation",
+        inbound_message_id="m",
+        need_id="old-need",
+        safe_context={
+            "description": "Television",
+            "parameters": {"category": "TV"},
+            "selection": [{"id": "old-option"}],
+        },
+    )
+    run.proposal = {
+        "id": "old-proposal",
+        "items": [],
+        "base_hash": "old-hash",
+        "base_revision": 2,
+        "base_valid": True,
+        "unchanged": True,
+    }
+    node = SimpleNamespace(
+        extraction_schema=[SimpleNamespace(key="category", description="Category")]
+    )
+    with buyer_business_run(run):
+        record_buyer_business_output(
+            node=node,
+            scenario_id="scenario",
+            extracted_values={"category": "consultation"},
+            business_update={"new_need": True, "need": "Consultation"},
+        )
+    assert run.need_id != "old-need" and run.proposal["id"] != "old-proposal"
+    assert run.proposal["need_id"] == run.need_id
+    assert run.proposal["base_revision"] == 0 and not run.proposal["base_valid"]
+    assert run.safe_context["parameters"] == {"category": "consultation"}
+    assert run.safe_context["selection"] == []
+    with buyer_business_run(run):
+        record_buyer_business_output(
+            node=node,
+            scenario_id="scenario",
+            extracted_values={},
+            business_update={"need": "Office hours", "question_topics": ["Office hours"]},
+        )
+    assert run.safe_context["description"] == "Consultation"
+    assert run.operations[-1]["kind"] == "question"
+
+
+def test_server_business_price_survives_without_trusting_user_or_model_text():
+    from ai_seller_core.dialog.session_service import MessageInput, _redact_outbound_content
+    from ai_seller_core.dialog.tool_executor import BuyerBusinessRun
+    from ai_seller_core.persistence.customer_service import build_buyer_business_messages
+
+    phone = "+79991234567"
+    run = BuyerBusinessRun(
+        project_id="p",
+        session_id="s",
+        inbox_id="i",
+        release_id="r",
+        generation=0,
+        lease_fence=1,
+        lease_owner="worker",
+        message="request",
+        inbound_message_id="m",
+        safe_context={"parameters": {"note": phone}},
+    )
+    run.proposal = {
+        "id": "proposal",
+        "need": f"Device request {phone}",
+        "contact_revision": 1,
+        "items": [
+            {
+                "quantity": "1",
+                "product_snapshot": {
+                    "name": "Device",
+                    "price": "1001.0000",
+                    "currency": "RUB",
+                    "stock": "2",
+                },
+            }
+        ],
+    }
+    rendered = build_buyer_business_messages(run)[0]
+    assert phone not in rendered["text"] and "1001.0000" in rendered["text"]
+    trusted = MessageInput(
+        role="assistant",
+        content={
+            "source": "lead_confirmation",
+            "text": rendered["text"],
+            "metadata": {"phone": phone},
+        },
+        trusted_business_text=True,
+    )
+    stored = _redact_outbound_content(trusted)
+    assert "1001.0000" in stored["text"] and phone not in str(stored)
+    for role, flag in (("assistant", False), ("user", True)):
+        forged = MessageInput(
+            role=role,
+            trusted_business_text=flag,
+            content={"source": "lead_confirmation", "text": phone},
+        )
+        assert phone not in str(_redact_outbound_content(forged))
