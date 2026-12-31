@@ -380,6 +380,7 @@ class Customer(Base):
             ondelete="RESTRICT",
             use_alter=True,
         ),
+        Index("ix_customers_project_created", "project_id", "created_at", "id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)

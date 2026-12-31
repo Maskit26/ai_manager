@@ -321,9 +321,11 @@ class DancoinTransaction(Base):
     __tablename__ = "dancoin_transactions"
     __table_args__ = (
         UniqueConstraint("reference", name="uq_dancoin_transactions_reference"),
+        UniqueConstraint("id", "account_id", name="uq_dancoin_transactions_id_account_id"),
         CheckConstraint(
             "type IN ('grant', 'purchase', 'reserve', 'settle', 'release', "
-            "'spend_agent', 'refund', 'timeout_charge', 'expire', 'adjustment')",
+            "'spend_agent', 'customer_capacity_purchase', 'refund', "
+            "'timeout_charge', 'expire', 'adjustment')",
             name="ck_dancoin_transactions_type",
         ),
         CheckConstraint(
@@ -653,4 +655,45 @@ class AgentSlot(Base):
         nullable=False,
         server_default=func.now(),
         onupdate=func.now(),
+    )
+
+
+class CustomerCapacityPurchase(Base):
+    __tablename__ = "customer_capacity_purchases"
+    __table_args__ = (
+        UniqueConstraint("business_reference", name="uq_customer_capacity_business_reference"),
+        UniqueConstraint("transaction_id", name="uq_customer_capacity_transaction"),
+        UniqueConstraint("project_id", "idempotency_key_hash", name="uq_customer_capacity_command"),
+        ForeignKeyConstraint(
+            ["project_id", "account_id"],
+            ["projects.id", "projects.account_id"],
+            name="fk_customer_capacity_project_account",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["transaction_id", "account_id"],
+            ["dancoin_transactions.id", "dancoin_transactions.account_id"],
+            name="fk_customer_capacity_transaction_account",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("slots = 50 AND charged_amount = 100", name="ck_customer_capacity_package"),
+        CheckConstraint(
+            "capacity_revision >= 1 AND effective_limit >= 50", name="ck_customer_capacity_result"
+        ),
+        Index("ix_customer_capacity_project_created", "project_id", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    project_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    business_reference: Mapped[str] = mapped_column(String(200), nullable=False)
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    transaction_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    slots: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
+    charged_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=100)
+    capacity_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    effective_limit: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )

@@ -505,6 +505,7 @@ class DialogRead(BaseModel):
     project_id: str
     channel_id: str
     customer_id: str
+    customer_record_id: str | None = None
     external_chat_id: str
     release_id: str
     state: Literal["active", "closed"]
@@ -1327,3 +1328,178 @@ class CustomerCollectionReceipt(BaseModel):
     status: Literal["pending", "collecting", "completed", "skipped"]
     next_field: Literal["name", "phone", "email", "consent"] | None
     revision: int = Field(ge=1)
+
+
+class CustomerMessageReferenceRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str
+    message_id: str
+
+
+class CustomerSummaryFactRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    need_id: str
+    origin: Literal["buyer", "ai", "confirmation"]
+    text: str
+    parameters: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+    source_messages: list[CustomerMessageReferenceRead] = Field(default_factory=list)
+    source_options: list[str] = Field(default_factory=list)
+
+
+class CustomerNeedRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    status: Literal["active", "resolved", "closed"]
+    description: str
+    facts: list[CustomerSummaryFactRead] = Field(default_factory=list)
+
+
+class CustomerBusinessSummaryRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    needs: list[CustomerNeedRead] = Field(default_factory=list)
+    additional_questions: list[CustomerSummaryFactRead] = Field(default_factory=list)
+    shown_options: list[CustomerSummaryFactRead] = Field(default_factory=list)
+    selections: list[CustomerSummaryFactRead] = Field(default_factory=list)
+    confirmed_results: list[CustomerSummaryFactRead] = Field(default_factory=list)
+
+
+class CustomerIdentityRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    channel_type: str
+    external_user_id: str | None = None
+    verification_status: Literal["unverified", "verified"]
+    verified_at: datetime | None = None
+
+
+class CustomerCollectionStateRead(BaseModel):
+    session_id: str
+    dialog_generation: int
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    identity_id: str
+    channel_id: str
+    status: Literal["pending", "collecting", "completed", "skipped"]
+    next_field: Literal["name", "phone", "email", "consent"] | None
+    revision: int
+    consent_version: str
+    consent_accepted_at: datetime | None = None
+    completed_at: datetime | None = None
+    skipped_at: datetime | None = None
+
+
+class CustomerListItemRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    project_id: str
+    display_name: str | None
+    contacts_visible: bool
+    channel_types: list[str]
+    dialog_count: int
+    lead_count: int
+    last_activity_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CustomerListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[CustomerListItemRead]
+    next_cursor: str | None
+
+
+class CustomerLeadItemRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    product_id: str | None
+    quantity: Decimal
+    product_snapshot: dict[str, Any]
+
+
+class CustomerLeadRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    project_id: str
+    customer_id: str | None
+    session_id: str
+    status: str
+    revision: int
+    customer_confirmed: bool
+    consent_given: bool
+    confirmation_source: Literal["stored_flag"] | None = None
+    items: list[CustomerLeadItemRead]
+    created_at: datetime
+    updated_at: datetime
+
+
+class CustomerLeadListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[CustomerLeadRead]
+    next_cursor: str | None
+
+
+class CustomerPreparedResultRead(BaseModel):
+    need: str = Field(min_length=1, max_length=4000)
+    items: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    lead_id: str | None = None
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    revision: int
+    status: Literal["pending", "confirmed", "cancelled", "expired"]
+    session_id: str
+    expires_at: datetime
+
+
+class CustomerCardRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    project_id: str
+    revision: int
+    profile: dict[str, Any] | None
+    contacts_visible: bool
+    consent_status: str
+    consent_version: str | None
+    identities: list[CustomerIdentityRead]
+    collections: list[CustomerCollectionStateRead]
+    summary: CustomerBusinessSummaryRead
+    prepared_results: list[CustomerPreparedResultRead]
+    dialog_count: int
+    lead_count: int
+    dialogs_url: str
+    leads_url: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class CustomerCapacityPackageRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    slots: Literal[50] = 50
+    price_dancoin: Literal["100"] = "100"
+    expires_at: None = None
+
+
+class CustomerCapacityRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    used: int
+    base_limit: Literal[50] = 50
+    purchased_packages: int
+    purchased_slots: int
+    effective_limit: int
+    available_slots: int
+    package: CustomerCapacityPackageRead = Field(default_factory=CustomerCapacityPackageRead)
+    revision: int
+
+
+class CustomerCapacityPurchaseCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class CustomerCapacityPurchaseRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    slots: Literal[50] = 50
+    charged_dancoin: Literal["100"] = "100"
+    expires_at: None = None
+    capacity_revision: int
+    effective_limit: int

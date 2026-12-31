@@ -60,6 +60,7 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "project.customer_collection_settings.updated": {"revision"},
     "customer.collection.completed": {"collection_id", "revision", "source"},
     "customer.collection.skipped": {"collection_id", "revision", "source"},
+    "customer.capacity.purchased": {"purchase_id", "slots", "charged_dancoin", "capacity_revision"},
     "project.knowledge_settings.updated": {"revision"},
     "knowledge.document.deletion_requested": {"operation_id", "versions"},
     "project.restored": {"from_status", "to_status"},
@@ -135,6 +136,8 @@ class Lead(Base):
             ondelete="RESTRICT",
         ),
         Index("ix_leads_project_status_created", "project_id", "status", "created_at"),
+        CheckConstraint("revision >= 1", name="ck_leads_revision"),
+        Index("ix_leads_project_customer_created", "project_id", "customer_id", "created_at", "id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
@@ -143,6 +146,7 @@ class Lead(Base):
     customer_id: Mapped[str] = mapped_column(String(36), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     customer_confirmed: Mapped[bool] = mapped_column(nullable=False, default=False)
     consent_given: Mapped[bool] = mapped_column(nullable=False, default=False)
     request_data: Mapped[dict[str, Any]] = mapped_column(

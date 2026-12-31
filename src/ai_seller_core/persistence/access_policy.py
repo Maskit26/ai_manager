@@ -23,6 +23,7 @@ _ALL_ACCOUNT_SCOPES = frozenset(
         "agents:read",
         "agents:write",
         "dialogs:read",
+        "customers:contacts:read",
         "dialogs:write",
         "billing:read",
         "billing:write",
@@ -31,7 +32,7 @@ _ALL_ACCOUNT_SCOPES = frozenset(
 _ROLE_SCOPES = {
     AccountRole.OWNER: _ALL_ACCOUNT_SCOPES,
     AccountRole.ADMIN: _ALL_ACCOUNT_SCOPES,
-    AccountRole.OPERATOR: frozenset({"dialogs:read", "dialogs:write"}),
+    AccountRole.OPERATOR: frozenset({"dialogs:read", "dialogs:write", "customers:contacts:read"}),
 }
 
 

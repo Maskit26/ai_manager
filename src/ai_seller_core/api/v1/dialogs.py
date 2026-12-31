@@ -11,6 +11,8 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ai_seller_core.api.dependencies import (
+    BillingAdminWriter,
+    BillingReader,
     BuyerPrincipal,
     DatabaseSession,
     DialogReader,
@@ -22,14 +24,22 @@ from ai_seller_core.api.dependencies import (
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
     CollectionRead,
+    CustomerCapacityPurchaseCommand,
+    CustomerCapacityPurchaseRead,
+    CustomerCapacityRead,
+    CustomerCardRead,
     CustomerCollectionReceipt,
     CustomerCollectionSkip,
     CustomerCollectionSubmit,
+    CustomerLeadListResponse,
+    CustomerLeadRead,
+    CustomerListResponse,
     DialogEscalationFinishResponse,
     DialogIngressAccepted,
     DialogIngressRequest,
     DialogListResponse,
     DialogMessagePageResponse,
+    DialogMessageRead,
     DialogRead,
     DialogTextRequest,
     DialogWriteAccepted,
@@ -53,9 +63,17 @@ from ai_seller_core.persistence.authorization_service import (
     require_dialog_access,
     require_project_access,
     require_project_belongs_to_account,
+    visible_dialog_ids,
 )
 from ai_seller_core.persistence.customer_service import (
+    customer_capacity_state,
+    list_customer_leads,
+    list_customer_records,
     load_buyer_collection,
+    purchase_customer_capacity,
+    read_customer_card,
+    read_customer_lead,
+    read_customer_record,
     skip_customer_collection,
     submit_customer_collection,
 )
@@ -72,11 +90,9 @@ from ai_seller_core.persistence.models import (
     BackgroundJob,
     Channel,
     ChatMessage,
-    DialogOperatorAssignment,
     DialogOperatorReadCursor,
     DialogSession,
     Project,
-    ProjectOperator,
 )
 from ai_seller_core.persistence.session_lease import acquire_session_lease
 
@@ -139,32 +155,7 @@ async def _get_dialog(
 
 
 def _operator_dialog_ids(project_id: str, principal: DialogReader):
-    return (
-        select(DialogOperatorAssignment.session_id)
-        .join(
-            AccountMembership,
-            and_(
-                AccountMembership.id == DialogOperatorAssignment.membership_id,
-                AccountMembership.account_id == DialogOperatorAssignment.account_id,
-            ),
-        )
-        .join(
-            ProjectOperator,
-            and_(
-                ProjectOperator.membership_id == AccountMembership.id,
-                ProjectOperator.project_id == DialogOperatorAssignment.project_id,
-                ProjectOperator.account_id == DialogOperatorAssignment.account_id,
-            ),
-        )
-        .where(
-            DialogOperatorAssignment.project_id == project_id,
-            DialogOperatorAssignment.account_id == principal.account_id,
-            AccountMembership.user_id == principal.user_id,
-            AccountMembership.role == AccountRole.OPERATOR.value,
-            AccountMembership.status == "active",
-            ProjectOperator.status == "active",
-        )
-    )
+    return visible_dialog_ids(principal, project_id=project_id)
 
 
 @router.get(
@@ -189,6 +180,7 @@ async def list_project_dialogs(
     state_filter: Annotated[Literal["active", "closed"] | None, Query(alias="state")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     cursor: Annotated[str | None, Query(max_length=1024)] = None,
+    customer_record_id: Annotated[str | None, Query(max_length=36)] = None,
 ) -> DialogListResponse:
     require_scopes(principal, ("dialogs:read",))
     await require_project_belongs_to_account(
@@ -198,6 +190,11 @@ async def list_project_dialogs(
     )
 
     statement = select(DialogSession).where(DialogSession.project_id == project_id)
+    if customer_record_id is not None:
+        await read_customer_record(
+            session, principal=principal, project_id=project_id, customer_id=customer_record_id
+        )
+        statement = statement.where(DialogSession.customer_record_id == customer_record_id)
     if state_filter is not None:
         statement = statement.where(DialogSession.state == state_filter)
     if can_access_project(principal.role, ProjectPermission.READ):
@@ -378,7 +375,23 @@ async def list_dialog_messages(
                 )
             await session.commit()
     return DialogMessagePageResponse(
-        items=items,
+        items=[
+            DialogMessageRead.model_validate(message).model_copy(
+                update={
+                    "content": {
+                        "source": "customer_collection",
+                        "text": "Служебное сообщение сбора контактов",
+                    }
+                }
+            )
+            if (
+                "customers:contacts:read" not in principal.scopes
+                and isinstance(message.content, dict)
+                and message.content.get("source") == "customer_collection"
+            )
+            else message
+            for message in items
+        ],
         next_cursor=next_cursor,
         last_read_message_id=last_read_message_id,
     )
@@ -1052,3 +1065,160 @@ async def post_skip_customer_collection(
         )
     response.headers.update({"ETag": f'"{receipt["revision"]}"', "Cache-Control": "no-store"})
     return receipt
+
+
+@router.get("/projects/{project_id}/customers", response_model=CustomerListResponse)
+async def list_project_customers(
+    project_id: str,
+    session: DatabaseSession,
+    principal: DialogReader,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: Annotated[str | None, Query(max_length=1024)] = None,
+    channel_id: Annotated[str | None, Query(max_length=100)] = None,
+    channel_type: Annotated[str | None, Query(max_length=50)] = None,
+    collection_status: Literal["pending", "collecting", "completed", "skipped"] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+):
+    if any(value is not None and value.tzinfo is None for value in (since, until)):
+        raise HTTPException(422, "Date filters must include a timezone")
+    if since is not None and until is not None and since >= until:
+        raise HTTPException(422, "since must be earlier than until")
+    async with session.begin():
+        page, has_more = await list_customer_records(
+            session,
+            principal=principal,
+            project_id=project_id,
+            limit=limit,
+            after=_decode_cursor(cursor) if cursor is not None else None,
+            channel_id=channel_id,
+            channel_type=channel_type,
+            collection_status=collection_status,
+            since=since,
+            until=until,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "items": page,
+        "next_cursor": _encode_cursor(page[-1]["created_at"], page[-1]["id"])
+        if has_more and page
+        else None,
+    }
+
+
+@router.get("/projects/{project_id}/customers/{customer_id}", response_model=CustomerCardRead)
+async def get_project_customer(
+    project_id: str,
+    customer_id: str,
+    session: DatabaseSession,
+    principal: DialogReader,
+    response: Response,
+):
+    async with session.begin():
+        result = await read_customer_card(
+            session, principal=principal, project_id=project_id, customer_id=customer_id
+        )
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
+    return result
+
+
+@router.get("/projects/{project_id}/leads", response_model=CustomerLeadListResponse)
+async def list_project_leads(
+    project_id: str,
+    session: DatabaseSession,
+    principal: DialogReader,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: Annotated[str | None, Query(max_length=1024)] = None,
+    customer_id: Annotated[str | None, Query(max_length=36)] = None,
+    session_id: Annotated[str | None, Query(max_length=100)] = None,
+    status_filter: Annotated[
+        Literal["new", "in_progress", "completed", "cancelled"] | None, Query(alias="status")
+    ] = None,
+):
+    async with session.begin():
+        page, has_more = await list_customer_leads(
+            session,
+            principal=principal,
+            project_id=project_id,
+            limit=limit,
+            after=_decode_cursor(cursor) if cursor is not None else None,
+            customer_id=customer_id,
+            session_id=session_id,
+            status=status_filter,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "items": page,
+        "next_cursor": _encode_cursor(page[-1]["created_at"], page[-1]["id"])
+        if has_more and page
+        else None,
+    }
+
+
+@router.get("/projects/{project_id}/leads/{lead_id}", response_model=CustomerLeadRead)
+async def get_project_lead(
+    project_id: str,
+    lead_id: str,
+    session: DatabaseSession,
+    principal: DialogReader,
+    response: Response,
+):
+    async with session.begin():
+        result = await read_customer_lead(
+            session, principal=principal, project_id=project_id, lead_id=lead_id
+        )
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
+    return result
+
+
+@router.get("/projects/{project_id}/customer-capacity", response_model=CustomerCapacityRead)
+async def get_project_customer_capacity(
+    project_id: str,
+    session: DatabaseSession,
+    principal: BillingReader,
+    response: Response,
+):
+    if principal.role not in {AccountRole.OWNER, AccountRole.ADMIN}:
+        raise AuthorizationError("Customer capacity is restricted to account owners and admins")
+    async with session.begin():
+        project = await require_project_belongs_to_account(
+            session, account_id=principal.account_id, project_id=project_id
+        )
+        result = await customer_capacity_state(session, project=project)
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
+    return result
+
+
+@router.post(
+    "/projects/{project_id}/customer-capacity/purchases",
+    response_model=CustomerCapacityPurchaseRead,
+    status_code=201,
+)
+async def post_project_customer_capacity_purchase(
+    project_id: str,
+    body: CustomerCapacityPurchaseCommand,
+    session: DatabaseSession,
+    principal: BillingAdminWriter,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    async with session.begin():
+        await require_project_belongs_to_account(
+            session, account_id=principal.account_id, project_id=project_id
+        )
+        result = await purchase_customer_capacity(
+            session,
+            account_id=principal.account_id,
+            project_id=project_id,
+            actor_id=principal.user_id,
+            expected_revision=parse_customer_collection_revision(if_match),
+            idempotency_key=require_customer_context_idempotency_key(key),
+            request_data=body.model_dump(),
+        )
+    response.headers.update(
+        {"ETag": f'"{result["capacity_revision"]}"', "Cache-Control": "no-store"}
+    )
+    return result

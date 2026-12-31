@@ -396,8 +396,11 @@ async def spend_dancoin(
     account_id: str,
     reference: str,
     amount: Decimal,
+    purpose: str = "spend_agent",
 ) -> DancoinTransaction:
     _require_transaction(db)
+    if purpose not in {"spend_agent", "customer_capacity_purchase"}:
+        raise BillingOperationError("Unknown Dancoin spending purpose")
     amount = _amount(amount)
     reference = _reference(reference)
     existing = await _find_transaction(db, reference)
@@ -405,7 +408,7 @@ async def spend_dancoin(
         _assert_transaction_matches(
             existing,
             account_id=account_id,
-            transaction_type="spend_agent",
+            transaction_type=purpose,
             amount=-amount,
             source=None,
         )
@@ -427,7 +430,7 @@ async def spend_dancoin(
         db,
         account_id=account_id,
         reference=reference,
-        transaction_type="spend_agent",
+        transaction_type=purpose,
         source=None,
         amount=-amount,
         balance_after=_balance_after(
@@ -436,7 +439,7 @@ async def spend_dancoin(
             purchased_balance=balance.purchased_balance - purchased_charge,
         ),
         details={
-            "operation": "spend_agent",
+            "operation": purpose,
             "grant_amount": f"{grant_charge:.2f}",
             "purchased_amount": f"{purchased_charge:.2f}",
         },

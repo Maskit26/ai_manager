@@ -1,16 +1,18 @@
 """Resolve project-scoped channel identities without matching personal data."""
 
 import hmac
+import json
 import re
 import unicodedata
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import wraps
 from hashlib import sha256
 from uuid import uuid4
 
 import phonenumbers
 from email_validator import EmailNotValidError, validate_email
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,11 +25,29 @@ from ai_seller_core.dialog.settings import (
     CollectionSettingsPatch,
     StoredCollectionSettings,
 )
+from ai_seller_core.persistence.access_policy import (
+    Principal,
+    ProjectPermission,
+    can_access_project,
+    require_scopes,
+)
+from ai_seller_core.persistence.application_models import Lead, LeadItem
+from ai_seller_core.persistence.authorization_service import (
+    require_dialog_access,
+    require_project_belongs_to_account,
+    visible_dialog_ids,
+)
+from ai_seller_core.persistence.billing_models import CustomerCapacityPurchase
+from ai_seller_core.persistence.billing_service import (
+    InsufficientDancoinError,
+    OutstandingDancoinDebtError,
+    spend_dancoin,
+)
 from ai_seller_core.persistence.catalog_models import (
     CustomerConsentVersion,
     CustomerContactCollection,
 )
-from ai_seller_core.persistence.entitlements_service import customer_capacity_limit
+from ai_seller_core.persistence.entitlements_service import effective_customer_capacity_limit
 from ai_seller_core.persistence.idempotency_service import execute_idempotently
 from ai_seller_core.persistence.models import (
     Account,
@@ -39,8 +59,10 @@ from ai_seller_core.persistence.models import (
     DialogSession,
     DomainEvent,
     InboxEvent,
+    Product,
     Project,
 )
+from ai_seller_core.persistence.safe_json import redact_sensitive_data
 from ai_seller_core.persistence.session_lease import release_session_lease
 
 
@@ -114,7 +136,7 @@ async def resolve_customer_identity(
     used = await db.scalar(
         select(func.count()).select_from(Customer).where(Customer.project_id == project_id)
     )
-    if int(used or 0) >= customer_capacity_limit():
+    if int(used or 0) >= await effective_customer_capacity_limit(db, project_id=project_id):
         raise CustomerLimitExceeded()
 
     customer = Customer(project_id=project_id, profile={}, consent_status="pending")
@@ -1479,3 +1501,582 @@ async def enqueue_customer_pending_event(
         )
         return event.id
     return None
+
+
+# Read projections deliberately consume stored facts only. Live business-summary
+# extraction and proposal creation are later stages, not work performed by GET.
+def customer_contacts_visible(principal: Principal) -> bool:
+    return "customers:contacts:read" in principal.scopes
+
+
+async def _customer_read_project(
+    db: AsyncSession, principal: Principal, project_id: str
+) -> Project:
+    _require_transaction(db)
+    require_scopes(principal, ("dialogs:read",))
+    return await require_project_belongs_to_account(
+        db, account_id=principal.account_id, project_id=project_id
+    )
+
+
+def _customer_read_statement(principal: Principal, project_id: str):
+    statement = select(Customer).where(Customer.project_id == project_id)
+    if not can_access_project(principal.role, ProjectPermission.READ):
+        statement = statement.where(
+            Customer.id.in_(
+                select(DialogSession.customer_record_id).where(
+                    DialogSession.project_id == project_id,
+                    DialogSession.id.in_(visible_dialog_ids(principal, project_id=project_id)),
+                )
+            )
+        )
+    return statement
+
+
+async def read_customer_record(
+    db: AsyncSession, *, principal: Principal, project_id: str, customer_id: str
+) -> Customer:
+    await _customer_read_project(db, principal, project_id)
+    customer = await db.scalar(
+        _customer_read_statement(principal, project_id).where(Customer.id == customer_id)
+    )
+    if customer is None:
+        raise LookupError("Customer not found")
+    return customer
+
+
+async def _visible_customer_identities(db, principal, project_id, customer_ids):
+    statement = select(CustomerIdentity).where(
+        CustomerIdentity.project_id == project_id, CustomerIdentity.customer_id.in_(customer_ids)
+    )
+    if not can_access_project(principal.role, ProjectPermission.READ):
+        transport = (
+            CustomerIdentity.channel_type
+            + ":"
+            + case(
+                (CustomerIdentity.channel_type == "website", CustomerIdentity.id),
+                else_=CustomerIdentity.external_user_id,
+            )
+        )
+        statement = statement.where(
+            select(DialogSession.id)
+            .where(
+                DialogSession.project_id == project_id,
+                DialogSession.customer_record_id == CustomerIdentity.customer_id,
+                DialogSession.customer_id == transport,
+                DialogSession.id.in_(visible_dialog_ids(principal, project_id=project_id)),
+            )
+            .exists()
+        )
+    return (
+        await db.scalars(statement.order_by(CustomerIdentity.created_at, CustomerIdentity.id))
+    ).all()
+
+
+def _scoped_lead_statement(principal: Principal, project_id: str):
+    return (
+        select(Lead)
+        .join(
+            DialogSession,
+            (DialogSession.id == Lead.session_id) & (DialogSession.project_id == Lead.project_id),
+        )
+        .outerjoin(
+            Customer, (Customer.id == Lead.customer_id) & (Customer.project_id == Lead.project_id)
+        )
+        .where(
+            Lead.project_id == project_id,
+            DialogSession.id.in_(visible_dialog_ids(principal, project_id=project_id)),
+            or_(Lead.customer_id.is_(None), Customer.id.is_not(None)),
+            or_(
+                DialogSession.customer_record_id.is_(None),
+                Lead.customer_id.is_(None),
+                Lead.customer_id == DialogSession.customer_record_id,
+            ),
+        )
+    )
+
+
+async def _customer_read_stats(db, principal, project_id, customer_ids):
+    sessions = (
+        await db.execute(
+            select(
+                DialogSession.customer_record_id,
+                func.count(),
+                func.max(DialogSession.last_activity_at),
+            )
+            .where(
+                DialogSession.project_id == project_id,
+                DialogSession.customer_record_id.in_(customer_ids),
+                DialogSession.id.in_(visible_dialog_ids(principal, project_id=project_id)),
+            )
+            .group_by(DialogSession.customer_record_id)
+        )
+    ).all()
+    customer_ref = func.coalesce(Lead.customer_id, DialogSession.customer_record_id)
+    leads = (
+        await db.execute(
+            _scoped_lead_statement(principal, project_id)
+            .with_only_columns(customer_ref, func.count())
+            .where(customer_ref.in_(customer_ids))
+            .group_by(customer_ref)
+        )
+    ).all()
+    return {row[0]: (row[1], row[2]) for row in sessions}, {row[0]: row[1] for row in leads}
+
+
+async def list_customer_records(
+    db: AsyncSession,
+    *,
+    principal: Principal,
+    project_id: str,
+    limit: int,
+    after: tuple[datetime, str] | None = None,
+    channel_id: str | None = None,
+    channel_type: str | None = None,
+    collection_status: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> tuple[list[dict[str, object]], bool]:
+    await _customer_read_project(db, principal, project_id)
+    statement = _customer_read_statement(principal, project_id)
+    if channel_id is not None or channel_type is not None:
+        dialogs = (
+            select(DialogSession.customer_record_id)
+            .join(
+                Channel,
+                (
+                    (Channel.project_id == DialogSession.project_id)
+                    & (Channel.channel_id == DialogSession.channel_id)
+                ),
+            )
+            .where(
+                DialogSession.project_id == project_id,
+                DialogSession.id.in_(visible_dialog_ids(principal, project_id=project_id)),
+            )
+        )
+        if channel_id is not None:
+            dialogs = dialogs.where(Channel.channel_id == channel_id)
+        if channel_type is not None:
+            dialogs = dialogs.where(Channel.provider == channel_type)
+        statement = statement.where(Customer.id.in_(dialogs))
+    if collection_status is not None:
+        collections = select(CustomerContactCollection.customer_id).where(
+            CustomerContactCollection.project_id == project_id,
+            CustomerContactCollection.status == collection_status,
+        )
+        if not can_access_project(principal.role, ProjectPermission.READ):
+            collections = collections.where(
+                CustomerContactCollection.session_id.in_(
+                    visible_dialog_ids(principal, project_id=project_id)
+                )
+            )
+        statement = statement.where(Customer.id.in_(collections))
+    if since is not None:
+        statement = statement.where(Customer.created_at >= since)
+    if until is not None:
+        statement = statement.where(Customer.created_at < until)
+    if after is not None:
+        timestamp, row_id = after
+        statement = statement.where(
+            or_(
+                Customer.created_at < timestamp,
+                (Customer.created_at == timestamp) & (Customer.id < row_id),
+            )
+        )
+    rows = (
+        await db.scalars(
+            statement.order_by(Customer.created_at.desc(), Customer.id.desc()).limit(limit + 1)
+        )
+    ).all()
+    page = rows[:limit]
+    ids = [row.id for row in page]
+    stats, lead_counts = await _customer_read_stats(db, principal, project_id, ids)
+    identities = await _visible_customer_identities(db, principal, project_id, ids)
+    types = {row_id: set() for row_id in ids}
+    for identity in identities:
+        types[identity.customer_id].add(identity.channel_type)
+    contacts_visible = customer_contacts_visible(principal)
+    return [
+        {
+            "id": row.id,
+            "project_id": row.project_id,
+            "display_name": (row.profile or {}).get("name") if contacts_visible else None,
+            "contacts_visible": contacts_visible,
+            "channel_types": sorted(types[row.id]),
+            "dialog_count": stats.get(row.id, (0, None))[0],
+            "lead_count": lead_counts.get(row.id, 0),
+            "last_activity_at": stats.get(row.id, (0, None))[1],
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+        for row in page
+    ], len(rows) > limit
+
+
+async def read_customer_card(
+    db: AsyncSession, *, principal: Principal, project_id: str, customer_id: str
+):
+    row = await read_customer_record(
+        db, principal=principal, project_id=project_id, customer_id=customer_id
+    )
+    identities = await _visible_customer_identities(db, principal, project_id, [customer_id])
+    collection_statement = select(CustomerContactCollection).where(
+        CustomerContactCollection.project_id == project_id,
+        CustomerContactCollection.customer_id == customer_id,
+        CustomerContactCollection.identity_id.in_([identity.id for identity in identities]),
+    )
+    if not can_access_project(principal.role, ProjectPermission.READ):
+        collection_statement = collection_statement.where(
+            CustomerContactCollection.session_id.in_(
+                visible_dialog_ids(principal, project_id=project_id)
+            )
+        )
+    collections = (
+        await db.scalars(
+            collection_statement.order_by(
+                CustomerContactCollection.created_at, CustomerContactCollection.id
+            )
+        )
+    ).all()
+    stats, leads = await _customer_read_stats(db, principal, project_id, [customer_id])
+    contacts_visible = customer_contacts_visible(principal)
+    return {
+        "id": row.id,
+        "project_id": project_id,
+        "revision": row.revision,
+        "profile": dict(row.profile or {}) if contacts_visible else None,
+        "contacts_visible": contacts_visible,
+        "consent_status": row.consent_status,
+        "consent_version": row.consent_version,
+        "identities": [
+            {
+                "id": identity.id,
+                "channel_type": identity.channel_type,
+                "external_user_id": identity.external_user_id if contacts_visible else None,
+                "verification_status": identity.verification_status,
+                "verified_at": identity.verified_at,
+            }
+            for identity in identities
+        ],
+        "collections": [
+            {
+                key: getattr(collection, key)
+                for key in (
+                    "id",
+                    "identity_id",
+                    "channel_id",
+                    "session_id",
+                    "dialog_generation",
+                    "status",
+                    "next_field",
+                    "revision",
+                    "consent_version",
+                    "consent_accepted_at",
+                    "completed_at",
+                    "skipped_at",
+                )
+            }
+            for collection in collections
+        ],
+        "summary": {
+            "needs": [],
+            "additional_questions": [],
+            "shown_options": [],
+            "selections": [],
+            "confirmed_results": [],
+        },
+        "prepared_results": [],
+        "dialog_count": stats.get(customer_id, (0, None))[0],
+        "lead_count": leads.get(customer_id, 0),
+        "dialogs_url": f"/api/v1/projects/{project_id}/dialogs?customer_record_id={customer_id}",
+        "leads_url": f"/api/v1/projects/{project_id}/leads?customer_id={customer_id}",
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+async def _lead_read_projection(db, project_id, rows):
+    lead_ids = [row.id for row in rows]
+    items = (
+        await db.scalars(
+            select(LeadItem)
+            .where(
+                LeadItem.project_id == project_id,
+                LeadItem.lead_id.in_(lead_ids),
+                or_(
+                    LeadItem.product_id.is_(None),
+                    select(Product.id)
+                    .where(Product.id == LeadItem.product_id, Product.project_id == project_id)
+                    .exists(),
+                ),
+            )
+            .order_by(LeadItem.created_at, LeadItem.id)
+        )
+    ).all()
+    by_lead = {lead_id: [] for lead_id in lead_ids}
+    snapshot_fields = {
+        "id",
+        "product_id",
+        "sku",
+        "name",
+        "title",
+        "brand",
+        "unit",
+        "price",
+        "currency",
+        "availability",
+        "stock",
+        "in_stock",
+        "attributes",
+        "description",
+    }
+    for item in items:
+        snapshot = {
+            key: value
+            for key, value in (item.product_snapshot or {}).items()
+            if key in snapshot_fields
+        }
+        by_lead[item.lead_id].append(
+            {
+                "id": item.id,
+                "product_id": item.product_id,
+                "quantity": item.quantity,
+                "product_snapshot": redact_sensitive_data(
+                    snapshot, mask_personal_data=True, preserve_commercial_numbers=True
+                ),
+            }
+        )
+    return [
+        {
+            "id": row.id,
+            "project_id": row.project_id,
+            "customer_id": row.customer_id,
+            "session_id": row.session_id,
+            "status": row.status,
+            "revision": row.revision,
+            "customer_confirmed": row.customer_confirmed,
+            "consent_given": row.consent_given,
+            "confirmation_source": "stored_flag" if row.customer_confirmed else None,
+            "items": by_lead[row.id],
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+        for row in rows
+    ]
+
+
+async def list_customer_leads(
+    db: AsyncSession,
+    *,
+    principal: Principal,
+    project_id: str,
+    limit: int,
+    after: tuple[datetime, str] | None = None,
+    customer_id: str | None = None,
+    session_id: str | None = None,
+    status: str | None = None,
+):
+    await _customer_read_project(db, principal, project_id)
+    if customer_id is not None:
+        await read_customer_record(
+            db, principal=principal, project_id=project_id, customer_id=customer_id
+        )
+    if session_id is not None:
+        await require_dialog_access(
+            db,
+            principal,
+            project_id=project_id,
+            session_id=session_id,
+            required_scopes=("dialogs:read",),
+        )
+    statement = _scoped_lead_statement(principal, project_id)
+    if customer_id is not None:
+        statement = statement.where(
+            func.coalesce(Lead.customer_id, DialogSession.customer_record_id) == customer_id
+        )
+    if session_id is not None:
+        statement = statement.where(Lead.session_id == session_id)
+    if status is not None:
+        statement = statement.where(Lead.status == status)
+    if after is not None:
+        timestamp, row_id = after
+        statement = statement.where(
+            or_(Lead.created_at < timestamp, (Lead.created_at == timestamp) & (Lead.id < row_id))
+        )
+    rows = (
+        await db.scalars(
+            statement.order_by(Lead.created_at.desc(), Lead.id.desc()).limit(limit + 1)
+        )
+    ).all()
+    return await _lead_read_projection(db, project_id, rows[:limit]), len(rows) > limit
+
+
+async def read_customer_lead(db, *, principal, project_id, lead_id):
+    await _customer_read_project(db, principal, project_id)
+    row = await db.scalar(_scoped_lead_statement(principal, project_id).where(Lead.id == lead_id))
+    if row is None:
+        raise LookupError("Lead not found")
+    return (await _lead_read_projection(db, project_id, [row]))[0]
+
+
+def customer_capacity_revision(project: Project) -> int:
+    value = (project.settings or {}).get("customer_capacity", {}).get("revision", 1)
+    if type(value) is not int or value < 1:
+        raise ValueError("Invalid customer capacity revision")
+    return value
+
+
+async def customer_capacity_state(db: AsyncSession, *, project: Project):
+    _require_transaction(db)
+    purchased = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(CustomerCapacityPurchase)
+            .where(CustomerCapacityPurchase.project_id == project.id)
+        )
+        or 0
+    )
+    used = int(
+        await db.scalar(
+            select(func.count()).select_from(Customer).where(Customer.project_id == project.id)
+        )
+        or 0
+    )
+    limit = 50 + 50 * purchased
+    return {
+        "used": used,
+        "base_limit": 50,
+        "purchased_packages": purchased,
+        "purchased_slots": purchased * 50,
+        "effective_limit": limit,
+        "available_slots": max(0, limit - used),
+        "package": {"slots": 50, "price_dancoin": "100", "expires_at": None},
+        "revision": customer_capacity_revision(project),
+    }
+
+
+def _customer_purchase_receipt(purchase: CustomerCapacityPurchase):
+    return {
+        "id": purchase.id,
+        "slots": purchase.slots,
+        "charged_dancoin": "100",
+        "expires_at": None,
+        "capacity_revision": purchase.capacity_revision,
+        "effective_limit": purchase.effective_limit,
+    }
+
+
+async def purchase_customer_capacity(
+    db: AsyncSession,
+    *,
+    account_id: str,
+    project_id: str,
+    actor_id: str,
+    expected_revision: int,
+    idempotency_key: str,
+    request_data: dict[str, object],
+):
+    _require_transaction(db)
+    project = await db.scalar(
+        select(Project)
+        .where(Project.id == project_id, Project.account_id == account_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if project is None:
+        raise LookupError("Project not found")
+    await _available_project(db, project)
+    key_hash = sha256(idempotency_key.encode()).hexdigest()
+
+    body_hash = sha256(
+        json.dumps(request_data, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    previous = await db.scalar(
+        select(CustomerCapacityPurchase).where(
+            CustomerCapacityPurchase.project_id == project_id,
+            CustomerCapacityPurchase.idempotency_key_hash == key_hash,
+        )
+    )
+    if previous is not None:
+        if previous.request_hash != body_hash:
+            raise CustomerCollectionError(
+                409, "idempotency_conflict", "Idempotency key payload changed"
+            )
+        return _customer_purchase_receipt(previous)
+    if request_data:
+        raise CustomerCollectionError(
+            422, "validation_error", "The capacity package is server-owned"
+        )
+
+    async def apply():
+        revision = customer_capacity_revision(project)
+        if revision != expected_revision:
+            raise CustomerCollectionError(
+                409, "customer_capacity_revision_conflict", "Capacity revision is stale"
+            )
+        purchase_id = str(uuid4())
+        reference = f"customer-capacity:{project_id}:{key_hash}"
+        try:
+            transaction = await spend_dancoin(
+                db,
+                account_id=account_id,
+                reference=reference,
+                amount=Decimal("100.00"),
+                purpose="customer_capacity_purchase",
+            )
+        except (InsufficientDancoinError, OutstandingDancoinDebtError):
+            raise CustomerCollectionError(
+                402,
+                "customer_capacity_insufficient_funds",
+                "Available Dancoin does not permit this purchase",
+            ) from None
+        capacity = await customer_capacity_state(db, project=project)
+        next_revision = revision + 1
+        settings = dict(project.settings or {})
+        settings["customer_capacity"] = {
+            **dict(settings.get("customer_capacity") or {}),
+            "revision": next_revision,
+        }
+        project.settings = settings
+        purchase = CustomerCapacityPurchase(
+            id=purchase_id,
+            project_id=project_id,
+            account_id=account_id,
+            business_reference=reference,
+            idempotency_key_hash=key_hash,
+            request_hash=body_hash,
+            transaction_id=transaction.id,
+            slots=50,
+            charged_amount=Decimal("100.00"),
+            capacity_revision=next_revision,
+            effective_limit=capacity["effective_limit"] + 50,
+        )
+        db.add(purchase)
+        db.add(
+            AuditLog(
+                account_id=account_id,
+                project_id=project_id,
+                actor_id=actor_id,
+                action="customer.capacity.purchased",
+                entity_type="customer_capacity_purchase",
+                entity_id=purchase_id,
+                diff={
+                    "purchase_id": purchase_id,
+                    "slots": "50",
+                    "charged_dancoin": "100",
+                    "capacity_revision": str(next_revision),
+                },
+            )
+        )
+        await db.flush()
+        return _customer_purchase_receipt(purchase)
+
+    result, _ = await execute_idempotently(
+        db,
+        scope=f"account:{account_id}:project:{project_id}",
+        operation="customer.capacity.purchase",
+        key=idempotency_key,
+        request_data=request_data,
+        action=apply,
+    )
+    return result

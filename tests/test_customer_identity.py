@@ -2,6 +2,7 @@ import asyncio
 import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,7 +11,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
-from sqlalchemy import func, select, text
+from sqlalchemy import func, null, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -40,8 +41,17 @@ from ai_seller_core.jobs.inbox import ingest_channel_event
 from ai_seller_core.jobs.production_handlers import build_production_handlers
 from ai_seller_core.jobs.worker import Worker
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
+from ai_seller_core.persistence.application_models import Lead, LeadItem
 from ai_seller_core.persistence.base import get_session
-from ai_seller_core.persistence.catalog_models import CustomerContactCollection
+from ai_seller_core.persistence.billing_models import (
+    CustomerCapacityPurchase,
+    DancoinBalance,
+    DancoinTransaction,
+)
+from ai_seller_core.persistence.catalog_models import (
+    CustomerConsentVersion,
+    CustomerContactCollection,
+)
 from ai_seller_core.persistence.customer_service import (
     CustomerCollectionError,
     CustomerIdentityMismatch,
@@ -53,6 +63,7 @@ from ai_seller_core.persistence.customer_service import (
     customer_collection_skipped,
     issue_collection_context,
     prepare_customer_collection_question,
+    purchase_customer_capacity,
     resolve_customer_identity,
     resolve_inbound_customer,
     skip_customer_collection,
@@ -70,11 +81,13 @@ from ai_seller_core.persistence.models import (
     ChatMessage,
     Customer,
     CustomerIdentity,
+    DialogOperatorAssignment,
     DialogSession,
     InboxEvent,
     OutboxMessage,
     Project,
     ProjectDialogSettings,
+    ProjectOperator,
     User,
     UserIdentity,
     new_id,
@@ -3266,6 +3279,688 @@ def test_customer_ai_projection_postgresql(monkeypatch, caplog) -> None:
                             ),
                         )
                     await release_session_lease(db, lease=opened.lease)
+        finally:
+            if created:
+                async with engine.begin() as connection:
+                    await connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            await engine.dispose()
+
+    asyncio.run(verify())
+
+
+def test_customer_cards_and_capacity_postgresql() -> None:
+    """Real auth, scoped history, permanent purchases and quota races on server PG."""
+    from ai_seller_core.persistence.access_policy import scopes_for_role
+    from ai_seller_core.persistence.entitlements_service import get_entitlements
+
+    settings = Settings()
+    assert settings.app_env == "production"
+
+    async def verify() -> None:
+        schema = f"customer_cards_{uuid4().hex}"
+        engine = create_async_engine(
+            settings.database_url.get_secret_value(),
+            hide_parameters=True,
+            pool_size=8,
+            max_overflow=0,
+            connect_args={
+                "timeout": 15,
+                "command_timeout": 60,
+                "server_settings": {
+                    "search_path": schema,
+                    "application_name": "customer-cards-live",
+                    "lock_timeout": "15000",
+                    "statement_timeout": "60000",
+                },
+            },
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        created = False
+
+        async def migrate(target="head", downgrade=False):
+            async with engine.begin() as connection:
+
+                def apply(sync_connection):
+                    config = Config()
+                    config.set_main_option("script_location", str(ROOT / "migrations"))
+                    config.attributes["connection"] = sync_connection
+                    (command.downgrade if downgrade else command.upgrade)(config, target)
+
+                await connection.run_sync(apply)
+
+        try:
+            async with engine.begin() as connection:
+                await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            created = True
+            await migrate()
+            await migrate("20270118_customer_skip", downgrade=True)
+            await migrate()
+            async with factory() as db, db.begin():
+                accounts = [Account(status="active"), Account(status="active")]
+                db.add_all(accounts)
+                await db.flush()
+                account_a, account_b = [a.id for a in accounts]
+                projects = [
+                    Project(
+                        id=new_id(),
+                        account_id=account_id,
+                        locale="ru",
+                        timezone="Europe/Samara",
+                        settings={"unrelated": {"preserved": True}},
+                        status="active",
+                    )
+                    for account_id in (account_a, account_a, account_b)
+                ]
+                db.add_all(projects)
+                owner, admin, operator = User(), User(), User()
+                db.add_all([owner, admin, operator])
+                await db.flush()
+                project_a, project_b, project_c = [p.id for p in projects]
+                db.add_all(
+                    UserIdentity(user_id=u.id, identity_provider="bitrix", external_user_id=u.id)
+                    for u in (owner, admin, operator)
+                )
+                db.add_all(
+                    AccountMembership(account_id=a.id, user_id=owner.id, role="owner")
+                    for a in accounts
+                )
+                operator_member = AccountMembership(
+                    account_id=account_a, user_id=operator.id, role="operator"
+                )
+                db.add_all(
+                    [
+                        operator_member,
+                        AccountMembership(account_id=account_a, user_id=admin.id, role="admin"),
+                    ]
+                )
+                await db.flush()
+                db.add(
+                    ProjectOperator(
+                        account_id=account_a, project_id=project_a, membership_id=operator_member.id
+                    )
+                )
+                releases = {}
+                for project in projects:
+                    db.add(Channel(project_id=project.id, channel_id="max", provider="max"))
+                    agent = Agent(project_id=project.id, status="active")
+                    db.add(agent)
+                    await db.flush()
+                    release = AgentRelease(
+                        project_id=project.id,
+                        agent_id=agent.id,
+                        version=1,
+                        snapshot={
+                            "scenario_graph": {"schema_version": 1, "groups": [], "scenarios": []}
+                        },
+                    )
+                    db.add(release)
+                    await db.flush()
+                    agent.active_release_id = release.id
+                    releases[project.id] = release.id
+                db.add(
+                    DancoinBalance(
+                        account_id=account_a,
+                        grant_balance=Decimal("70"),
+                        purchased_balance=Decimal("230"),
+                        reserved_grant=Decimal("20"),
+                        reserved_purchased=Decimal("80"),
+                    )
+                )
+                db.add(
+                    DancoinBalance(
+                        account_id=account_b,
+                        purchased_balance=Decimal("500"),
+                        debt_balance=Decimal("1"),
+                    )
+                )
+
+            async with factory() as db, db.begin():
+                c1 = await resolve_customer_identity(
+                    db, project_id=project_a, channel_type="max", external_user_id="101"
+                )
+                c2 = await resolve_customer_identity(
+                    db, project_id=project_a, channel_type="max", external_user_id="102"
+                )
+                foreign = await resolve_customer_identity(
+                    db, project_id=project_c, channel_type="max", external_user_id="101"
+                )
+                same_profile = {
+                    "name": "Private Unique Name",
+                    "phone": "+79995550123",
+                    "email": "private-unique@example.test",
+                }
+                c1.profile = dict(same_profile)
+                c2.profile = dict(same_profile)
+                assert c1.id != c2.id
+                customer_a, customer_other, customer_foreign = c1.id, c2.id, foreign.id
+                dialogs = []
+                for n, customer in enumerate((c1, c1, c2, foreign)):
+                    dialog = DialogSession(
+                        id=new_id(),
+                        project_id=customer.project_id,
+                        channel_id="max",
+                        customer_id=f"max:{101 if n != 2 else 102}",
+                        customer_record_id=customer.id,
+                        external_chat_id=f"chat-{n}",
+                        release_id=releases[customer.project_id],
+                        state="closed" if n == 1 else "active",
+                    )
+                    db.add(dialog)
+                    dialogs.append(dialog)
+                await db.flush()
+                assigned, closed, unassigned, foreign_dialog = [d.id for d in dialogs]
+                db.add(CustomerConsentVersion(project_id=project_a, version="v1", text="Consent"))
+                await db.flush()
+                identity = await db.scalar(
+                    select(CustomerIdentity).where(
+                        CustomerIdentity.project_id == project_a,
+                        CustomerIdentity.customer_id == customer_a,
+                    )
+                )
+                db.add_all(
+                    CustomerContactCollection(
+                        project_id=project_a,
+                        customer_id=customer_a,
+                        identity_id=identity.id,
+                        channel_id="max",
+                        session_id=dialog_id,
+                        dialog_generation=0,
+                        schema_revision=1,
+                        consent_version="v1",
+                        context_nonce=new_id(),
+                        context_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                        status="pending" if dialog_id == assigned else "skipped",
+                        next_field="name" if dialog_id == assigned else null(),
+                        skipped_at=None if dialog_id == assigned else datetime.now(UTC),
+                        accepted_values={"name": "Private draft value"}
+                        if dialog_id == assigned
+                        else {},
+                    )
+                    for dialog_id in (assigned, closed)
+                )
+                db.add(
+                    DialogOperatorAssignment(
+                        session_id=assigned,
+                        account_id=account_a,
+                        project_id=project_a,
+                        membership_id=operator_member.id,
+                    )
+                )
+                messages = [
+                    ("user", "Need a television"),
+                    ("assistant", "Which brand?"),
+                    ("user", "Samsung"),
+                    ("assistant", "What screen size?"),
+                    ("user", "55 inches"),
+                    ("user", "Opening hours and office address?"),
+                    ("assistant", "Open 9 to 18, office on Central Street"),
+                    ("operator", "You can also visit on Saturday"),
+                ]
+                for n in range(120):
+                    role, value = messages[n % len(messages)]
+                    db.add(
+                        ChatMessage(
+                            project_id=project_a,
+                            session_id=assigned,
+                            channel_id="max",
+                            role=role,
+                            content={"text": f"{n}: {value}"},
+                            delivery_status="sent",
+                            created_at=datetime.now(UTC) + timedelta(seconds=n),
+                        )
+                    )
+                db.add(
+                    ChatMessage(
+                        project_id=project_a,
+                        session_id=closed,
+                        channel_id="max",
+                        role="assistant",
+                        content={"text": "Saved older appeal"},
+                        delivery_status="sent",
+                    )
+                )
+                db.add(
+                    ChatMessage(
+                        project_id=project_a,
+                        session_id=assigned,
+                        channel_id="max",
+                        role="user",
+                        content={
+                            "source": "customer_collection",
+                            "field": "name",
+                            "text": "Private draft value",
+                        },
+                        delivery_status="sent",
+                        created_at=datetime.now(UTC) + timedelta(seconds=200),
+                    )
+                )
+                leads = [
+                    Lead(
+                        project_id=project_a,
+                        session_id=dialog_id,
+                        customer_id=customer_a,
+                        idempotency_key=new_id(),
+                        status="new",
+                        customer_confirmed=confirmed,
+                        consent_given=False,
+                        request_data={"private": same_profile},
+                    )
+                    for dialog_id, confirmed in ((assigned, True), (closed, False))
+                ]
+                db.add_all(leads)
+                await db.flush()
+                lead_a, lead_hidden = [lead.id for lead in leads]
+                db.add(
+                    LeadItem(
+                        project_id=project_a,
+                        lead_id=lead_a,
+                        product_id=None,
+                        quantity=Decimal("1"),
+                        product_snapshot={
+                            "name": "Samsung 55",
+                            "price": "1000",
+                            "private": same_profile,
+                        },
+                    )
+                )
+                db.add_all(Customer(project_id=project_b, profile={}) for _ in range(49))
+
+            async def session_override():
+                async with factory() as db:
+                    yield db
+
+            app = FastAPI()
+            app.include_router(router)
+            register_exception_handlers(app)
+            app.dependency_overrides[get_session] = session_override
+
+            def auth(user, role, account=account_a, scopes=None):
+                token = create_access_token(
+                    subject=user.id,
+                    account_id=account,
+                    scopes=scopes if scopes is not None else scopes_for_role(role),
+                )
+                return {"Authorization": f"Bearer {token}"}
+
+            owner_headers = auth(owner, AccountRole.OWNER)
+            operator_headers = auth(operator, AccountRole.OPERATOR)
+            minimal_headers = auth(owner, AccountRole.OWNER, scopes=frozenset({"dialogs:read"}))
+            prefix = f"/api/v1/projects/{project_a}"
+            capacity_path = f"/api/v1/projects/{project_b}/customer-capacity"
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+
+                async def get(path, headers=owner_headers, **kwargs):
+                    response = await client.get(path, headers=headers, **kwargs)
+                    assert response.status_code == 200, response.text
+                    return response
+
+                listing = (await get(prefix + "/customers")).json()
+                assert {x["id"] for x in listing["items"]} == {customer_a, customer_other}
+                page = (await get(prefix + "/customers", params={"limit": 1})).json()
+                next_page = (
+                    await get(
+                        prefix + "/customers", params={"limit": 1, "cursor": page["next_cursor"]}
+                    )
+                ).json()
+                assert page["items"][0]["id"] != next_page["items"][0]["id"]
+                assert (
+                    await get(prefix + "/customers", params={"channel_type": "website"})
+                ).json()["items"] == []
+                card_response = await get(prefix + f"/customers/{customer_a}")
+                card = card_response.json()
+                assert card["profile"] == same_profile and card["dialog_count"] == 2
+                assert card["lead_count"] == 2 and card["summary"]["selections"] == []
+                assert card["prepared_results"] == []
+                assert {c["session_id"] for c in card["collections"]} == {assigned, closed}
+                assert card["identities"][0]["verification_status"] == "unverified"
+                assert (
+                    "accepted_values" not in card_response.text
+                    and "context_nonce" not in card_response.text
+                )
+                no_lead = (await get(prefix + f"/customers/{customer_other}")).json()
+                assert no_lead["lead_count"] == 0
+                limited = (await get(prefix + f"/customers/{customer_a}", minimal_headers)).json()
+                assert limited["profile"] is None and not limited["contacts_visible"]
+                assert "+79995550123" not in json.dumps(limited)
+                op_card = (await get(prefix + f"/customers/{customer_a}", operator_headers)).json()
+                assert op_card["dialog_count"] == 1 and op_card["lead_count"] == 1
+                assert [c["session_id"] for c in op_card["collections"]] == [assigned]
+                op_list = (await get(prefix + "/customers", operator_headers)).json()
+                assert [x["id"] for x in op_list["items"]] == [customer_a]
+                for path, headers in (
+                    (prefix + f"/customers/{customer_other}", operator_headers),
+                    (prefix + f"/customers/{customer_foreign}", owner_headers),
+                    (f"/api/v1/projects/{project_c}/customers", owner_headers),
+                    (prefix + f"/leads/{lead_hidden}", operator_headers),
+                    (f"/api/v1/dialogs/{unassigned}/messages", operator_headers),
+                    (f"/api/v1/projects/{project_a}", operator_headers),
+                ):
+                    denied = await client.get(path, headers=headers)
+                    assert denied.status_code in (403, 404), (path, denied.text)
+                dialogs_response = (await get(card["dialogs_url"])).json()
+                assert {d["id"] for d in dialogs_response["items"]} == {assigned, closed}
+                assert all(d["customer_record_id"] == customer_a for d in dialogs_response["items"])
+                history, cursor = [], None
+                for _ in range(4):
+                    params = {"limit": 50}
+                    if cursor:
+                        params["cursor"] = cursor
+                    response = (
+                        await get(f"/api/v1/dialogs/{assigned}/messages", params=params)
+                    ).json()
+                    history.extend(response["items"])
+                    cursor = response["next_cursor"]
+                    if cursor is None:
+                        break
+                assert len(history) == 121 and len({m["id"] for m in history}) == 121
+                minimal_history = await get(
+                    f"/api/v1/dialogs/{assigned}/messages",
+                    minimal_headers,
+                )
+                assert "Private draft value" not in minimal_history.text
+                async with factory() as db, db.begin():
+                    ai_history = await inbox_handler._load_history(db, session_id=assigned, limit=2)
+                    assert 0 < len(ai_history) <= 2
+                    assert "Private draft value" not in str(ai_history)
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(ChatMessage)
+                            .where(
+                                ChatMessage.session_id == assigned,
+                            )
+                        )
+                        == 121
+                    )
+                assert {m["role"] for m in history} == {"user", "assistant", "operator"}
+                assert all(m["delivery_status"] == "sent" for m in history)
+                assert len((await get(f"/api/v1/dialogs/{closed}/messages")).json()["items"]) == 1
+                lead = (await get(prefix + f"/leads/{lead_a}")).json()
+                assert lead["customer_confirmed"] and lead["confirmation_source"] == "stored_flag"
+                assert lead["items"][0]["product_snapshot"]["name"] == "Samsung 55"
+                assert "private-unique" not in json.dumps(lead)
+                assert len((await get(card["leads_url"])).json()["items"]) == 2
+                assert len((await get(card["leads_url"], operator_headers)).json()["items"]) == 1
+                # Buyer-facing JWTs cannot enumerate cards or spend an account wallet.
+                buyer_token = create_buyer_token(
+                    BuyerContext(
+                        account_id=account_a,
+                        project_id=project_a,
+                        channel_id="max",
+                        external_chat_id="chat-0",
+                        external_user_id="101",
+                        customer_id=customer_a,
+                        collection_id=new_id(),
+                        identity_id=new_id(),
+                        session_id=assigned,
+                        schema_revision=1,
+                        dialog_generation=0,
+                        jti=new_id(),
+                    ),
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+                buyer_headers = {"Authorization": f"Bearer {buyer_token}"}
+                assert (
+                    await client.get(prefix + "/customers", headers=buyer_headers)
+                ).status_code == 401
+                assert (
+                    await client.post(
+                        capacity_path + "/purchases",
+                        json={},
+                        headers={
+                            **buyer_headers,
+                            "If-Match": '"1"',
+                            "Idempotency-Key": "buyer-denied",
+                        },
+                    )
+                ).status_code == 401
+                # Closing/reopening retains this card and every saved operator/AI reply.
+                async with factory() as db, db.begin():
+                    context = await open_or_resume_session(
+                        db,
+                        project_id=project_a,
+                        channel_id="max",
+                        customer_id="max:101",
+                        external_chat_id="chat-0",
+                        worker_id="step7-close",
+                        lease_seconds=60,
+                    )
+                    assert context is not None and context.session_id == assigned
+                    await close_session(
+                        db, lease=context.lease, reason="manual", closed_by=owner.id
+                    )
+                async with factory() as db, db.begin():
+                    reopened = await open_or_resume_session(
+                        db,
+                        project_id=project_a,
+                        channel_id="max",
+                        customer_id="max:101",
+                        external_chat_id="chat-0",
+                        worker_id="step7-reopen",
+                        lease_seconds=60,
+                    )
+                    assert reopened is not None and reopened.session_id == assigned
+                    await release_session_lease(db, lease=reopened.lease)
+                assert (await get(prefix + f"/customers/{customer_a}")).json()["dialog_count"] == 2
+                assert (await get(f"/api/v1/dialogs/{assigned}/messages")).json()["next_cursor"]
+                assert (await get(card["leads_url"], params={"status": "cancelled"})).json()[
+                    "items"
+                ] == []
+
+                # The 50th/51st cards are serialized under the same project lock as purchase.
+                async def create_customer(external):
+                    try:
+                        async with factory() as db, db.begin():
+                            customer = await resolve_customer_identity(
+                                db,
+                                project_id=project_b,
+                                channel_type="max",
+                                external_user_id=external,
+                            )
+                            return customer.id
+                    except CustomerLimitExceeded:
+                        return None
+
+                raced = await asyncio.gather(create_customer("last-a"), create_customer("last-b"))
+                assert sum(value is not None for value in raced) == 1
+                winner = "last-a" if raced[0] else "last-b"
+                assert await create_customer(winner) == next(value for value in raced if value)
+                quote = await get(capacity_path)
+                assert quote.json()["used"] == 50 and quote.json()["available_slots"] == 0
+                assert quote.json()["effective_limit"] == 50
+                assert (
+                    await client.get(capacity_path, headers=operator_headers)
+                ).status_code == 403
+                assert (
+                    await client.post(capacity_path + "/purchases", headers=owner_headers, json={})
+                ).status_code == 428
+                assert (
+                    await client.post(
+                        capacity_path + "/purchases",
+                        headers=owner_headers,
+                        json={"slots": 500, "price": 1},
+                    )
+                ).status_code == 422
+
+                async def purchase(key, etag, headers=owner_headers):
+                    return await client.post(
+                        capacity_path + "/purchases",
+                        json={},
+                        headers={
+                            **headers,
+                            "If-Match": etag,
+                            "Idempotency-Key": key,
+                        },
+                    )
+
+                # Existing entitlement cache must show spend immediately, without lock inversion.
+                async with factory() as db, db.begin():
+                    assert (
+                        await get_entitlements(db, account_id=account_a)
+                    ).available_dancoin == Decimal("200")
+                revision = quote.json()["revision"]
+                # Even a completed debit is rolled back with its receipt/revision/audit.
+                with pytest.raises(RuntimeError, match="rollback test"):
+                    async with factory() as db, db.begin():
+                        await purchase_customer_capacity(
+                            db,
+                            account_id=account_a,
+                            project_id=project_b,
+                            actor_id=owner.id,
+                            expected_revision=revision,
+                            idempotency_key="rollback-key",
+                            request_data={},
+                        )
+                        raise RuntimeError("rollback test")
+                assert (await get(capacity_path)).json() == quote.json()
+                async with factory() as db, db.begin():
+                    assert (
+                        await db.scalar(select(func.count()).select_from(CustomerCapacityPurchase))
+                        == 0
+                    )
+                    assert (
+                        await db.scalar(select(func.count()).select_from(DancoinTransaction)) == 0
+                    )
+
+                first_key = "first-permanent-pack"
+                responses = await asyncio.gather(
+                    purchase(first_key, quote.headers["etag"]),
+                    purchase(first_key, quote.headers["etag"]),
+                )
+                assert [r.status_code for r in responses] == [201, 201], [r.text for r in responses]
+                first_receipt = responses[0].json()
+                assert first_receipt == responses[1].json()
+                assert first_receipt["effective_limit"] == 100
+                assert first_receipt["charged_dancoin"] == "100"
+                async with factory() as db, db.begin():
+                    assert (
+                        await get_entitlements(db, account_id=account_a)
+                    ).available_dancoin == Decimal("100")
+                assert await create_customer("after-purchase") is not None
+                next_quote = await get(capacity_path)
+                # Different keys do not bypass stale revision in concurrent commands.
+                responses = await asyncio.gather(
+                    purchase("second-pack-a", next_quote.headers["etag"]),
+                    purchase(
+                        "second-pack-b", next_quote.headers["etag"], auth(admin, AccountRole.ADMIN)
+                    ),
+                )
+                assert sorted(r.status_code for r in responses) == [201, 409], [
+                    r.text for r in responses
+                ]
+                second_receipt = next(r.json() for r in responses if r.status_code == 201)
+                assert second_receipt["effective_limit"] == 150
+                finance_history = (await get("/api/v1/billing/dancoin")).json()
+                assert len(finance_history["transactions"]) == 2
+                assert all(
+                    t["type"] == "customer_capacity_purchase"
+                    and Decimal(t["amount"]) == Decimal("-100")
+                    for t in finance_history["transactions"]
+                )
+                assert (await get(capacity_path)).json()["purchased_packages"] == 2
+                assert (await get(prefix + "/customer-capacity")).json()["effective_limit"] == 50
+                replay = await purchase(first_key, quote.headers["etag"])
+                assert replay.status_code == 201 and replay.json() == first_receipt
+                # Permanent deduplication survives expiry/removal of HTTP idempotency rows.
+                async with factory() as db, db.begin():
+                    await db.execute(text("DELETE FROM api_idempotency_records"))
+                assert (await purchase(first_key, quote.headers["etag"])).json() == first_receipt
+                with pytest.raises(CustomerCollectionError) as changed:
+                    async with factory() as db, db.begin():
+                        await purchase_customer_capacity(
+                            db,
+                            account_id=account_a,
+                            project_id=project_b,
+                            actor_id=owner.id,
+                            expected_revision=revision,
+                            idempotency_key=first_key,
+                            request_data={"changed": True},
+                        )
+                assert changed.value.status_code == 409
+                current = await get(capacity_path)
+                insufficient = await purchase("third-insufficient", current.headers["etag"])
+                assert insufficient.status_code == 402, insufficient.text
+                for headers in (operator_headers, minimal_headers):
+                    assert (
+                        await purchase("forbidden", current.headers["etag"], headers)
+                    ).status_code == 403
+                foreign_capacity = f"/api/v1/projects/{project_c}/customer-capacity"
+                foreign_quote = await get(
+                    foreign_capacity, auth(owner, AccountRole.OWNER, account_b)
+                )
+                debt = await client.post(
+                    foreign_capacity + "/purchases",
+                    json={},
+                    headers={
+                        **auth(owner, AccountRole.OWNER, account_b),
+                        "If-Match": foreign_quote.headers["etag"],
+                        "Idempotency-Key": "debt-denied",
+                    },
+                )
+                assert debt.status_code == 402, debt.text
+                async with factory() as db, db.begin():
+                    ledger = (await db.scalars(select(DancoinTransaction))).all()
+                    assert len(ledger) == 2
+                    assert all(
+                        t.type == "customer_capacity_purchase" and t.amount == Decimal("-100")
+                        for t in ledger
+                    )
+                    assert len({t.reference for t in ledger}) == 2
+                    balance = await db.get(DancoinBalance, account_a)
+                    assert balance.grant_balance == balance.reserved_grant == Decimal("20")
+                    assert balance.purchased_balance == balance.reserved_purchased == Decimal("80")
+                    audits = (
+                        await db.scalars(
+                            select(AuditLog).where(AuditLog.action == "customer.capacity.purchased")
+                        )
+                    ).all()
+                    assert len(audits) == 2 and "private-unique" not in str(
+                        [a.diff for a in audits]
+                    )
+                    project = await db.get(Project, project_b)
+                    assert project.settings["unrelated"] == {"preserved": True}
+                    # Force a plan entitlement rebuild; permanent project packs survive.
+                    await db.execute(
+                        text("UPDATE entitlements SET expires_at = now() - interval '1 minute'")
+                    )
+                    assert (await get_entitlements(db, account_id=account_a)).available_dancoin == 0
+                assert (await get(capacity_path)).json() == current.json()
+                with pytest.raises(DBAPIError):
+                    async with factory() as db, db.begin():
+                        await db.execute(text("UPDATE customer_capacity_purchases SET slots=50"))
+                with pytest.raises(DBAPIError):
+                    async with factory() as db, db.begin():
+                        db.add(
+                            CustomerCapacityPurchase(
+                                project_id=project_b,
+                                account_id=account_a,
+                                business_reference="unpaid-forged-reference",
+                                idempotency_key_hash="f" * 64,
+                                request_hash="e" * 64,
+                                transaction_id=ledger[0].id,
+                                slots=50,
+                                charged_amount=Decimal("100"),
+                                capacity_revision=999,
+                                effective_limit=200,
+                            )
+                        )
+                        await db.flush()
+                with pytest.raises(DBAPIError):
+                    await migrate("20270118_customer_skip", downgrade=True)
+                # Every customer UUID and project boundary is checked before mutation.
+                assert (
+                    await client.post(
+                        foreign_capacity + "/purchases",
+                        json={},
+                        headers={
+                            **owner_headers,
+                            "If-Match": foreign_quote.headers["etag"],
+                            "Idempotency-Key": "foreign-denied",
+                        },
+                    )
+                ).status_code in (403, 404)
         finally:
             if created:
                 async with engine.begin() as connection:

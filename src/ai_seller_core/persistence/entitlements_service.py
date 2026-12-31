@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_seller_core.persistence.authorization_service import require_project_belongs_to_account
 from ai_seller_core.persistence.billing_models import (
     AgentSlot,
+    CustomerCapacityPurchase,
     DancoinBalance,
     Subscription,
     TariffPlan,
@@ -27,8 +28,34 @@ BASE_CUSTOMER_CAPACITY = 50
 
 
 def customer_capacity_limit() -> int:
-    """Base project capacity; purchased packages are introduced with their ledger."""
+    """Base project capacity; permanent purchased slots are counted per project."""
     return BASE_CUSTOMER_CAPACITY
+
+
+async def effective_customer_capacity_limit(db: AsyncSession, *, project_id: str) -> int:
+    """Permanent project purchases are never read from the account TTL snapshot."""
+    _require_transaction(db)
+    purchased = await db.scalar(
+        select(func.count())
+        .select_from(CustomerCapacityPurchase)
+        .where(CustomerCapacityPurchase.project_id == project_id)
+    )
+    return BASE_CUSTOMER_CAPACITY + 50 * int(purchased or 0)
+
+
+async def _live_available_dancoin(db: AsyncSession, account_id: str) -> Decimal:
+    row = (
+        await db.execute(
+            select(
+                DancoinBalance.grant_balance,
+                DancoinBalance.purchased_balance,
+                DancoinBalance.reserved_grant,
+                DancoinBalance.reserved_purchased,
+                DancoinBalance.debt_balance,
+            ).where(DancoinBalance.account_id == account_id)
+        )
+    ).one_or_none()
+    return _available_balance(*row) if row is not None else Decimal("0.00")
 
 
 _CURRENT_SUBSCRIPTION_STATUSES = ("trial", "active", "grace_period", "parking")
@@ -43,6 +70,7 @@ _LIMIT_KEYS = (
     "max_catalog_sources_per_project",
     "max_products_per_project",
     "max_kb_documents_per_project",
+    "max_customers_per_project",
 )
 _FEATURE_ACTIONS = {
     "catalog_import": "catalog_import_enabled",
@@ -149,7 +177,9 @@ def _plan_limits(raw_limits: Any) -> dict[str, int | None]:
 
     limits: dict[str, int | None] = {}
     for key in _LIMIT_KEYS:
-        value = raw_limits.get(key)
+        value = (
+            BASE_CUSTOMER_CAPACITY if key == "max_customers_per_project" else raw_limits.get(key)
+        )
         limits[key] = None if value is None else _nonnegative_integer(value, key=key)
     return limits
 
@@ -163,6 +193,7 @@ def _snapshot_from_row(row: AccountEntitlement) -> EntitlementSnapshot:
     limits = raw.get("limits")
     if not isinstance(features, dict) or not isinstance(limits, dict):
         raise EntitlementConfigurationError("Cached entitlement feature/limit data is invalid")
+    limits = {**limits, "max_customers_per_project": BASE_CUSTOMER_CAPACITY}
 
     try:
         available_dancoin = Decimal(str(raw["available_dancoin"]))
@@ -266,7 +297,10 @@ async def get_entitlements(
     if await _activate_due_subscription_change(db, account_id=account_id, now=instant):
         row.expires_at = instant
     if row.expires_at is not None and _utc(row.expires_at) > instant:
-        return _snapshot_from_row(row)
+        return replace(
+            _snapshot_from_row(row),
+            available_dancoin=await _live_available_dancoin(db, account_id),
+        )
 
     subscription_and_plan = (
         await db.execute(
@@ -280,18 +314,7 @@ async def get_entitlements(
     ).one_or_none()
     subscription, plan = subscription_and_plan if subscription_and_plan else (None, None)
 
-    balance = await db.get(DancoinBalance, account_id)
-    available_dancoin = (
-        _available_balance(
-            balance.grant_balance,
-            balance.purchased_balance,
-            balance.reserved_grant,
-            balance.reserved_purchased,
-            balance.debt_balance,
-        )
-        if balance is not None
-        else Decimal("0.00")
-    )
+    available_dancoin = await _live_available_dancoin(db, account_id)
     if not available_dancoin.is_finite() or available_dancoin < 0:
         raise EntitlementConsistencyError("Available Dancoin must be a finite nonnegative amount")
 

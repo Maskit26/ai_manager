@@ -1,6 +1,6 @@
 import asyncio
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -283,10 +283,48 @@ def test_authenticated_dialog_api_and_development_worker(monkeypatch) -> None:
                 base_url="http://test",
             ) as client:
                 # --- inbound message tests (require worker) ---
+                # This smoke test exercises a returning buyer after an explicit
+                # form skip; collection/gate behaviour has its own server tests.
+                from sqlalchemy import null
+
+                from ai_seller_core.persistence.catalog_models import (
+                    CustomerConsentVersion,
+                    CustomerContactCollection,
+                    CustomerIdentity,
+                )
+                from ai_seller_core.persistence.customer_service import resolve_customer_identity
+
+                async with session_factory() as session, session.begin():
+                    customer = await resolve_customer_identity(
+                        session, project_id=project_id, channel_type="max", external_user_id="101"
+                    )
+                    identity = await session.scalar(select(CustomerIdentity).where(
+                        CustomerIdentity.project_id == project_id,
+                        CustomerIdentity.customer_id == customer.id,
+                    ))
+                    previous_dialog = DialogSession(
+                        id=str(uuid4()), project_id=project_id, channel_id=channel_id,
+                        customer_id="max:101", customer_record_id=customer.id,
+                        external_chat_id="max:chat:1", release_id=release.id, state="active",
+                    )
+                    session.add(previous_dialog)
+                    session.add(CustomerConsentVersion(
+                        project_id=project_id, version="smoke-v1", text="Smoke-test consent",
+                    ))
+                    await session.flush()
+                    session.add(CustomerContactCollection(
+                        project_id=project_id, customer_id=customer.id, identity_id=identity.id,
+                        channel_id=channel_id, session_id=previous_dialog.id,
+                        dialog_generation=0, schema_revision=1, consent_version="smoke-v1",
+                        status="skipped", next_field=null(), skipped_at=datetime.now(UTC),
+                        context_nonce=str(uuid4()),
+                        context_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                    ))
+
                 request_body = {
                     "channel_id": channel_id,
-                    "customer_id": "customer-1",
-                    "external_chat_id": "chat-1",
+                    "customer_id": "max:101",
+                    "external_chat_id": "max:chat:1",
                     "external_message_id": "external-message-1",
                     "text": "hello test-onboarding-server-secret-32-chars",
                 }

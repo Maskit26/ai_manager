@@ -173,3 +173,41 @@ async def require_dialog_access(
     ):
         return dialog
     raise AuthorizationError("Principal is not authorized to access this dialog")
+
+
+def visible_dialog_ids(principal: Principal, *, project_id: str):
+    """One read area for dialog lists, customer cards and applications."""
+    statement = (
+        select(DialogSession.id).where(DialogSession.project_id == project_id).correlate(None)
+    )
+    if can_access_project(principal.role, ProjectPermission.READ):
+        return statement
+    if principal.role != AccountRole.OPERATOR:
+        raise AuthorizationError("Principal is not authorized to read dialogs")
+    assigned = (
+        select(DialogOperatorAssignment.session_id)
+        .join(
+            AccountMembership,
+            (
+                (AccountMembership.id == DialogOperatorAssignment.membership_id)
+                & (AccountMembership.account_id == DialogOperatorAssignment.account_id)
+            ),
+        )
+        .join(
+            ProjectOperator,
+            (
+                (ProjectOperator.membership_id == AccountMembership.id)
+                & (ProjectOperator.project_id == DialogOperatorAssignment.project_id)
+                & (ProjectOperator.account_id == DialogOperatorAssignment.account_id)
+            ),
+        )
+        .where(
+            DialogOperatorAssignment.project_id == project_id,
+            DialogOperatorAssignment.account_id == principal.account_id,
+            AccountMembership.user_id == principal.user_id,
+            AccountMembership.role == AccountRole.OPERATOR.value,
+            AccountMembership.status == "active",
+            ProjectOperator.status == "active",
+        )
+    )
+    return statement.where(DialogSession.id.in_(assigned))
