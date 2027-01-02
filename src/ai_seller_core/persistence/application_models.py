@@ -60,6 +60,8 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "project.customer_collection_settings.updated": {"revision"},
     "customer.collection.completed": {"collection_id", "revision", "source"},
     "customer.collection.skipped": {"collection_id", "revision", "source"},
+    "lead.customer_confirmed": {"proposal_id", "revision", "method", "inbox_event_id"},
+    "lead.proposal.cancelled": {"proposal_id", "revision", "method", "inbox_event_id"},
     "customer.capacity.purchased": {"purchase_id", "slots", "charged_dancoin", "capacity_revision"},
     "project.knowledge_settings.updated": {"revision"},
     "knowledge.document.deletion_requested": {"operation_id", "versions"},
@@ -548,6 +550,7 @@ class LeadProposal(Base):
             name="ck_lead_proposals_status",
         ),
         Index("ix_lead_proposals_customer", "project_id", "customer_id", "created_at", "id"),
+        Index("ix_lead_proposals_action", "project_id", "action_token_hash"),
         Index(
             "uq_lead_proposals_pending_context",
             "project_id",
@@ -586,6 +589,9 @@ class LeadProposal(Base):
     source_node_id: Mapped[str] = mapped_column(String(100), nullable=False)
     presentation_text: Mapped[str] = mapped_column(Text, nullable=False)
     presentation_message_id: Mapped[str | None] = mapped_column(String(36))
+    question_presented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    question_suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    presentation_transport: Mapped[str | None] = mapped_column(String(32))
     accepted_action_source: Mapped[str | None] = mapped_column(String(32))
     accepted_action_id: Mapped[str | None] = mapped_column(String(200))
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

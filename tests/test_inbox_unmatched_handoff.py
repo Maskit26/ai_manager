@@ -72,7 +72,7 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
             get=AsyncMock(return_value=dialog),
         )
         second_session = SimpleNamespace(
-            scalar=AsyncMock(side_effect=[event, dialog, "release-1"]),
+            scalar=AsyncMock(side_effect=[event, None, dialog, "release-1"]),
             get=AsyncMock(side_effect=[dialog, project]),
         )
 
@@ -104,6 +104,10 @@ def test_unmatched_scenario_creates_operator_escalation() -> None:
             # This unit isolates operator handoff. The mandatory gate has a
             # separate PostgreSQL test through the production worker/runtime.
             patch.object(inbox_handler, "_gate_customer_input", new=AsyncMock(return_value=False)),
+            patch(
+                "ai_seller_core.persistence.customer_service.process_buyer_lead_input",
+                new=AsyncMock(return_value=None),
+            ),
             patch.object(
                 inbox_handler,
                 "SessionFactory",

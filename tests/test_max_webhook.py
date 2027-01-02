@@ -1,5 +1,6 @@
 import asyncio
 import json
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -32,6 +33,7 @@ from ai_seller_core.core.webhook_secrets import (
     hash_webhook_secret,
     verify_webhook_secret,
 )
+from ai_seller_core.dialog.settings import DEFAULT_DIALOG_SETTINGS
 from ai_seller_core.persistence.access_policy import AccountRole, Principal
 from ai_seller_core.persistence.base import get_session
 from ai_seller_core.persistence.models import (
@@ -40,6 +42,7 @@ from ai_seller_core.persistence.models import (
     Channel,
     InboxEvent,
     Project,
+    ProjectDialogSettings,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,6 +116,61 @@ def test_max_message_created_normalization() -> None:
     assert normalized_event["external_chat_id"] == "max:dialog:201"
     assert normalized_event["external_message_id"] == "mid-message"
     assert normalized_event["text"] == "Hello"
+
+
+@pytest.mark.parametrize("link_type", ["reply", "forward"])
+def test_max_confirmation_message_preserves_answer_origin(link_type: str) -> None:
+    update = MaxWebhookUpdate.model_validate(
+        {
+            "update_type": "message_created",
+            "timestamp": 1730000000000,
+            "message": {
+                "sender": {"user_id": 101},
+                "recipient": {"chat_type": "dialog", "chat_id": 201},
+                "body": {"mid": "buyer-answer", "text": "Да"},
+                "link": {"type": link_type, "message": {"mid": "original-question"}},
+            },
+        }
+    )
+
+    event_type, normalized, ignored = _normalize_update(update)
+
+    assert event_type == "message" and not ignored
+    assert normalized["customer_id"] == "max:101"
+    assert normalized["external_message_id"] == "buyer-answer"
+    if link_type == "reply":
+        assert normalized["reply_to_message_id"] == "original-question"
+        assert not normalized.get("is_forwarded")
+    else:
+        assert normalized["is_forwarded"] is True
+        assert "reply_to_message_id" not in normalized
+
+
+def test_max_confirmation_callback_preserves_question_message() -> None:
+    update = MaxWebhookUpdate.model_validate(
+        {
+            "update_type": "message_callback",
+            "timestamp": 1730000000000,
+            "callback": {
+                "callback_id": "buyer-click",
+                "timestamp": 1730000000000,
+                "user": {"user_id": 101},
+                "payload": "lc:" + "a" * 32,
+            },
+            "message": {
+                "recipient": {"chat_type": "dialog", "chat_id": 201},
+                "body": {"mid": "original-question"},
+            },
+        }
+    )
+
+    event_type, normalized, ignored = _normalize_update(update)
+
+    assert event_type == "callback" and not ignored
+    assert normalized["customer_id"] == "max:101"
+    assert normalized["external_message_id"] == "buyer-click"
+    assert normalized["reply_to_message_id"] == "original-question"
+
 
 
 def test_max_provider_event_id_is_stable_across_json_key_order() -> None:
@@ -195,6 +253,13 @@ def test_max_webhook_authentication_and_deduplication(
                             timezone="UTC",
                             settings={},
                             status="active",
+                        )
+                    )
+                    session.add(
+                        ProjectDialogSettings(
+                            project_id=project_id,
+                            revision=1,
+                            settings=deepcopy(DEFAULT_DIALOG_SETTINGS),
                         )
                     )
 

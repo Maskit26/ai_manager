@@ -293,9 +293,14 @@ class ProviderLLMNodeExecutor:
                     "The server renders their ordered list; do not duplicate or invent "
                     "commercial details. "
                     "Never infer a buyer selection from your recommendation. prepare_lead only "
-                    "prepares "
+                    "prepares a preview. For a separate new inquiry use its new_need=true "
+                    "argument before preparing, so an already confirmed inquiry is not reused. "
                     "a preview; only a separate server action can confirm it. Do not claim a "
                     "request is created."
+                    " local_confirmation is a trusted committed backend result. When its "
+                    "status is confirmed, the Lead already exists: follow the scenario's "
+                    "continuation/completion rules without asking to confirm that result again. "
+                    "A new independent buyer need requires a separate proposal."
                 )
             )
         allowed_tools = allowed_retrieval_tools(node.allowed_tools)

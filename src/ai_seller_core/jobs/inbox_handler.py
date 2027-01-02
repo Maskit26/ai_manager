@@ -570,13 +570,6 @@ def build_inbound_event_handler(
 
             if payload.get("project_id") != event.project_id:
                 raise ValueError("Inbound job project_id does not match the inbox event")
-            if event.normalized_event.get("lead_action"):
-                # Preparation is shipped before action consumption (Part 10 step 9).
-                # Never reinterpret a backend capability as ordinary model input.
-                event.status = "ignored"
-                event.last_error = "lead_confirmation_not_enabled"
-                event.processed_at = datetime.now(UTC)
-                return
 
             resume_root_id = payload.get("customer_pending_root_id")
             if isinstance(resume_root_id, str) and not event.normalized_event.get(
@@ -621,6 +614,25 @@ def build_inbound_event_handler(
             event.status = "processing"
             event.processed_at = None
             event.last_error = None
+            from ai_seller_core.persistence.customer_service import (
+                normalize_lead_answer,
+                process_buyer_lead_input,
+            )
+
+            if event.normalized_event.get("lead_action"):
+                known_dialog = await db.scalar(
+                    select(DialogSession.id).where(
+                        DialogSession.project_id == command.project_id,
+                        DialogSession.channel_id == command.channel_id,
+                        DialogSession.external_chat_id == command.external_chat_id,
+                        DialogSession.customer_id == command.customer_id,
+                        DialogSession.state == "active",
+                    )
+                )
+                if known_dialog is None:
+                    event.status, event.last_error = "ignored", "lead_context_stale"
+                    event.processed_at = datetime.now(UTC)
+                    return
             customer = None
             customer_limit_exceeded = False
             try:
@@ -659,6 +671,7 @@ def build_inbound_event_handler(
                 last_closed_at = await customer_context_closed_at(db, dialog=previous_dialog)
                 stale = previous_dialog.state == "closed" and (
                     event.event_type == "callback"
+                    or normalize_lead_answer(command.text) is not None
                     or previous_dialog.closed_at is not None
                     and event.received_at <= previous_dialog.closed_at
                 )
@@ -705,11 +718,19 @@ def build_inbound_event_handler(
                 bind_session_customer(
                     dialog, customer=customer, external_customer_id=command.customer_id
                 )
+            if event.normalized_event.get("lead_action"):
+                await process_buyer_lead_input(db, context=context, event=event)
+                return
             collection_decision: dict[str, bool] = {}
             if not customer_limit_exceeded and await _gate_customer_input(
                 db, event=event, context=context, decision=collection_decision
             ):
                 await release_session_lease(db, lease=context.lease)
+                return
+            if (
+                customer is not None
+                and await process_buyer_lead_input(db, context=context, event=event) is not None
+            ):
                 return
             turn_context = customer_pending_context(await db.get(DialogSession, context.session_id))
             release = await db.scalar(
@@ -983,6 +1004,10 @@ def build_inbound_event_handler(
                         )
                         .with_for_update()
                     )
+                # Match form/command lock order before the shared session row.
+                await db.scalar(
+                    select(Project.id).where(Project.id == context.project_id).with_for_update()
+                )
                 current_dialog = await db.scalar(
                     select(DialogSession)
                     .where(
@@ -1262,7 +1287,14 @@ async def _load_history(
     history_query = select(ChatMessage).where(
         ChatMessage.session_id == session_id,
         func.coalesce(ChatMessage.content["source"].as_string(), "").not_in(
-            ["customer_collection", "business_options", "lead_confirmation", "lead_preview"]
+            [
+                "customer_collection",
+                "business_options",
+                "lead_confirmation",
+                "lead_preview",
+                "lead_confirmation_answer",
+                "lead_confirmation_result",
+            ]
         ),
     )
     if max_age_seconds is not None:

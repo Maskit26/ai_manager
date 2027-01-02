@@ -63,6 +63,7 @@ _CUSTOMER_PRIVATE_SCOPES = frozenset(
         "form_values",
         "form_data",
         "buyer_context",
+        "buyer_snapshot",
     }
 )
 _CUSTOMER_PRIVATE_SOURCES = frozenset(
@@ -109,6 +110,8 @@ _CUSTOMER_PROTECTED_FIELDS = _CUSTOMER_PRIVATE_SCOPES | frozenset(
         "customer_record_id",
         "identity_id",
         "collection_id",
+        "lead_confirmation",
+        "local_confirmation",
         "context_nonce",
         "context_expires_at",
     }
@@ -340,6 +343,8 @@ def _has_server_business_history(value):
             "business_options",
             "lead_confirmation",
             "lead_preview",
+            "lead_confirmation_answer",
+            "lead_confirmation_result",
         }:
             return True
         return any(_has_server_business_history(item) for item in value.values())

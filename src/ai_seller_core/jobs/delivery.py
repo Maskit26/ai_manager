@@ -266,6 +266,12 @@ class OutboxDelivery:
                     )
                     return
                 if content.get("source") == "lead_confirmation":
+                    from ai_seller_core.persistence.application_models import LeadProposal
+                    from ai_seller_core.persistence.customer_service import lead_preview_complete
+
+                    proposal = await session.get(LeadProposal, content["proposal_id"])
+                    if not await lead_preview_complete(session, proposal=proposal):
+                        raise DeliveryRetryableError("Earlier proposal preview is pending")
                     body["actions"] = actions
                 body.pop("lead_confirmation", None)
             key = message.idempotency_key
@@ -456,6 +462,14 @@ class OutboxDelivery:
         if chat_message is None:
             raise LookupError(f"Chat message {message.chat_message_id!r} does not exist")
         chat_message.delivery_status = chat_status
+        if status in {"delivered", "sent"}:
+            from ai_seller_core.persistence.customer_service import record_lead_question_delivery
+
+            dialog = await session.get(DialogSession, session_id or message.session_id)
+            if dialog is not None:
+                await record_lead_question_delivery(
+                    session, dialog=dialog, message=chat_message, transport="channel"
+                )
 
 
 def build_outbox_delivery_handler(

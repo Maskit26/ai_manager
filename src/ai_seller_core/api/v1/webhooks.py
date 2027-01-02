@@ -167,6 +167,14 @@ def _normalize_update(update: MaxWebhookUpdate) -> tuple[str, dict[str, Any], bo
             "update_type": update.update_type,
             "timestamp": update.timestamp,
         }
+        link = message.get("link")
+        if isinstance(link, dict) and link.get("type") == "reply":
+            linked_message = _required_object(link.get("message"), "message.link.message")
+            normalized_event["reply_to_message_id"] = _required_string(
+                linked_message, "mid", "message.link.message.mid"
+            )
+        if isinstance(link, dict) and link.get("type") == "forward":
+            normalized_event["is_forwarded"] = True
         if not text and not media:
             return "max_ignored", normalized_event, True
         return "message", normalized_event, False
@@ -214,6 +222,9 @@ def _normalize_update(update: MaxWebhookUpdate) -> tuple[str, dict[str, Any], bo
             "update_type": update.update_type,
             "timestamp": update.timestamp,
         }
+        callback_body = message.get("body")
+        if isinstance(callback_body, dict) and isinstance(callback_body.get("mid"), str):
+            normalized_event["reply_to_message_id"] = callback_body["mid"]
         if not payload:
             return "max_ignored", normalized_event, True
         return "callback", normalized_event, False

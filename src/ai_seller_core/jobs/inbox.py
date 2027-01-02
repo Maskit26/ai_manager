@@ -36,6 +36,9 @@ async def ingest_channel_event(
     }
     from ai_seller_core.persistence.customer_service import protect_lead_action_event
 
+    normalized_event = {
+        key: value for key, value in normalized_event.items() if key != "lead_receipt"
+    }
     normalized_event = protect_lead_action_event(normalized_event, event_type=event_type)
     statement = (
         insert(InboxEvent)

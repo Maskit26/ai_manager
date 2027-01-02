@@ -1853,7 +1853,12 @@ async def _lead_read_projection(db, project_id, rows):
             "revision": row.revision,
             "customer_confirmed": row.customer_confirmed,
             "consent_given": row.consent_given,
-            "confirmation_source": "stored_flag" if row.customer_confirmed else None,
+            "confirmation_source": (
+                (_lead_confirmation_projection(row) or {}).get("method", "stored_flag")
+                if row.customer_confirmed
+                else None
+            ),
+            "confirmation_proof": (_lead_confirmation_projection(row)),
             "items": by_lead[row.id],
             "created_at": row.created_at,
             "updated_at": row.updated_at,
@@ -2195,6 +2200,28 @@ async def load_buyer_business_run(db, *, context, inbox_id, text):
                 source_options=[choice["id"]],
             )
         )
+    decided = await db.scalar(
+        select(LeadProposal)
+        .where(
+            LeadProposal.project_id == run.project_id,
+            LeadProposal.session_id == run.session_id,
+            LeadProposal.need_id == run.need_id,
+            LeadProposal.dialog_generation == run.generation,
+            LeadProposal.status.in_(("confirmed", "cancelled")),
+        )
+        .order_by(LeadProposal.updated_at.desc(), LeadProposal.id.desc())
+        .limit(1)
+    )
+    if decided is not None:
+        lead_id = await db.scalar(
+            select(Lead.id).where(Lead.project_id == run.project_id, Lead.proposal_id == decided.id)
+        )
+        run.safe_context["local_confirmation"] = {
+            "status": decided.status,
+            "lead_id": lead_id,
+            "proposal_id": decided.id,
+            "revision": decided.revision,
+        }
     return run
 
 
@@ -2250,7 +2277,11 @@ def record_buyer_business_output(*, node, scenario_id, extracted_values, busines
             for field in node.extraction_schema
         }
     )
-    if update.get("new_need") and (old_parameters or run.safe_context.get("description")):
+    if (
+        update.get("new_need")
+        and (old_parameters or run.safe_context.get("description"))
+        and not any(item.get("kind") == "new_need" for item in run.operations)
+    ):
         run.need_id = _business_id(run, "new-need")
         run.safe_context = {
             "need_id": run.need_id,
@@ -2362,6 +2393,18 @@ async def stage_lead_preparation(db, *, run, arguments):
             422, "lead_need_invalid", "Commercial terms must come from the catalog"
         )
     dialog, customer, identity = await _buyer_run_binding(db, run)
+    if arguments.get("new_need") and not any(
+        item.get("kind") == "new_need" for item in run.operations
+    ):
+        run.need_id = _business_id(run, "new-need")
+        run.safe_context = {
+            "need_id": run.need_id,
+            "description": arguments["need"],
+            "parameters": {},
+            "shown_options": [],
+            "selection": [],
+        }
+        run.operations.append({"kind": "new_need", "need_id": run.need_id})
     if not await customer_collection_ready(
         db, project_id=run.project_id, customer_id=customer.id, identity_id=identity.id
     ):
@@ -2393,6 +2436,18 @@ async def stage_lead_preparation(db, *, run, arguments):
             raise CustomerCollectionError(
                 409, "lead_selection_required", "Please clarify the selected option"
             )
+        if explicit and item["product_id"] not in selected_ids:
+            fact = _business_fact(
+                run,
+                kind="selection",
+                text=card["name"],
+                parameters={"product_id": card["id"]},
+            )
+            run.operations.append(fact)
+            run.safe_context["selection"] = [
+                *run.safe_context.get("selection", []),
+                _business_ai_option(fact),
+            ]
         items.append(
             {
                 "product_id": card["id"],
@@ -2408,6 +2463,8 @@ async def stage_lead_preparation(db, *, run, arguments):
             LeadProposal.status == "pending",
         )
     )
+    if previous is not None and previous.need_id != run.need_id:
+        previous = None
     content = {
         "need": arguments["need"],
         "items": items,
@@ -2415,10 +2472,35 @@ async def stage_lead_preparation(db, *, run, arguments):
         "contact_revision": customer.revision,
     }
     digest = sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
+    confirmed = await db.scalar(
+        select(LeadProposal)
+        .where(
+            LeadProposal.project_id == run.project_id,
+            LeadProposal.session_id == run.session_id,
+            LeadProposal.dialog_generation == run.generation,
+            LeadProposal.need_id == run.need_id,
+            LeadProposal.status == "confirmed",
+        )
+        .order_by(LeadProposal.created_at.desc())
+        .limit(1)
+    )
+    if confirmed is not None and (
+        confirmed.need == content["need"]
+        and confirmed.items == content["items"]
+        and confirmed.parameters == content["parameters"]
+    ):
+        run.proposal = None
+        return {
+            "proposal_id": confirmed.id,
+            "revision": confirmed.revision,
+            "status": "confirmed",
+            "expires_at": confirmed.expires_at.isoformat(),
+        }
     unchanged = (
         previous is not None
         and previous.content_hash == digest
         and previous.expires_at > datetime.now(UTC)
+        and previous.question_suspended_at is None
     )
     proposal_id = previous.id if previous is not None else _business_id(run, "proposal")
     revision = previous.revision if unchanged else (previous.revision + 1 if previous else 1)
@@ -2441,7 +2523,9 @@ async def stage_lead_preparation(db, *, run, arguments):
         "unchanged": unchanged,
         "base_hash": previous.content_hash if previous else None,
         "base_revision": previous.revision if previous else 0,
-        "base_valid": previous is not None and previous.expires_at > datetime.now(UTC),
+        "base_valid": previous is not None
+        and previous.expires_at > datetime.now(UTC)
+        and previous.question_suspended_at is None,
     }
     return {
         "proposal_id": proposal_id,
@@ -2496,10 +2580,12 @@ def _business_price_line(card, quantity=None):
     if isinstance(availability, dict):
         availability = availability.get("status", availability.get("quantity"))
     state = (
-        str(availability)
+        f"остаток: {availability}"
         if availability is not None
         else "наличие/свободное время требует уточнения"
     )
+    if card.get("in_stock") is False:
+        state = "нет в наличии; " + state
     amount = f", количество: {quantity}" if quantity is not None else ""
     return f"{name}{amount} — {cost}; {state}"
 
@@ -2754,6 +2840,9 @@ async def persist_buyer_business_run(db, *, run, turn):
     proposal.need_id, proposal.session_id = active.id, run.session_id
     proposal.channel_id, proposal.dialog_generation = dialog.channel_id, run.generation
     proposal.source_inbox_id, proposal.status = run.inbox_id, "pending"
+    proposal.question_presented_at = None
+    proposal.question_suspended_at = None
+    proposal.presentation_transport = None
     proposal.action_token_hash = sha256(token.encode()).hexdigest()
     proposal.action_token_encrypted = encrypt_secret(
         token, context=_proposal_secret_context(proposal)
@@ -2791,6 +2880,7 @@ async def lead_proposal_delivery(db, *, dialog, content):
         or proposal.status != "pending"
         or proposal.revision != content.get("revision")
         or proposal.expires_at <= datetime.now(UTC)
+        or proposal.question_suspended_at is not None
     ):
         return None
     customer = await db.get(Customer, proposal.customer_id)
@@ -2874,6 +2964,34 @@ async def read_customer_business_state(db, *, principal, project_id, customer_id
     prepared = []
     customer = await db.get(Customer, customer_id)
     for proposal in proposals:
+        confirmed_lead = await db.scalar(
+            select(Lead).where(Lead.project_id == project_id, Lead.proposal_id == proposal.id)
+        )
+        if confirmed_lead is not None:
+            proof = (confirmed_lead.request_data or {}).get("confirmation", {})
+            summary["confirmed_results"].append(
+                {
+                    "id": confirmed_lead.id,
+                    "need_id": proposal.need_id,
+                    "origin": "confirmation",
+                    "text": proof.get("need", proposal.need),
+                    "parameters": {
+                        "lead_id": confirmed_lead.id,
+                        "proposal_id": proposal.id,
+                        "revision": proposal.revision,
+                        "method": proof.get("method"),
+                    },
+                    "source_messages": [
+                        {"session_id": proposal.session_id, "message_id": value}
+                        for value in (
+                            proof.get("question_message_id"),
+                            proof.get("answer_message_id"),
+                        )
+                        if value
+                    ],
+                    "source_options": [],
+                }
+            )
         dialog = await db.get(DialogSession, proposal.session_id)
         stale = (
             proposal.expires_at <= datetime.now(UTC)
@@ -2891,7 +3009,8 @@ async def read_customer_business_state(db, *, principal, project_id, customer_id
                 "expires_at": proposal.expires_at,
                 "need": proposal.need,
                 "items": proposal.items,
-                "lead_id": None,
+                "lead_id": confirmed_lead.id if confirmed_lead else None,
+                "confirmation_state": lead_confirmation_state(proposal),
             }
         )
     return {"summary": summary, "prepared_results": prepared}
@@ -2953,12 +3072,22 @@ async def read_buyer_lead_proposal(db, *, context, proposal_id):
         "proposal_id": proposal.id,
         "revision": proposal.revision,
         "status": "expired"
-        if actions is None and proposal.status == "pending"
+        if (
+            actions is None
+            and proposal.status == "pending"
+            and proposal.question_suspended_at is None
+        )
         else proposal.status,
         "need": proposal.need,
         "items": proposal.items,
         "parameters": proposal.parameters,
         "expires_at": proposal.expires_at,
+        "confirmation_state": lead_confirmation_state(proposal),
+        "lead_id": await db.scalar(
+            select(Lead.id).where(
+                Lead.project_id == proposal.project_id, Lead.proposal_id == proposal.id
+            )
+        ),
         "question": proposal.presentation_text,
         "actions": actions or [],
     }
@@ -3032,3 +3161,839 @@ def _business_ai_option(fact):
         if key in {"product_id", "ordinal"}
     }
     return result
+
+
+def normalize_lead_answer(text):
+    """Only whole, trimmed Russian commands; never infer intent from a phrase."""
+    if not isinstance(text, str):
+        return None
+    return {"да": "confirm", "нет": "reject"}.get(text.strip().casefold())
+
+
+def lead_confirmation_state(proposal):
+    if proposal.status != "pending":
+        return "consumed" if proposal.status in {"confirmed", "cancelled"} else "expired"
+    if proposal.expires_at <= datetime.now(UTC):
+        return "expired"
+    if proposal.question_suspended_at is not None:
+        return "suspended"
+    return "active" if proposal.question_presented_at is not None else "awaiting_presentation"
+
+
+def _lead_receipt(proposal, *, lead_id=None, reason=None):
+    return {
+        "proposal_id": proposal.id if proposal is not None else None,
+        "revision": proposal.revision if proposal is not None else None,
+        "status": proposal.status if proposal is not None else "not_current",
+        "lead_id": lead_id,
+        "reason": reason,
+    }
+
+
+async def record_lead_question_delivery(db, *, dialog, message, transport):
+    from ai_seller_core.persistence.application_models import LeadProposal
+
+    if message.content.get("source") != "lead_confirmation":
+        return
+    proposal = await db.scalar(
+        select(LeadProposal)
+        .where(
+            LeadProposal.project_id == dialog.project_id,
+            LeadProposal.session_id == dialog.id,
+            LeadProposal.presentation_message_id == message.id,
+            LeadProposal.revision == message.content.get("revision"),
+            LeadProposal.dialog_generation == dialog.reopen_count,
+            LeadProposal.status == "pending",
+        )
+        .with_for_update()
+    )
+    if (
+        proposal is not None
+        and dialog.state == "active"
+        and proposal.question_suspended_at is None
+        and proposal.question_presented_at is None
+        and proposal.expires_at > datetime.now(UTC)
+    ):
+        proposal.question_presented_at = datetime.now(UTC)
+        proposal.presentation_transport = transport
+
+
+async def _lead_binding(db, context):
+    from types import SimpleNamespace
+
+    return await _buyer_run_binding(
+        db,
+        SimpleNamespace(
+            project_id=context.project_id,
+            session_id=context.session_id,
+            generation=context.lease.dialog_generation
+            if hasattr(context.lease, "dialog_generation")
+            else (await db.get(DialogSession, context.session_id)).reopen_count,
+            release_id=context.release_id,
+            lease_fence=context.lease.fence,
+            lease_owner=context.lease.owner,
+        ),
+    )
+
+
+async def _lead_current_terms(db, proposal):
+    """Lock authoritative rows until the same transaction consumes the decision."""
+    from ai_seller_core.persistence import catalog_search
+    from ai_seller_core.persistence.catalog_models import CatalogSource
+    from ai_seller_core.persistence.catalog_pipeline_models import CatalogSettings
+    from ai_seller_core.persistence.price_service import CatalogUploadError
+
+    if not proposal.items:
+        return []
+    await db.scalar(
+        select(CatalogSettings)
+        .where(CatalogSettings.project_id == proposal.project_id)
+        .with_for_update()
+    )
+    sources = (
+        await db.scalars(
+            select(CatalogSource)
+            .where(
+                CatalogSource.project_id == proposal.project_id,
+                CatalogSource.is_authoritative.is_(True),
+            )
+            .with_for_update()
+        )
+    ).all()
+    if not sources:
+        return None
+    ids = sorted({item["product_id"] for item in proposal.items})
+    await db.scalars(
+        select(Product)
+        .where(Product.project_id == proposal.project_id, Product.id.in_(ids))
+        .order_by(Product.id)
+        .with_for_update()
+    )
+    current = []
+    for item in proposal.items:
+        try:
+            card = await catalog_search.get_product(
+                db, proposal.project_id, item["product_id"], tool=True
+            )
+        except CatalogUploadError:
+            return None
+        if card is None:
+            return None
+        current.append(
+            {
+                "product_id": item["product_id"],
+                "quantity": item["quantity"],
+                "product_snapshot": _business_commercial_card(card),
+            }
+        )
+    return current
+
+
+def _lead_refresh(proposal, *, context, event, items):
+    """Same selection, new authoritative terms and new question; old Yes is spent."""
+    import secrets
+
+    from ai_seller_core.core.secret_store import encrypt_secret
+    from ai_seller_core.dialog.tool_executor import BuyerBusinessRun
+
+    run = BuyerBusinessRun(
+        project_id=proposal.project_id,
+        session_id=proposal.session_id,
+        inbox_id=event.id,
+        release_id=context.release_id,
+        generation=proposal.dialog_generation,
+        lease_fence=context.lease.fence,
+        lease_owner=context.lease.owner,
+        message="",
+        inbound_message_id=str(uuid4()),
+        need_id=proposal.need_id,
+        safe_context={"parameters": dict(proposal.parameters)},
+    )
+    run.proposal = {
+        "id": proposal.id,
+        "need": proposal.need,
+        "items": items,
+        "contact_revision": proposal.contact_revision,
+        "base_revision": proposal.revision,
+        "base_valid": False,
+        "base_hash": proposal.content_hash,
+    }
+    rendered = build_buyer_business_messages(run)
+    draft = run.proposal
+    proposal.items = items
+    proposal.content_hash = draft["content_hash"]
+    proposal.revision = draft["revision"]
+    # The new ChatMessage must be flushed before changing this scoped FK.
+    proposal.presentation_text = draft["presentation_text"]
+    proposal.question_presented_at = None
+    proposal.question_suspended_at = None
+    proposal.presentation_transport = None
+    proposal.expires_at = datetime.now(UTC) + timedelta(minutes=30)
+    nonce = secrets.token_urlsafe(24)
+    proposal.action_token_hash = sha256(nonce.encode()).hexdigest()
+    proposal.action_token_encrypted = encrypt_secret(
+        nonce, context=_proposal_secret_context(proposal)
+    )
+    return rendered
+
+
+async def _consume_lead_action(
+    db, *, context, event, expected_revision=None, proposal_id=None, answer_message_id=None
+):
+    from ai_seller_core.persistence.application_models import LeadProposal
+    from ai_seller_core.persistence.models import Agent, AgentRelease, OutboxMessage
+
+    dialog, customer, identity = await _lead_binding(db, context)
+    customer = await db.scalar(
+        select(Customer)
+        .where(Customer.id == customer.id, Customer.project_id == context.project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    callback = event.normalized_event.get("lead_action")
+    kind = (
+        callback.get("kind")
+        if isinstance(callback, dict)
+        else (
+            None
+            if event.normalized_event.get("is_forwarded")
+            else normalize_lead_answer(event.normalized_event.get("text"))
+        )
+    )
+    base = select(LeadProposal).where(
+        LeadProposal.project_id == context.project_id,
+        LeadProposal.session_id == dialog.id,
+        LeadProposal.customer_id == customer.id,
+        LeadProposal.identity_id == identity.id,
+        LeadProposal.channel_id == dialog.channel_id,
+        LeadProposal.dialog_generation == dialog.reopen_count,
+    )
+    if proposal_id is not None:
+        base = base.where(LeadProposal.id == proposal_id)
+    if callback:
+        base = base.where(LeadProposal.action_token_hash == callback.get("token_hash"))
+    proposal = await db.scalar(
+        base.order_by(LeadProposal.created_at.desc(), LeadProposal.id.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    if proposal is None:
+        return (_lead_receipt(None, reason="lead_action_not_current"), []) if callback else None
+    if expected_revision is not None and expected_revision != proposal.revision:
+        raise CustomerCollectionError(409, "lead_revision_conflict", "Proposal revision is stale")
+    question = await db.get(ChatMessage, proposal.presentation_message_id)
+    if question is None or question.created_at > event.received_at:
+        return (_lead_receipt(None, reason="lead_question_not_presented"), []) if kind else None
+
+    # Pause before handing any follow-up back to the ordinary scenario. This is
+    # durable even if its model call crashes; a later Yes cannot consume this ask.
+    if kind is None:
+        if event.received_at >= question.created_at:
+            proposal.question_suspended_at = proposal.question_suspended_at or event.received_at
+        return None
+    active_release = await db.scalar(
+        select(Agent.active_release_id)
+        .join(AgentRelease, AgentRelease.agent_id == Agent.id)
+        .where(AgentRelease.id == dialog.release_id, AgentRelease.project_id == dialog.project_id)
+    )
+    if active_release != dialog.release_id:
+        return _lead_receipt(None, reason="lead_context_stale"), []
+    remote_id = await db.scalar(
+        select(OutboxMessage.remote_message_id).where(
+            OutboxMessage.project_id == dialog.project_id,
+            OutboxMessage.chat_message_id == question.id,
+        )
+    )
+    reply_to = event.normalized_event.get(
+        "reply_to_message_id", event.normalized_event.get("reply_to_external_message_id")
+    )
+    if reply_to is not None and reply_to not in {question.id, remote_id}:
+        if callback:
+            return _lead_receipt(None, reason="lead_reply_context_mismatch"), []
+        proposal.question_suspended_at = proposal.question_suspended_at or event.received_at
+        return None
+    newer_output = await db.scalar(
+        select(ChatMessage.id)
+        .where(
+            ChatMessage.project_id == dialog.project_id,
+            ChatMessage.session_id == dialog.id,
+            ChatMessage.role.in_(("assistant", "operator")),
+            ChatMessage.created_at > question.created_at,
+            ChatMessage.created_at <= event.received_at,
+            ChatMessage.delivery_status.in_(("sent", "delivered", "read")),
+            func.coalesce(ChatMessage.content["source"].as_string(), "").not_in(
+                (
+                    "lead_confirmation_result",
+                    "lead_preview",
+                    "lead_confirmation",
+                )
+            ),
+        )
+        .limit(1)
+    )
+    if newer_output is not None or proposal.question_suspended_at is not None:
+        if newer_output is not None:
+            proposal.question_suspended_at = proposal.question_suspended_at or event.received_at
+        if callback:
+            return _lead_receipt(None, reason="lead_confirmation_suspended"), []
+        return None
+    if proposal.status in {"confirmed", "cancelled"}:
+        expected_kind = "confirm" if proposal.status == "confirmed" else "reject"
+        if kind != expected_kind:
+            if not callback:
+                proposal.question_suspended_at = proposal.question_suspended_at or event.received_at
+            return (
+                (_lead_receipt(None, reason="lead_action_already_consumed"), [])
+                if callback
+                else None
+            )
+        lead_id = await db.scalar(
+            select(Lead.id).where(
+                Lead.project_id == proposal.project_id, Lead.proposal_id == proposal.id
+            )
+        )
+        return _lead_receipt(proposal, lead_id=lead_id), []
+
+    if proposal.status != "pending" or proposal.expires_at <= datetime.now(UTC):
+        if proposal.status == "pending":
+            proposal.status = "expired"
+        return _lead_receipt(proposal, reason="lead_proposal_expired"), []
+    if proposal.presentation_transport != "buyer_widget" and not await lead_preview_complete(
+        db, proposal=proposal, received_at=event.received_at
+    ):
+        return _lead_receipt(None, reason="lead_preview_not_delivered"), []
+    # A valid nonce proves that the specific button was delivered, including
+    # the small race in which its provider ACK has not yet been persisted.
+    if proposal.question_presented_at is None and callback:
+        proposal.question_presented_at = event.received_at
+        proposal.presentation_transport = "callback_capability"
+    if proposal.question_presented_at is None or event.received_at < proposal.question_presented_at:
+        return _lead_receipt(None, reason="lead_question_not_presented"), []
+    if kind == "reject":
+        proposal.status = "cancelled"
+        proposal.accepted_action_source = "button" if callback else "text"
+        proposal.accepted_action_id = event.id
+        project = await db.get(Project, dialog.project_id)
+        db.add(
+            AuditLog(
+                account_id=project.account_id,
+                project_id=project.id,
+                actor_id=None,
+                system_actor="buyer_confirmation",
+                action="lead.proposal.cancelled",
+                entity_type="lead_proposal",
+                entity_id=proposal.id,
+                diff={
+                    "proposal_id": proposal.id,
+                    "revision": str(proposal.revision),
+                    "method": proposal.accepted_action_source,
+                    "inbox_event_id": event.id,
+                },
+            )
+        )
+        return _lead_receipt(proposal), []
+    if (
+        customer.revision != proposal.contact_revision
+        or customer.active_collection_id != proposal.collection_id
+        or customer.consent_status != "accepted"
+        or not await customer_collection_ready(
+            db, project_id=dialog.project_id, customer_id=customer.id, identity_id=identity.id
+        )
+    ):
+        proposal.status = "expired"
+        return _lead_receipt(proposal, reason="lead_contacts_or_consent_changed"), []
+    current = await _lead_current_terms(db, proposal)
+    if current is None:
+        proposal.status = "expired"
+        return _lead_receipt(proposal, reason="lead_conditions_unavailable"), []
+    if current != proposal.items:
+        messages = _lead_refresh(proposal, context=context, event=event, items=current)
+        return _lead_receipt(proposal, reason="lead_conditions_changed"), messages
+
+    now = datetime.now(UTC)
+    mode = "button" if callback else "text"
+    proposal.accepted_action_source = mode
+    proposal.accepted_action_id = event.id
+    lead_id = str(uuid4())
+    confirmation = {
+        "proposal_id": proposal.id,
+        "need_id": proposal.need_id,
+        "revision": proposal.revision,
+        "generation": proposal.dialog_generation,
+        "identity_id": identity.id,
+        "channel_id": proposal.channel_id,
+        "session_id": dialog.id,
+        "method": mode,
+        "action_label": "Подтвердить заявку" if callback else "Да",
+        "question_text": proposal.presentation_text,
+        "question_message_id": question.id,
+        "question_presented_at": proposal.question_presented_at.isoformat(),
+        "presentation_transport": proposal.presentation_transport,
+        "answer_inbox_id": event.id,
+        "answer_message_id": answer_message_id,
+        "answer_provider_event_id": event.provider_event_id,
+        "answer_received_at": event.received_at.isoformat(),
+        "accepted_at": now.isoformat(),
+        "reply_to_message_id": reply_to,
+        "content_hash": proposal.content_hash,
+        "need": proposal.need,
+        "parameters": dict(proposal.parameters),
+        "items": list(proposal.items),
+    }
+    lead = Lead(
+        id=lead_id,
+        project_id=proposal.project_id,
+        session_id=dialog.id,
+        customer_id=customer.id,
+        proposal_id=proposal.id,
+        idempotency_key=f"lead-confirmation:{proposal.id}",
+        status="new",
+        revision=1,
+        customer_confirmed=True,
+        consent_given=True,
+        request_data={
+            "confirmation": confirmation,
+            "buyer_snapshot": {
+                **proposal.private_buyer_snapshot,
+                "consent_version": customer.consent_version,
+                "consent_collection_id": proposal.collection_id,
+            },
+        },
+    )
+    db.add(lead)
+    await db.flush()
+    for item in proposal.items:
+        db.add(
+            LeadItem(
+                project_id=proposal.project_id,
+                lead_id=lead.id,
+                product_id=item["product_id"],
+                quantity=Decimal(item["quantity"]),
+                product_snapshot=dict(item["product_snapshot"]),
+            )
+        )
+    proposal.status, proposal.confirmed_at = "confirmed", now
+    project = await db.get(Project, dialog.project_id)
+    db.add(
+        AuditLog(
+            account_id=project.account_id,
+            project_id=project.id,
+            actor_id=None,
+            system_actor="buyer_confirmation",
+            action="lead.customer_confirmed",
+            entity_type="lead",
+            entity_id=lead.id,
+            diff={
+                "proposal_id": proposal.id,
+                "revision": str(proposal.revision),
+                "method": mode,
+                "inbox_event_id": event.id,
+            },
+        )
+    )
+    return _lead_receipt(proposal, lead_id=lead.id), []
+
+
+async def _commit_lead_exchange(db, *, context, event, receipt, rendered, answer_message_id):
+    from ai_seller_core.dialog.session_service import MessageInput, OutboundIntent, commit_turn
+    from ai_seller_core.dialog.settings import (
+        DialogSettingsV1,
+        outbound_delay_seconds,
+        split_outbound_texts,
+    )
+    from ai_seller_core.persistence.application_models import LeadProposal
+    from ai_seller_core.persistence.dialog_settings_service import get_active_dialog_settings
+
+    dialog = await db.get(DialogSession, context.session_id)
+    if rendered:
+        settings = await get_active_dialog_settings(db, project_id=context.project_id)
+        split_settings = DialogSettingsV1.model_validate(settings.settings).outbound_splitting
+        pieces = []
+        for original in rendered:
+            chunks = split_outbound_texts((original["text"],), split_settings)
+            pieces.extend(
+                {**original, "id": str(uuid4()), "source": "lead_preview", "text": chunk}
+                for chunk in chunks[:-1]
+            )
+            pieces.append({**original, "text": chunks[-1]})
+    else:
+        status = receipt["status"]
+        text = (
+            f"Заявка создана. Номер: {receipt['lead_id']}."
+            if status == "confirmed"
+            else "Подготовленный итог отменён. Можем продолжить подбор."
+            if status == "cancelled"
+            else "Этот итог больше не действует. Нужно подготовить и показать актуальный итог."
+        )
+        pieces = [{"id": str(uuid4()), "source": "lead_confirmation_result", "text": text}]
+    pending = event.normalized_event.get("customer_pending")
+    root_id = pending["root_id"] if isinstance(pending, dict) else event.id
+    guard = {
+        "generation": dialog.reopen_count,
+        "release_id": context.release_id,
+        "cursor_id": root_id,
+    }
+    outgoing = tuple(
+        MessageInput(
+            id=piece["id"],
+            role="assistant",
+            trusted_business_text=True,
+            content={
+                **{
+                    key: piece[key] for key in ("source", "proposal_id", "revision") if key in piece
+                },
+                "text": piece["text"],
+                "dialog_context": guard,
+            },
+        )
+        for piece in pieces
+    )
+    available_at = datetime.now(UTC)
+    intents = []
+    for index, piece in enumerate(pieces):
+        intents.append(
+            OutboundIntent(
+                payload={
+                    "text": piece["text"],
+                    **(
+                        {
+                            "lead_confirmation": {
+                                "proposal_id": piece["proposal_id"],
+                                "revision": piece["revision"],
+                            }
+                        }
+                        if piece["source"] == "lead_confirmation"
+                        else {}
+                    ),
+                },
+                idempotency_key=f"lead-ack:{event.id}:{index}",
+                correlation_id=event.correlation_id,
+                available_at=available_at,
+            )
+        )
+        if rendered:
+            delay = outbound_delay_seconds(
+                split_settings, text=piece["text"], seed=f"{event.id}:{index}"
+            )
+            available_at += timedelta(seconds=delay, microseconds=1)
+    await commit_turn(
+        db,
+        lease=context.lease,
+        inbound=MessageInput(
+            id=answer_message_id,
+            role="user",
+            external_message_id=event.normalized_event.get("external_message_id"),
+            content={
+                "source": "lead_confirmation_answer",
+                "text": event.normalized_event.get("text", ""),
+                "proposal_id": receipt["proposal_id"],
+                "revision": receipt["revision"],
+            },
+        ),
+        outbound=outgoing,
+        outbox=intents,
+        correlation_id=event.correlation_id,
+        update_llm_cursor=False,
+    )
+    if rendered:
+        row = await db.get(LeadProposal, receipt["proposal_id"])
+        row.presentation_message_id = pieces[-1]["id"]
+    # A durable backend fact, independent of the model's outcome/End node. The
+    # next legitimate scenario input reads its safe business projection.
+    if receipt["status"] in {"confirmed", "cancelled"}:
+        dialog.variables = {
+            **(dialog.variables or {}),
+            "lead_confirmation": {
+                key: receipt[key] for key in ("proposal_id", "revision", "status", "lead_id")
+            },
+        }
+    event.status = "processed"
+    event.processed_at = datetime.now(UTC)
+    event.last_error = None
+    event.session_id = dialog.id
+    event.normalized_event = {
+        **event.normalized_event,
+        "lead_receipt": receipt,
+        "customer_pending": {"root_id": root_id},
+    }
+    root = await db.get(InboxEvent, root_id)
+    if root is None or root.project_id != context.project_id:
+        raise CustomerCollectionError(409, "lead_context_stale", "Input cursor is stale")
+    root.normalized_event = {
+        **root.normalized_event,
+        "customer_cursor": customer_pending_context(dialog),
+    }
+    await enqueue_customer_pending_event(db, dialog=dialog)
+    await db.flush()
+
+
+@_private_contact_storage
+async def process_buyer_lead_input(db, *, context, event, expected_revision=None, proposal_id=None):
+    """The one trusted consumer for authenticated Inbox and website commands."""
+    from ai_seller_core.persistence.application_models import LeadProposal
+    from ai_seller_core.persistence.session_lease import release_session_lease
+
+    _require_transaction(db)
+    dialog = await db.get(DialogSession, context.session_id)
+    current_proposal = await db.scalar(
+        select(LeadProposal.id)
+        .where(
+            LeadProposal.project_id == context.project_id,
+            LeadProposal.session_id == dialog.id,
+            LeadProposal.dialog_generation == dialog.reopen_count,
+        )
+        .limit(1)
+    )
+    if current_proposal is not None:
+        last_closed_at = await customer_context_closed_at(db, dialog=dialog)
+        earlier = await db.scalar(
+            select(InboxEvent.id)
+            .where(
+                InboxEvent.project_id == context.project_id,
+                InboxEvent.channel_id == dialog.channel_id,
+                InboxEvent.id != event.id,
+                InboxEvent.normalized_event["customer_id"].as_string() == dialog.customer_id,
+                InboxEvent.normalized_event["external_chat_id"].as_string()
+                == dialog.external_chat_id,
+                InboxEvent.status.in_(("received", "queued", "processing")),
+                True if last_closed_at is None else InboxEvent.received_at > last_closed_at,
+                or_(
+                    InboxEvent.received_at < event.received_at,
+                    (InboxEvent.received_at == event.received_at) & (InboxEvent.id < event.id),
+                ),
+            )
+            .limit(1)
+        )
+        if earlier is not None:
+            # Only order the current confirmation context; an abandoned input
+            # from a closed dialog must never block a new inquiry.
+            raise CustomerCollectionError(
+                409, "lead_input_pending", "Earlier buyer event is pending"
+            )
+    answer_id = str(uuid4())
+    outcome = await _consume_lead_action(
+        db,
+        context=context,
+        event=event,
+        expected_revision=expected_revision,
+        proposal_id=proposal_id,
+        answer_message_id=answer_id,
+    )
+    if outcome is None:
+        return None
+    receipt, rendered = outcome
+    if receipt["status"] == "not_current":
+        event.status, event.last_error = "ignored", receipt["reason"]
+        event.processed_at = datetime.now(UTC)
+        event.session_id = dialog.id
+        await release_session_lease(db, lease=context.lease)
+    else:
+        await _commit_lead_exchange(
+            db,
+            context=context,
+            event=event,
+            receipt=receipt,
+            rendered=rendered,
+            answer_message_id=answer_id,
+        )
+    return receipt
+
+
+async def _buyer_lead_command_scope(db, *, context, proposal_id):
+    from ai_seller_core.persistence.application_models import LeadProposal
+
+    await load_buyer_collection(db, context, for_update=True)
+    row = await db.scalar(
+        select(LeadProposal)
+        .where(
+            LeadProposal.id == proposal_id,
+            LeadProposal.project_id == context.project_id,
+            LeadProposal.customer_id == context.customer_id,
+            LeadProposal.identity_id == context.identity_id,
+            LeadProposal.session_id == context.session_id,
+            LeadProposal.channel_id == context.channel_id,
+            LeadProposal.dialog_generation == context.dialog_generation,
+        )
+        .with_for_update()
+    )
+    if row is None:
+        raise CustomerCollectionError(404, "lead_proposal_not_found", "Proposal not found")
+    return row
+
+
+def _lead_payload(payload):
+    match = re.fullmatch(r"(lc|lr):([A-Za-z0-9_-]{32})", payload)
+    if match is None:
+        raise CustomerCollectionError(422, "validation_error", "Invalid buyer action")
+    return match[1], sha256(match[2].encode()).hexdigest()
+
+
+@_private_contact_storage
+async def submit_buyer_lead_action(
+    db, *, context, proposal_id, payload, expected_revision, idempotency_key
+):
+    from ai_seller_core.jobs.inbox import ingest_channel_event
+
+    row = await _buyer_lead_command_scope(db, context=context, proposal_id=proposal_id)
+    kind, token_hash = _lead_payload(payload)
+
+    async def apply():
+        if row.revision != expected_revision:
+            raise CustomerCollectionError(
+                409, "lead_revision_conflict", "Proposal revision is stale"
+            )
+        if not hmac.compare_digest(row.action_token_hash, token_hash):
+            raise CustomerCollectionError(
+                409, "lead_action_not_current", "Action is no longer current"
+            )
+        dialog = await db.get(DialogSession, context.session_id)
+        if dialog.state != "active":
+            raise CustomerCollectionError(409, "lead_context_stale", "Dialog is closed")
+        bound = await open_or_resume_session(
+            db,
+            project_id=context.project_id,
+            channel_id=context.channel_id,
+            customer_id=dialog.customer_id,
+            external_chat_id=context.external_chat_id,
+            worker_id="buyer_lead_command",
+            lease_seconds=60,
+        )
+        if bound is None:
+            raise CustomerCollectionError(409, "lead_dialog_busy", "Dialog is currently busy")
+        command_id = sha256(f"{proposal_id}:{idempotency_key}".encode()).hexdigest()
+        ingested = await ingest_channel_event(
+            db,
+            project_id=context.project_id,
+            channel_id=context.channel_id,
+            provider_event_id=f"buyer-lead:{command_id}",
+            event_type="buyer_action",
+            normalized_event={
+                "customer_id": dialog.customer_id,
+                "external_chat_id": context.external_chat_id,
+                "external_message_id": f"buyer-lead:{command_id}",
+                "text": payload,
+            },
+            correlation_id=str(uuid4()),
+        )
+        event = await db.get(InboxEvent, ingested.event_id)
+        result = await process_buyer_lead_input(
+            db,
+            context=bound,
+            event=event,
+            expected_revision=expected_revision,
+            proposal_id=proposal_id,
+        )
+        if result is None or result["status"] == "not_current":
+            raise CustomerCollectionError(
+                409, "lead_action_not_current", "Action is no longer current"
+            )
+        return result
+
+    result, _ = await execute_idempotently(
+        db,
+        scope=f"buyer-lead:{context.project_id}:{context.identity_id}",
+        operation=f"lead.action:{proposal_id}",
+        key=idempotency_key,
+        request_data={"kind": kind, "token_hash": token_hash},
+        action=apply,
+    )
+    return result
+
+
+@_private_contact_storage
+async def acknowledge_buyer_lead_presentation(
+    db, *, context, proposal_id, payload, expected_revision, idempotency_key
+):
+    """Widget receipt of the complete server preview; this never creates a Lead."""
+    row = await _buyer_lead_command_scope(db, context=context, proposal_id=proposal_id)
+    _, token_hash = _lead_payload(payload)
+
+    async def apply():
+        dialog = await db.get(DialogSession, context.session_id)
+        if row.revision != expected_revision:
+            raise CustomerCollectionError(
+                409, "lead_revision_conflict", "Proposal revision is stale"
+            )
+        if (
+            row.status != "pending"
+            or row.expires_at <= datetime.now(UTC)
+            or row.question_suspended_at is not None
+            or dialog.state != "active"
+            or not hmac.compare_digest(row.action_token_hash, token_hash)
+        ):
+            raise CustomerCollectionError(
+                409, "lead_action_not_current", "Action is no longer current"
+            )
+        if row.question_presented_at is None:
+            row.question_presented_at = datetime.now(UTC)
+            row.presentation_transport = "buyer_widget"
+        return _lead_receipt(row)
+
+    result, _ = await execute_idempotently(
+        db,
+        scope=f"buyer-lead:{context.project_id}:{context.identity_id}",
+        operation=f"lead.presented:{proposal_id}",
+        key=idempotency_key,
+        request_data={"token_hash": token_hash},
+        action=apply,
+    )
+    return result
+
+
+def _lead_confirmation_projection(row):
+    if row.proposal_id is None or not row.customer_confirmed:
+        return None
+    proof = (row.request_data or {}).get("confirmation")
+    if not isinstance(proof, dict) or proof.get("proposal_id") != row.proposal_id:
+        return None
+    public = {
+        "proposal_id",
+        "need_id",
+        "revision",
+        "generation",
+        "identity_id",
+        "channel_id",
+        "session_id",
+        "method",
+        "action_label",
+        "question_text",
+        "question_message_id",
+        "question_presented_at",
+        "presentation_transport",
+        "answer_inbox_id",
+        "answer_message_id",
+        "answer_received_at",
+        "accepted_at",
+        "reply_to_message_id",
+        "content_hash",
+        "need",
+        "parameters",
+        "items",
+    }
+    return {key: value for key, value in proof.items() if key in public}
+
+
+async def lead_preview_complete(db, *, proposal, received_at=None):
+    from ai_seller_core.persistence.models import OutboxMessage
+
+    rows = (
+        await db.execute(
+            select(ChatMessage.delivery_status, OutboxMessage.updated_at)
+            .join(
+                OutboxMessage,
+                (OutboxMessage.project_id == ChatMessage.project_id)
+                & (OutboxMessage.chat_message_id == ChatMessage.id),
+            )
+            .where(
+                ChatMessage.project_id == proposal.project_id,
+                ChatMessage.session_id == proposal.session_id,
+                ChatMessage.content["source"].as_string() == "lead_preview",
+                ChatMessage.content["proposal_id"].as_string() == proposal.id,
+                ChatMessage.content["revision"].as_integer() == proposal.revision,
+            )
+        )
+    ).all()
+    return all(
+        status in {"sent", "delivered", "read"} and (received_at is None or shown_at <= received_at)
+        for status, shown_at in rows
+    )

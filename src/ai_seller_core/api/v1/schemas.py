@@ -1428,7 +1428,8 @@ class CustomerLeadRead(BaseModel):
     revision: int
     customer_confirmed: bool
     consent_given: bool
-    confirmation_source: Literal["stored_flag"] | None = None
+    confirmation_source: Literal["stored_flag", "button", "text"] | None = None
+    confirmation_proof: dict[str, Any] | None = None
     items: list[CustomerLeadItemRead]
     created_at: datetime
     updated_at: datetime
@@ -1441,6 +1442,7 @@ class CustomerLeadListResponse(BaseModel):
 
 
 class CustomerPreparedResultRead(BaseModel):
+    confirmation_state: str = "awaiting_presentation"
     need: str = Field(min_length=1, max_length=4000)
     items: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
     lead_id: str | None = None
@@ -1515,6 +1517,8 @@ class LeadProposalActionRead(BaseModel):
 
 
 class BuyerLeadProposalRead(BaseModel):
+    confirmation_state: str = "awaiting_presentation"
+    lead_id: str | None = None
     proposal_id: str
     revision: int
     status: Literal["pending", "confirmed", "cancelled", "expired"]
@@ -1526,3 +1530,17 @@ class BuyerLeadProposalRead(BaseModel):
     actions: list[LeadProposalActionRead]
 
     model_config = ConfigDict(extra="forbid")
+
+
+class BuyerLeadActionCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    payload: str = Field(pattern=r"^(lc|lr):[A-Za-z0-9_-]{32}$")
+
+
+class BuyerLeadActionReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal_id: str | None
+    revision: int | None
+    status: Literal["pending", "confirmed", "cancelled", "expired", "not_current"]
+    lead_id: str | None = None
+    reason: str | None = None

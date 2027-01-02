@@ -2847,7 +2847,7 @@ def test_customer_ai_projection_postgresql(monkeypatch, caplog) -> None:
         ToolDefinition,
         ToolRegistry,
     )
-    from ai_seller_core.persistence.application_models import ToolExecution
+    from ai_seller_core.persistence.application_models import CustomerNeed, ToolExecution
     from ai_seller_core.persistence.models import DialogVariable
     from ai_seller_core.persistence.safe_json import is_protected_customer_field
 
@@ -3078,7 +3078,7 @@ def test_customer_ai_projection_postgresql(monkeypatch, caplog) -> None:
                 dialog = await db.get(DialogSession, buyer.session_id)
                 dialog.variables = {
                     "product_type": {
-                        "business": "BUSINESS_VALUE_KEPT",
+                        "business": "STALE_SESSION_VALUE",
                         "nested": {"profile": stored_profile},
                     },
                     "customer": {"profile": stored_profile},
@@ -3086,6 +3086,22 @@ def test_customer_ai_projection_postgresql(monkeypatch, caplog) -> None:
                     "untyped_legacy": private_extra,
                     "customer_collection_ready": True,
                 }
+                # Since step 8 the current need supplies declared business
+                # variables; stale session extraction must not override it.
+                db.add(
+                    CustomerNeed(
+                        project_id=project_id,
+                        customer_id=buyer.customer_id,
+                        session_id=buyer.session_id,
+                        dialog_generation=dialog.reopen_count,
+                        parameters={
+                            "product_type": {
+                                "business": "BUSINESS_VALUE_KEPT",
+                                "nested": {"profile": stored_profile},
+                            }
+                        },
+                    )
+                )
                 db.add_all(
                     [
                         ChatMessage(
@@ -3196,6 +3212,7 @@ def test_customer_ai_projection_postgresql(monkeypatch, caplog) -> None:
                 assert handler_calls == [{"query": "boots"}]
                 captured = json.dumps(requests, ensure_ascii=False)
                 assert "BUSINESS_VALUE_KEPT" in captured and "BUSINESS_RESULT_KEPT" in captured
+                assert "STALE_SESSION_VALUE" not in captured
                 assert any(row["path"].endswith("/tokens/count") for row in requests)
                 assert "The backend has completed" in captured
                 await provider.embed(
@@ -3970,7 +3987,7 @@ def test_customer_cards_and_capacity_postgresql() -> None:
     asyncio.run(verify())
 
 
-def test_customer_business_preparation_postgresql(monkeypatch) -> None:
+def _customer_business_postgresql(monkeypatch, *, confirmation_checks=False) -> None:
     """Real Inbox/graph/tools/SQL/Outbox; fake external model, search index and transport."""
     from collections import deque
 
@@ -4067,8 +4084,14 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
 
             def __init__(self):
                 self.payloads = []
+                self.fail_next = False
 
             async def send(self, **kwargs):
+                if self.fail_next:
+                    from ai_seller_core.jobs.delivery import DeliveryRetryableError
+
+                    self.fail_next = False
+                    raise DeliveryRetryableError("test ACK connection failure")
                 self.payloads.append(deepcopy(kwargs["payload"]))
                 return "remote:" + kwargs["idempotency_key"]
 
@@ -4093,8 +4116,12 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
                                 "goal": "Clarify buyer needs and offer catalog options",
                                 "completion_condition": "Continue unless buyer finishes",
                                 "outcomes": [{"id": "done", "description": "Finished"}],
-                                "rag_sources": ["prices"],
-                                "allowed_tools": ["search_products", "get_product", "prepare_lead"],
+                                "rag_sources": [] if confirmation_checks else ["prices"],
+                                "allowed_tools": (
+                                    ["prepare_lead"]
+                                    if confirmation_checks
+                                    else ["search_products", "get_product", "prepare_lead"]
+                                ),
                                 "extraction_schema": [
                                     {
                                         "key": key,
@@ -4147,8 +4174,9 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
                 await connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
             created = True
             await migrate()
-            await migrate("20270119_customer_capacity", downgrade=True)
-            await migrate()
+            if not confirmation_checks:
+                await migrate("20270119_customer_capacity", downgrade=True)
+                await migrate()
             async with factory() as db, db.begin():
                 accounts = [Account(status="active"), Account(status="active")]
                 db.add_all(accounts)
@@ -4182,7 +4210,31 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
                         ProjectDialogSettings(
                             project_id=project.id,
                             revision=1,
-                            settings=deepcopy(DEFAULT_DIALOG_SETTINGS),
+                            settings=(
+                                {
+                                    **(
+                                        {
+                                            **deepcopy(DEFAULT_DIALOG_SETTINGS),
+                                            "inbound_buffer": {
+                                                **DEFAULT_DIALOG_SETTINGS["inbound_buffer"],
+                                                "enabled": False,
+                                            },
+                                            "outbound_splitting": {
+                                                **DEFAULT_DIALOG_SETTINGS["outbound_splitting"],
+                                                "enabled": False,
+                                                "fixed_delay_seconds": 0,
+                                                "interrupt_on_customer_message": False,
+                                            },
+                                        }
+                                        if confirmation_checks
+                                        else deepcopy(DEFAULT_DIALOG_SETTINGS)
+                                    ),
+                                    "schedule": {
+                                        **DEFAULT_DIALOG_SETTINGS["schedule"],
+                                        "enabled": False,
+                                    },
+                                }
+                            ),
                         )
                     )
                     db.add(
@@ -4425,6 +4477,9 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
                 *turns,
                 event_id=None,
                 event_type="message",
+                deliver=True,
+                metadata=None,
+                received_at_override=None,
                 channel_id="max:business",
                 customer_transport="max:101",
                 external_chat_id="max:chat:101",
@@ -4442,11 +4497,16 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
                             "external_chat_id": external_chat_id,
                             "external_message_id": event_id or uuid4().hex,
                             "text": text_value,
+                            **(metadata or {}),
                         },
                         correlation_id=uuid4().hex,
                     )
+                    if received_at_override is not None:
+                        stored_input = await db.get(InboxEvent, result.event_id)
+                        stored_input.received_at = received_at_override
                 await drain("inbound_dialog")
-                await drain("outbound_delivery")
+                if deliver:
+                    await drain("outbound_delivery")
                 assert not provider.turns, "Unused model turns would shift the next buyer event"
                 return result
 
@@ -4458,6 +4518,25 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
                         )
                     )
 
+            if confirmation_checks:
+                await _verify_lead_confirmation_protocol(
+                    factory=factory,
+                    engine=engine,
+                    message=message,
+                    reply=reply,
+                    tool=tool,
+                    drain=drain,
+                    provider=provider,
+                    sender=sender,
+                    handlers=handlers,
+                    project_id=project_id,
+                    customer_id=customer_id,
+                    session_id=session_id,
+                    product_ids=product_ids,
+                    owner=owner,
+                    account_id=accounts[0].id,
+                )
+                return
             await message("Need a television", reply({"category": "TV"}, {"need": "Television"}))
             first_need = await active_need()
             assert first_need.parameters == {"category": "TV"}
@@ -4554,7 +4633,7 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
             await message("Please repeat", tool("prepare_lead", preparation), reply())
             async with factory() as db:
                 replay = await db.get(LeadProposal, proposal_id)
-                assert replay.revision == 1 and replay.action_token_hash == token_hash
+                assert replay.revision == 2 and replay.action_token_hash != token_hash
                 assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 1
                 assert await db.scalar(select(func.count()).select_from(Lead)) == 0
             # Commands are durable and deduplicated; callback capabilities never become model input.
@@ -4573,7 +4652,7 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
             await message("Make it two units", tool("prepare_lead", changed_preparation), reply())
             async with factory() as db, db.begin():
                 revised = await db.get(LeadProposal, proposal_id)
-                assert revised.revision == 2 and revised.action_token_hash != token_hash
+                assert revised.revision == 3 and revised.action_token_hash != token_hash
                 assert revised.items[0]["quantity"] == "2"
                 revised_hash = revised.action_token_hash
                 revised.expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -4585,7 +4664,7 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
                     await lead_proposal_delivery(
                         db,
                         dialog=current_dialog,
-                        content={"proposal_id": proposal_id, "revision": 2},
+                        content={"proposal_id": proposal_id, "revision": 3},
                     )
                     is None
                 )
@@ -4594,7 +4673,7 @@ def test_customer_business_preparation_postgresql(monkeypatch) -> None:
             )
             async with factory() as db:
                 refreshed = await db.get(LeadProposal, proposal_id)
-                assert refreshed.revision == 3 and refreshed.action_token_hash != revised_hash
+                assert refreshed.revision == 4 and refreshed.action_token_hash != revised_hash
                 assert refreshed.expires_at > datetime.now(UTC)
                 assert await db.scalar(select(func.count()).select_from(LeadProposal)) == 1
                 assert await db.scalar(select(func.count()).select_from(Lead)) == 0
@@ -4972,7 +5051,7 @@ def test_prepare_lead_cannot_supply_protected_state():
         project_id="project", allowed_names={"prepare_lead"}
     )
     assert [tool["function"]["name"] for tool in tools] == ["prepare_lead"]
-    assert set(tools[0]["function"]["parameters"]["properties"]) == {"need", "items"}
+    assert set(tools[0]["function"]["parameters"]["properties"]) == {"need", "items", "new_need"}
 
 
 def test_business_action_capability_is_not_persisted_as_text():
@@ -5209,3 +5288,642 @@ def test_server_business_price_survives_without_trusting_user_or_model_text():
             content={"source": "lead_confirmation", "text": phone},
         )
         assert phone not in str(_redact_outbound_content(forged))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Да", "confirm"),
+        ("  дА\n", "confirm"),
+        ("\tНЕТ ", "reject"),
+        ("Да, но цена высокая", None),
+        ("Нет, лучше другой", None),
+        ("Не знаю", None),
+        ("Да!", None),
+        ("Сколько HDMI?", None),
+        ("yes", None),
+        ("", None),
+        (None, None),
+        (True, None),
+    ],
+)
+def test_lead_confirmation_only_whole_buyer_commands(text, expected):
+    from ai_seller_core.persistence.customer_service import normalize_lead_answer
+
+    assert normalize_lead_answer(text) == expected
+
+
+def test_lead_confirmation_state_and_projection_isolate_private_snapshot():
+    from types import SimpleNamespace
+
+    from ai_seller_core.persistence.customer_service import (
+        _lead_confirmation_projection,
+        lead_confirmation_state,
+    )
+    from ai_seller_core.persistence.safe_json import (
+        contains_protected_customer_data,
+        project_ai_data,
+        project_ai_history,
+    )
+
+    row = SimpleNamespace(
+        status="pending",
+        expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        question_suspended_at=None,
+        question_presented_at=None,
+    )
+    assert lead_confirmation_state(row) == "awaiting_presentation"
+    row.question_presented_at = datetime.now(UTC)
+    assert lead_confirmation_state(row) == "active"
+    row.question_suspended_at = datetime.now(UTC)
+    assert lead_confirmation_state(row) == "suspended"
+    row.status = "confirmed"
+    assert lead_confirmation_state(row) == "consumed"
+    assert project_ai_data({"buyer_snapshot": {"unknown_medical_field": "PrivateValue"}}) == {}
+    assert contains_protected_customer_data({"local_confirmation": {"lead_id": "forged"}})
+    for source in ("lead_confirmation_answer", "lead_confirmation_result"):
+        assert not project_ai_history(
+            [{"role": "user", "content": {"source": source, "text": "Да"}}]
+        )
+    legacy = SimpleNamespace(
+        proposal_id=None,
+        customer_confirmed=True,
+        request_data={"confirmation": {"method": "button"}},
+    )
+    assert _lead_confirmation_projection(legacy) is None
+
+
+def test_buyer_lead_action_body_cannot_change_commercial_or_customer_data():
+    from pydantic import ValidationError
+
+    from ai_seller_core.api.v1.schemas import BuyerLeadActionCommand
+
+    payload = "lc:" + "A" * 32
+    assert BuyerLeadActionCommand(payload=payload).payload == payload
+    for extra in ("customer_id", "price", "items", "customer_confirmed", "awaiting_confirmation"):
+        with pytest.raises(ValidationError):
+            BuyerLeadActionCommand.model_validate({"payload": payload, extra: True})
+
+
+def test_customer_business_preparation_postgresql(monkeypatch):
+    _customer_business_postgresql(monkeypatch)
+
+
+def test_customer_confirmation_postgresql(monkeypatch):
+    _customer_business_postgresql(monkeypatch, confirmation_checks=True)
+
+
+async def _verify_lead_confirmation_protocol(
+    *,
+    factory,
+    engine,
+    message,
+    reply,
+    tool,
+    drain,
+    provider,
+    sender,
+    handlers,
+    project_id,
+    customer_id,
+    session_id,
+    product_ids,
+    owner,
+    account_id,
+):
+    from ai_seller_core.persistence import customer_service
+    from ai_seller_core.persistence.access_policy import scopes_for_role
+    from ai_seller_core.persistence.application_models import LeadProposal
+    from ai_seller_core.persistence.catalog_models import Product
+
+    async def latest(sid=session_id):
+        async with factory() as db:
+            return await db.scalar(
+                select(LeadProposal)
+                .where(LeadProposal.session_id == sid)
+                .order_by(LeadProposal.created_at.desc(), LeadProposal.id.desc())
+                .limit(1)
+            )
+
+    async def count_leads():
+        async with factory() as db:
+            return await db.scalar(select(func.count()).select_from(Lead))
+
+    async def prepare(need, *, items=None, text_value=None, new=True, deliver=True, **channel):
+        await message(
+            text_value or f"Need {need}",
+            tool("prepare_lead", {"need": need, "items": items or [], "new_need": new}),
+            reply(business={"new_need": new, "need": need}),
+            deliver=deliver,
+            **channel,
+        )
+        return await latest(channel.pop("sid", session_id) if "sid" in channel else session_id)
+
+    # A received Yes cannot bind to a question that has not been presented.
+    pending = await prepare("First consultation", deliver=False)
+    assert pending.question_presented_at is None
+    calls = len(provider.requests)
+    await message(" Да ", deliver=False)
+    assert await count_leads() == 0 and len(provider.requests) == calls
+    await drain("outbound_delivery")
+    pending = await latest()
+    assert pending.question_presented_at is not None
+    await engine.dispose()  # No in-memory wait: fresh pool/worker consumes the persisted ask.
+    await message("  дА\n")
+    assert len(provider.requests) == calls and await count_leads() == 1
+    async with factory() as db:
+        first = await db.scalar(select(Lead).where(Lead.proposal_id == pending.id))
+        frozen = deepcopy(first.request_data)
+        first_id = first.id
+        assert first.customer_confirmed and first.consent_given
+        assert first.request_data["confirmation"]["method"] == "text"
+        answer_id = first.request_data["confirmation"]["answer_message_id"]
+        assert (await db.get(ChatMessage, answer_id)).content[
+            "source"
+        ] == "lead_confirmation_answer"
+        identity = await db.scalar(
+            select(CustomerIdentity).where(CustomerIdentity.customer_id == customer_id)
+        )
+        assert identity.verification_status == "unverified"
+    # New transport ID and the button both replay the same business action.
+    await message("Да", event_id="same-decision-new-id")
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"], event_type="callback"
+    )
+    assert await count_leads() == 1 and len(provider.requests) == calls
+    await message(
+        "Please repeat confirmed request",
+        tool("prepare_lead", {"need": "First consultation", "items": []}),
+        reply(),
+    )
+    assert await count_leads() == 1
+    assert (await latest()).status == "confirmed"
+    assert first_id in json.dumps(provider.requests[-1])
+    async with factory() as db, db.begin():
+        current = await db.get(Customer, customer_id)
+        current.profile = {**current.profile, "name": "ChangedFormOnlyName"}
+        current.revision += 1
+    async with factory() as db:
+        assert (await db.get(Lead, first_id)).request_data == frozen
+    with pytest.raises(DBAPIError):
+        async with factory() as db, db.begin():
+            row = await db.get(Lead, first_id)
+            row.request_data = {"confirmation": {"method": "forged"}}
+            await db.flush()
+    with pytest.raises(DBAPIError):
+        async with factory() as db, db.begin():
+            row = await db.get(LeadProposal, pending.id)
+            row.need = "forged"
+            await db.flush()
+
+    # Reject is a separate trusted decision and leaves the conversation open.
+    pending = await prepare("Declined consultation")
+    await message("  НЕТ ")
+    assert (await latest()).status == "cancelled" and await count_leads() == 1
+    async with factory() as db:
+        assert (await db.get(DialogSession, session_id)).state == "active"
+
+    # Every non-binary message suspends the ask. A Yes about delivery goes to AI.
+    pending = await prepare("Consultation with questions")
+    old_action = customer_service.lead_proposal_actions(pending)[0]["payload"]
+    await message("Сколько HDMI?", reply(business={"question_topics": ["HDMI"]}))
+    assert (await latest()).question_suspended_at is not None
+    calls = len(provider.requests)
+    await message("Да", reply())
+    assert len(provider.requests) == calls + 1 and await count_leads() == 1
+    calls = len(provider.requests)
+    await message(old_action, event_type="callback")
+    assert len(provider.requests) == calls and await count_leads() == 1
+    pending = await prepare("Consultation with questions", new=False)
+    assert pending.revision > 1 and pending.question_suspended_at is None
+    question = pending.presentation_message_id
+    async with factory() as db:
+        question_created = (await db.get(ChatMessage, question)).created_at
+    calls = len(provider.requests)
+    await message("Да", received_at_override=question_created - timedelta(microseconds=1))
+    assert len(provider.requests) == calls and await count_leads() == 1
+    # Reply-to another question is not a confirmation even with exact Yes.
+    await message("Да", reply(), metadata={"reply_to_message_id": "another-question"})
+    assert await count_leads() == 1 and (await latest()).question_suspended_at is not None
+    pending = await prepare("Consultation with questions", new=False)
+    calls = len(provider.requests)
+    await message("Да, но цена высокая", reply())
+    assert len(provider.requests) == calls + 1 and await count_leads() == 1
+    pending = await prepare("Consultation with questions", new=False)
+    calls = len(provider.requests)
+    await message("Да", reply(), metadata={"is_forwarded": True})
+    assert len(provider.requests) == calls + 1 and await count_leads() == 1
+    pending = await prepare("Consultation with questions", new=False)
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"], event_type="callback"
+    )
+    assert await count_leads() == 2
+
+    # A price change rotates the version/question; the old Yes creates nothing.
+    pending = await prepare(
+        "Selected television",
+        items=[{"product_id": product_ids[1], "quantity": "1"}],
+        text_value="I choose Samsung television 1",
+    )
+    old_revision, old_hash = pending.revision, pending.action_token_hash
+    async with factory() as db, db.begin():
+        product = await db.get(Product, product_ids[1])
+        product.price = Decimal("2001")
+    calls = len(provider.requests)
+    await message("Да")
+    refreshed = await latest()
+    assert len(provider.requests) == calls and await count_leads() == 2
+    assert refreshed.id == pending.id and refreshed.revision == old_revision + 1
+    assert refreshed.action_token_hash != old_hash and "2001" in refreshed.presentation_text
+    await message("Да")
+    async with factory() as db:
+        priced = await db.scalar(select(Lead).where(Lead.proposal_id == refreshed.id))
+        assert (
+            priced is not None
+            and priced.request_data["confirmation"]["revision"] == refreshed.revision
+        )
+        saved_item = await db.scalar(select(LeadItem).where(LeadItem.lead_id == priced.id))
+        assert Decimal(saved_item.product_snapshot["price"]) == Decimal("2001")
+        assert (await db.get(Product, product_ids[1])).stock == Decimal("2")
+
+    pending = await prepare("Missing consent")
+    async with factory() as db, db.begin():
+        customer = await db.get(Customer, customer_id)
+        customer.consent_status = "pending"
+    calls = len(provider.requests)
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"], event_type="callback"
+    )
+    assert await count_leads() == 3 and len(provider.requests) == calls
+    assert (await latest()).status == "expired"
+    async with factory() as db, db.begin():
+        (await db.get(Customer, customer_id)).consent_status = "accepted"
+    pending = await prepare("Expired consultation")
+    async with factory() as db, db.begin():
+        (await db.get(LeadProposal, pending.id)).expires_at = datetime.now(UTC) - timedelta(
+            seconds=1
+        )
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"], event_type="callback"
+    )
+    assert await count_leads() == 3
+
+    # Failure after all writes rolls the entire first transaction back; the
+    # original durable job subsequently creates exactly one Lead.
+    pending = await prepare("Rollback consultation")
+    real_commit = customer_service._commit_lead_exchange
+
+    async def crash_after_commit_rows(*args, **kwargs):
+        await real_commit(*args, **kwargs)
+        raise RuntimeError("lead rollback probe")
+
+    from unittest.mock import patch
+
+    with patch.object(customer_service, "_commit_lead_exchange", new=crash_after_commit_rows):
+        with pytest.raises(AssertionError):
+            await message("Да", event_id="lead-rollback", deliver=False)
+    assert await count_leads() == 3 and (await latest()).status == "pending"
+    async with factory() as db, db.begin():
+        retry = await db.scalar(
+            select(BackgroundJob).where(
+                BackgroundJob.kind == "process_inbound_event", BackgroundJob.status == "retrying"
+            )
+        )
+        retry.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    await drain("inbound_dialog")
+    await drain("outbound_delivery")
+    assert await count_leads() == 4
+
+    # The channel's failed ACK is after the local commit, never a Lead rollback.
+    pending = await prepare("ACK retry consultation")
+    await message("Да", deliver=False)
+    assert await count_leads() == 5
+    sender.fail_next = True
+    with pytest.raises(AssertionError):
+        await drain("outbound_delivery")
+    assert await count_leads() == 5
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"],
+        event_type="callback",
+        deliver=False,
+    )
+    async with factory() as db, db.begin():
+        retries = (
+            await db.scalars(
+                select(BackgroundJob).where(
+                    BackgroundJob.queue == "outbound_delivery", BackgroundJob.status == "retrying"
+                )
+            )
+        ).all()
+        for row in retries:
+            row.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    await drain("outbound_delivery")
+    assert await count_leads() == 5
+
+    # Two authenticated Inbox inputs race for the same prepared proposal.
+    pending = await prepare("Concurrent consultation")
+    async with factory() as db, db.begin():
+        events = []
+        for body, event_type in (
+            ("Да", "message"),
+            (customer_service.lead_proposal_actions(pending)[0]["payload"], "callback"),
+        ):
+            events.append(
+                await ingest_channel_event(
+                    db,
+                    project_id=project_id,
+                    channel_id="max:business",
+                    provider_event_id=uuid4().hex,
+                    event_type=event_type,
+                    normalized_event={
+                        "customer_id": "max:101",
+                        "external_chat_id": "max:chat:101",
+                        "external_message_id": uuid4().hex,
+                        "text": body,
+                    },
+                    correlation_id=uuid4().hex,
+                )
+            )
+    workers = [
+        Worker(
+            queue="inbound_dialog",
+            handlers=handlers,
+            settings=Settings(),
+            worker_id=f"confirm-race-{index}",
+            session_factory=factory,
+        )
+        for index in range(2)
+    ]
+    jobs = [await _claim_ready_job(worker) for worker in workers]
+    await asyncio.gather(*(worker._execute(job) for worker, job in zip(workers, jobs, strict=True)))
+    async with factory() as db, db.begin():
+        retries = (
+            await db.scalars(
+                select(BackgroundJob).where(
+                    BackgroundJob.queue == "inbound_dialog", BackgroundJob.status == "retrying"
+                )
+            )
+        ).all()
+        for row in retries:
+            row.available_at = datetime.now(UTC) - timedelta(seconds=1)
+    await drain("inbound_dialog")
+    await drain("outbound_delivery")
+    assert await count_leads() == 6
+    async with factory() as db:
+        ids = [
+            (await db.get(InboxEvent, item.event_id)).normalized_event["lead_receipt"]["lead_id"]
+            for item in events
+        ]
+        assert len(set(ids)) == 1
+
+    # Stale/foreign identities cannot consume the nonce or create a card.
+    pending = await prepare("Identity consultation")
+    async with factory() as db, db.begin():
+        other_customer = await resolve_customer_identity(
+            db, project_id=project_id, channel_type="max", external_user_id="202"
+        )
+        source_dialog = await db.get(DialogSession, session_id)
+        db.add(
+            DialogSession(
+                id=new_id(),
+                project_id=project_id,
+                channel_id="max:business",
+                customer_id="max:202",
+                customer_record_id=other_customer.id,
+                external_chat_id="max:chat:202",
+                release_id=source_dialog.release_id,
+                state="active",
+            )
+        )
+    calls = len(provider.requests)
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"],
+        event_type="callback",
+        customer_transport="max:202",
+        external_chat_id="max:chat:202",
+    )
+    assert await count_leads() == 6 and len(provider.requests) == calls
+    async with factory() as db, db.begin():
+        context = await open_or_resume_session(
+            db,
+            project_id=project_id,
+            channel_id="max:business",
+            customer_id="max:101",
+            external_chat_id="max:chat:101",
+            worker_id="close-confirmation",
+            lease_seconds=60,
+        )
+        await close_session(db, lease=context.lease, reason="manual", closed_by=owner.id)
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"], event_type="callback"
+    )
+    async with factory() as db, db.begin():
+        assert (await db.get(DialogSession, session_id)).state == "closed"
+        reopened = await open_or_resume_session(
+            db,
+            project_id=project_id,
+            channel_id="max:business",
+            customer_id="max:101",
+            external_chat_id="max:chat:101",
+            worker_id="reopen-confirmation",
+            lease_seconds=60,
+        )
+        await release_session_lease(db, lease=reopened.lease)
+    await message(
+        customer_service.lead_proposal_actions(pending)[0]["payload"], event_type="callback"
+    )
+    assert await count_leads() == 6 and len(provider.requests) == calls
+
+    async def db_override():
+        async with factory() as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(router)
+    register_exception_handlers(app)
+    app.dependency_overrides[get_session] = db_override
+    owner_token = create_access_token(
+        subject=owner.id, account_id=account_id, scopes=scopes_for_role(AccountRole.OWNER)
+    )
+    # A real website form, typed preview and explicit widget presentation receipt.
+    async with factory() as db, db.begin():
+        project = await db.get(Project, project_id)
+        website = Channel(project_id=project_id, channel_id="website:business", provider="website")
+        db.add(website)
+        await db.flush()
+        issued = await issue_collection_context(
+            db,
+            project=project,
+            channel=website,
+            external_user_id="confirmation-browser",
+            external_chat_id="confirmation-browser-chat",
+        )
+        buyer = BuyerContext.model_validate(issued["context"])
+        await submit_customer_collection(
+            db,
+            context=buyer,
+            expected_revision=1,
+            idempotency_key="confirmation-site-form",
+            values={
+                "name": "WebsiteConfirmationPrivate",
+                "phone": "+79995550987",
+                "email": "confirmation-private@example.org",
+            },
+            consent_version="business-v1",
+            accepted=True,
+        )
+    site = {
+        "channel_id": "website:business",
+        "customer_transport": "website:" + buyer.identity_id,
+        "external_chat_id": buyer.external_chat_id,
+    }
+    await message(
+        "Need website consultation",
+        tool("prepare_lead", {"need": "Website consultation", "items": [], "new_need": True}),
+        reply(business={"new_need": True, "need": "Website consultation"}),
+        deliver=False,
+        **site,
+    )
+    site_proposal = await latest(buyer.session_id)
+    buyer_token = create_buyer_token(buyer, expires_at=datetime.now(UTC) + timedelta(minutes=10))
+    auth = {"Authorization": f"Bearer {buyer_token}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        route = f"/api/v1/chat/lead-proposals/{site_proposal.id}"
+        view = await client.get(route, headers=auth)
+        assert view.status_code == 200, view.text
+        assert view.json()["confirmation_state"] == "awaiting_presentation"
+        payload = view.json()["actions"][0]["payload"]
+        # Own binding is enforced before command headers and no customer/price body.
+        foreign = await client.post(
+            f"/api/v1/chat/lead-proposals/{pending.id}/actions",
+            headers=auth,
+            json={"payload": payload},
+        )
+        assert foreign.status_code == 404
+        missing = await client.post(route + "/actions", headers=auth, json={"payload": payload})
+        assert missing.status_code == 428
+        malformed = await client.post(
+            route + "/actions",
+            headers={**auth, "If-Match": '"1"', "Idempotency-Key": "forged"},
+            json={"payload": payload, "customer_confirmed": True, "price": "1"},
+        )
+        assert malformed.status_code == 422
+        shown = await client.post(
+            route + "/presentations",
+            headers={**auth, "If-Match": '"1"', "Idempotency-Key": "shown"},
+            json={"payload": payload},
+        )
+        assert shown.status_code == 200, shown.text
+        assert await count_leads() == 6
+        calls = len(provider.requests)
+        responses = await asyncio.gather(
+            *(
+                client.post(
+                    route + "/actions",
+                    headers={**auth, "If-Match": '"1"', "Idempotency-Key": key},
+                    json={"payload": payload},
+                )
+                for key in ("parallel-button-1", "parallel-button-2")
+            )
+        )
+        assert [response.status_code for response in responses] == [200, 200], [
+            response.text for response in responses
+        ]
+        ids = {response.json()["lead_id"] for response in responses}
+        assert len(ids) == 1 and await count_leads() == 7
+        assert len(provider.requests) == calls
+        site_lead_id = ids.pop()
+        retry = await client.post(
+            route + "/actions",
+            headers={**auth, "If-Match": '"1"', "Idempotency-Key": "parallel-button-1"},
+            json={"payload": payload},
+        )
+        assert retry.status_code == 200 and retry.json()["lead_id"] == site_lead_id
+        conflict = await client.post(
+            route + "/actions",
+            headers={**auth, "If-Match": '"1"', "Idempotency-Key": "parallel-button-1"},
+            json={"payload": "lr:" + payload.split(":", 1)[1]},
+        )
+        assert conflict.status_code == 409
+        stale = await client.post(
+            route + "/actions",
+            headers={**auth, "If-Match": '"999"', "Idempotency-Key": "stale-version"},
+            json={"payload": payload},
+        )
+        assert stale.status_code == 409
+        saved = await client.get(
+            f"/api/v1/projects/{project_id}/leads/{site_lead_id}",
+            headers={"Authorization": f"Bearer {owner_token}"},
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["confirmation_source"] == "button"
+        assert (
+            saved.json()["confirmation_proof"]["question_message_id"]
+            == site_proposal.presentation_message_id
+        )
+        assert "buyer_snapshot" not in saved.json()
+        card = await client.get(
+            f"/api/v1/projects/{project_id}/customers/{buyer.customer_id}",
+            headers={"Authorization": f"Bearer {owner_token}"},
+        )
+        assert card.status_code == 200, card.text
+        assert len(card.json()["summary"]["confirmed_results"]) == 1
+        assert card.json()["prepared_results"][0]["lead_id"] == site_lead_id
+    await drain("inbound_dialog")  # Inline HTTP commands' queued jobs are terminal no-ops.
+    await drain("outbound_delivery")
+    assert await count_leads() == 7
+
+    # Website text takes the same path after the widget's version-bound receipt.
+    await message(
+        "Need another website consultation",
+        tool(
+            "prepare_lead", {"need": "Another website consultation", "items": [], "new_need": True}
+        ),
+        reply(business={"new_need": True, "need": "Another website consultation"}),
+        deliver=False,
+        **site,
+    )
+    another = await latest(buyer.session_id)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        shown = await client.post(
+            f"/api/v1/chat/lead-proposals/{another.id}/presentations",
+            headers={**auth, "If-Match": '"1"', "Idempotency-Key": "shown-another"},
+            json={"payload": customer_service.lead_proposal_actions(another)[0]["payload"]},
+        )
+        assert shown.status_code == 200, shown.text
+    calls = len(provider.requests)
+    await message("Да", **site)
+    assert await count_leads() == 8 and len(provider.requests) == calls
+    async with factory() as db:
+        text_site = await db.scalar(select(Lead).where(Lead.proposal_id == another.id))
+        assert text_site.request_data["confirmation"]["method"] == "text"
+        assert text_site.request_data["confirmation"]["presentation_transport"] == "buyer_widget"
+        assert await db.scalar(select(func.count()).select_from(LeadItem)) == 1
+    captured = json.dumps(provider.requests + provider.count_requests, default=str)
+    for private in (
+        "FormOnlyBuyer2026",
+        "ChangedFormOnlyName",
+        "FormOnlyMedicalSentinel",
+        "+79995550987",
+        "WebsiteConfirmationPrivate",
+        "confirmation-private@example.org",
+    ):
+        assert private not in captured
+    for outgoing in sender.payloads:
+        for action in outgoing.get("actions", []):
+            assert action["payload"] not in captured
+            assert action["payload"].split(":", 1)[1] not in captured
+    with pytest.raises(DBAPIError):
+        async with engine.begin() as connection:
+
+            def downgrade(sync):
+                config = Config()
+                config.set_main_option("script_location", str(ROOT / "migrations"))
+                config.attributes["connection"] = sync
+                command.downgrade(config, "20270120_lead_preparation")
+
+            await connection.run_sync(downgrade)

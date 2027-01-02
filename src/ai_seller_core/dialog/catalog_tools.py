@@ -301,6 +301,7 @@ class LeadPreparationItem(StrictToolArguments):
 
 
 class PrepareLeadArguments(StrictToolArguments):
+    new_need: bool = False
     need: str = Field(min_length=1, max_length=4000)
     items: list[LeadPreparationItem] = Field(default_factory=list, max_length=50)
 

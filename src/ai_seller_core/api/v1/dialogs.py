@@ -23,6 +23,8 @@ from ai_seller_core.api.dependencies import (
 )
 from ai_seller_core.api.v1.schemas import (
     COMMON_ERROR_RESPONSES,
+    BuyerLeadActionCommand,
+    BuyerLeadActionReceipt,
     BuyerLeadProposalRead,
     CollectionRead,
     CustomerCapacityPurchaseCommand,
@@ -1236,5 +1238,65 @@ async def get_buyer_lead_proposal(
 
     async with session.begin():
         result = await read_buyer_lead_proposal(session, context=context, proposal_id=proposal_id)
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
+    return result
+
+
+@router.post("/chat/lead-proposals/{proposal_id}/actions", response_model=BuyerLeadActionReceipt)
+async def post_buyer_lead_action(
+    proposal_id: str,
+    body: BuyerLeadActionCommand,
+    response: Response,
+    session: DatabaseSession,
+    context: BuyerPrincipal,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    from ai_seller_core.persistence.customer_service import (
+        _buyer_lead_command_scope,
+        submit_buyer_lead_action,
+    )
+
+    async with session.begin():
+        await _buyer_lead_command_scope(session, context=context, proposal_id=proposal_id)
+        result = await submit_buyer_lead_action(
+            session,
+            context=context,
+            proposal_id=proposal_id,
+            payload=body.payload,
+            expected_revision=parse_customer_collection_revision(if_match),
+            idempotency_key=require_customer_context_idempotency_key(key),
+        )
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
+    return result
+
+
+@router.post(
+    "/chat/lead-proposals/{proposal_id}/presentations", response_model=BuyerLeadActionReceipt
+)
+async def post_buyer_lead_presentation(
+    proposal_id: str,
+    body: BuyerLeadActionCommand,
+    response: Response,
+    session: DatabaseSession,
+    context: BuyerPrincipal,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    from ai_seller_core.persistence.customer_service import (
+        _buyer_lead_command_scope,
+        acknowledge_buyer_lead_presentation,
+    )
+
+    async with session.begin():
+        await _buyer_lead_command_scope(session, context=context, proposal_id=proposal_id)
+        result = await acknowledge_buyer_lead_presentation(
+            session,
+            context=context,
+            proposal_id=proposal_id,
+            payload=body.payload,
+            expected_revision=parse_customer_collection_revision(if_match),
+            idempotency_key=require_customer_context_idempotency_key(key),
+        )
     response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
     return result
