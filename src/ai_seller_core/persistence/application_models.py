@@ -61,6 +61,7 @@ _AUDIT_DIFF_FIELDS_BY_ACTION = {
     "customer.collection.completed": {"collection_id", "revision", "source"},
     "customer.collection.skipped": {"collection_id", "revision", "source"},
     "lead.customer_confirmed": {"proposal_id", "revision", "method", "inbox_event_id"},
+    "lead.status_changed": {"from_status", "to_status", "revision", "actor_role"},
     "lead.proposal.cancelled": {"proposal_id", "revision", "method", "inbox_event_id"},
     "customer.capacity.purchased": {"purchase_id", "slots", "charged_dancoin", "capacity_revision"},
     "project.knowledge_settings.updated": {"revision"},

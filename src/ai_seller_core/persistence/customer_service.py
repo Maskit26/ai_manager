@@ -1792,8 +1792,75 @@ async def read_customer_card(
     }
 
 
+_LEAD_STATUS_TRANSITIONS = {
+    "new": frozenset({"in_progress", "cancelled"}),
+    "in_progress": frozenset({"completed", "cancelled"}),
+    "completed": frozenset(),
+    "cancelled": frozenset(),
+}
+
+
+async def _lead_status_history(db, project_id, rows):
+    by_lead = {row.id: [] for row in rows}
+    revisions = {row.id: row.revision for row in rows}
+    changes = await db.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.project_id == project_id,
+            AuditLog.account_id
+            == select(Project.account_id).where(Project.id == project_id).scalar_subquery(),
+            AuditLog.entity_type == "lead",
+            AuditLog.entity_id.in_(by_lead),
+            AuditLog.action == "lead.status_changed",
+        )
+        .order_by(AuditLog.created_at, AuditLog.id)
+    )
+    for change in changes:
+        diff = change.diff or {}
+        try:
+            revision = int(diff.get("revision", ""))
+        except (ValueError, TypeError):
+            continue
+        old, new = diff.get("from_status"), diff.get("to_status")
+        if (
+            change.actor_id is None
+            or diff.get("actor_role") not in {"owner", "admin", "operator"}
+            or old not in _LEAD_STATUS_TRANSITIONS
+            or new not in _LEAD_STATUS_TRANSITIONS[old]
+            or not 1 < revision <= revisions[change.entity_id]
+        ):
+            continue
+        by_lead[change.entity_id].append(
+            {
+                "id": change.id,
+                "revision": revision,
+                "from_status": old,
+                "to_status": new,
+                "actor_id": change.actor_id,
+                "actor_role": diff["actor_role"],
+                "origin": "staff",
+                "created_at": change.created_at,
+            }
+        )
+    for history in by_lead.values():
+        history.sort(key=lambda item: (item["revision"], item["id"]))
+    return by_lead
+
+
 async def _lead_read_projection(db, project_id, rows):
+    if not rows:
+        return []
     lead_ids = [row.id for row in rows]
+    dialogs = {
+        dialog.id: dialog
+        for dialog in await db.scalars(
+            select(DialogSession).where(
+                DialogSession.project_id == project_id,
+                DialogSession.id.in_({row.session_id for row in rows}),
+            )
+        )
+    }
+    history = await _lead_status_history(db, project_id, rows)
     items = (
         await db.scalars(
             select(LeadItem)
@@ -1859,6 +1926,14 @@ async def _lead_read_projection(db, project_id, rows):
                 else None
             ),
             "confirmation_proof": (_lead_confirmation_projection(row)),
+            "proposal_id": row.proposal_id,
+            "need_id": (_lead_confirmation_projection(row) or {}).get("need_id"),
+            "channel_id": dialogs[row.session_id].channel_id,
+            "customer_url": f"/api/v1/projects/{project_id}/customers/{row.customer_id}"
+            if row.customer_id is not None
+            else None,
+            "messages_url": f"/api/v1/dialogs/{row.session_id}/messages",
+            "status_history": history[row.id],
             "items": by_lead[row.id],
             "created_at": row.created_at,
             "updated_at": row.updated_at,
@@ -1913,12 +1988,105 @@ async def list_customer_leads(
     return await _lead_read_projection(db, project_id, rows[:limit]), len(rows) > limit
 
 
-async def read_customer_lead(db, *, principal, project_id, lead_id):
-    await _customer_read_project(db, principal, project_id)
-    row = await db.scalar(_scoped_lead_statement(principal, project_id).where(Lead.id == lead_id))
+async def require_customer_lead_access(
+    db, *, principal, project_id, lead_id, write=False, for_update=False
+):
+    _require_transaction(db)
+    require_scopes(principal, ("dialogs:write" if write else "dialogs:read",))
+    await require_project_belongs_to_account(
+        db, account_id=principal.account_id, project_id=project_id
+    )
+    statement = _scoped_lead_statement(principal, project_id).where(Lead.id == lead_id)
+    if for_update:
+        statement = statement.with_for_update(of=Lead).execution_options(populate_existing=True)
+    row = await db.scalar(statement)
     if row is None:
         raise LookupError("Lead not found")
+    return row
+
+
+async def read_customer_lead(db, *, principal, project_id, lead_id):
+    row = await require_customer_lead_access(
+        db, principal=principal, project_id=project_id, lead_id=lead_id
+    )
     return (await _lead_read_projection(db, project_id, [row]))[0]
+
+
+def _lead_response_json(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    raise TypeError("Unsupported lead response value")
+
+
+async def patch_customer_lead_status(
+    db, *, principal, project_id, lead_id, status, expected_revision, idempotency_key
+):
+    row = await require_customer_lead_access(
+        db,
+        principal=principal,
+        project_id=project_id,
+        lead_id=lead_id,
+        write=True,
+        for_update=True,
+    )
+    if status not in _LEAD_STATUS_TRANSITIONS:
+        raise CustomerCollectionError(
+            422, "validation_error", "Invalid lead status", field="status"
+        )
+
+    async def apply():
+        if row.revision != expected_revision:
+            raise CustomerCollectionError(409, "lead_revision_conflict", "Lead revision is stale")
+        if row.status != status:
+            if status not in _LEAD_STATUS_TRANSITIONS.get(row.status, ()):
+                raise CustomerCollectionError(
+                    409,
+                    "lead_status_transition_conflict",
+                    "Lead status transition is not permitted",
+                    field="status",
+                )
+            previous = row.status
+            changed_at = datetime.now(UTC)
+            row.status = status
+            row.revision += 1
+            row.updated_at = changed_at
+            db.add(
+                AuditLog(
+                    account_id=principal.account_id,
+                    project_id=project_id,
+                    actor_id=principal.user_id,
+                    action="lead.status_changed",
+                    entity_type="lead",
+                    entity_id=row.id,
+                    diff={
+                        "from_status": previous,
+                        "to_status": status,
+                        "revision": str(row.revision),
+                        "actor_role": principal.role.value,
+                    },
+                    created_at=changed_at,
+                )
+            )
+            await db.flush()
+        result = (await _lead_read_projection(db, project_id, [row]))[0]
+        return json.loads(json.dumps(result, default=_lead_response_json))
+
+    scope_hash = sha256(
+        json.dumps(
+            [principal.account_id, principal.user_id, project_id], separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    result, _ = await execute_idempotently(
+        db,
+        scope=f"lead-status:{scope_hash}",
+        operation=f"lead.status.patch:{lead_id}",
+        key=idempotency_key,
+        request_data={"status": status},
+        action=apply,
+    )
+    return result
 
 
 def customer_capacity_revision(project: Project) -> int:

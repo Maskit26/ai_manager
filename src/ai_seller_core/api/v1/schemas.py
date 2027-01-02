@@ -1418,6 +1418,23 @@ class CustomerLeadItemRead(BaseModel):
     product_snapshot: dict[str, Any]
 
 
+class CustomerLeadStatusPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    status: Literal["new", "in_progress", "completed", "cancelled"]
+
+
+class CustomerLeadStatusChangeRead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    revision: int
+    from_status: Literal["new", "in_progress", "completed", "cancelled"]
+    to_status: Literal["new", "in_progress", "completed", "cancelled"]
+    actor_id: str
+    actor_role: Literal["owner", "admin", "operator"]
+    origin: Literal["staff"] = "staff"
+    created_at: datetime
+
+
 class CustomerLeadRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str
@@ -1430,6 +1447,12 @@ class CustomerLeadRead(BaseModel):
     consent_given: bool
     confirmation_source: Literal["stored_flag", "button", "text"] | None = None
     confirmation_proof: dict[str, Any] | None = None
+    proposal_id: str | None = None
+    need_id: str | None = None
+    channel_id: str | None = None
+    customer_url: str | None = None
+    messages_url: str
+    status_history: list[CustomerLeadStatusChangeRead] = Field(default_factory=list)
     items: list[CustomerLeadItemRead]
     created_at: datetime
     updated_at: datetime

@@ -36,6 +36,7 @@ from ai_seller_core.api.v1.schemas import (
     CustomerCollectionSubmit,
     CustomerLeadListResponse,
     CustomerLeadRead,
+    CustomerLeadStatusPatch,
     CustomerListResponse,
     DialogEscalationFinishResponse,
     DialogIngressAccepted,
@@ -73,10 +74,12 @@ from ai_seller_core.persistence.customer_service import (
     list_customer_leads,
     list_customer_records,
     load_buyer_collection,
+    patch_customer_lead_status,
     purchase_customer_capacity,
     read_customer_card,
     read_customer_lead,
     read_customer_record,
+    require_customer_lead_access,
     skip_customer_collection,
     submit_customer_collection,
 )
@@ -1171,6 +1174,34 @@ async def get_project_lead(
     async with session.begin():
         result = await read_customer_lead(
             session, principal=principal, project_id=project_id, lead_id=lead_id
+        )
+    response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
+    return result
+
+
+@router.patch("/projects/{project_id}/leads/{lead_id}", response_model=CustomerLeadRead)
+async def patch_project_lead(
+    project_id: str,
+    lead_id: str,
+    payload: CustomerLeadStatusPatch,
+    session: DatabaseSession,
+    principal: DialogWriter,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    async with session.begin():
+        await require_customer_lead_access(
+            session, principal=principal, project_id=project_id, lead_id=lead_id, write=True
+        )
+        result = await patch_customer_lead_status(
+            session,
+            principal=principal,
+            project_id=project_id,
+            lead_id=lead_id,
+            status=payload.status,
+            expected_revision=parse_customer_collection_revision(if_match),
+            idempotency_key=require_customer_context_idempotency_key(key),
         )
     response.headers.update({"ETag": f'"{result["revision"]}"', "Cache-Control": "no-store"})
     return result

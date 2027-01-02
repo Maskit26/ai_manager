@@ -3987,7 +3987,9 @@ def test_customer_cards_and_capacity_postgresql() -> None:
     asyncio.run(verify())
 
 
-def _customer_business_postgresql(monkeypatch, *, confirmation_checks=False) -> None:
+def _customer_business_postgresql(
+    monkeypatch, *, confirmation_checks=False, lead_api_checks=False
+) -> None:
     """Real Inbox/graph/tools/SQL/Outbox; fake external model, search index and transport."""
     from collections import deque
 
@@ -4026,6 +4028,7 @@ def _customer_business_postgresql(monkeypatch, *, confirmation_checks=False) -> 
                     "application_name": "customer-business-live",
                     "lock_timeout": "15000",
                     "statement_timeout": "60000",
+                    "idle_in_transaction_session_timeout": "120000",
                 },
             },
         )
@@ -4518,6 +4521,21 @@ def _customer_business_postgresql(monkeypatch, *, confirmation_checks=False) -> 
                         )
                     )
 
+            if lead_api_checks:
+                await _verify_lead_management_protocol(
+                    factory=factory,
+                    message=message,
+                    reply=reply,
+                    tool=tool,
+                    provider=provider,
+                    project_id=project_id,
+                    customer_id=customer_id,
+                    session_id=session_id,
+                    product_ids=product_ids,
+                    owner=owner,
+                    account_id=accounts[0].id,
+                )
+                return
             if confirmation_checks:
                 await _verify_lead_confirmation_protocol(
                     factory=factory,
@@ -5927,3 +5945,578 @@ async def _verify_lead_confirmation_protocol(
                 command.downgrade(config, "20270120_lead_preparation")
 
             await connection.run_sync(downgrade)
+
+
+def test_customer_lead_management_postgresql(monkeypatch) -> None:
+    _customer_business_postgresql(monkeypatch, confirmation_checks=True, lead_api_checks=True)
+
+
+@pytest.mark.parametrize(
+    "protected",
+    [
+        "customer_confirmed",
+        "consent_given",
+        "request_data",
+        "project_id",
+        "customer_id",
+        "session_id",
+        "proposal_id",
+        "need_id",
+        "items",
+        "product_id",
+        "revision",
+        "status_history",
+        "actor_id",
+        "confirmation_proof",
+    ],
+)
+def test_lead_patch_forbids_protected_fields(protected) -> None:
+    from pydantic import ValidationError
+
+    from ai_seller_core.api.v1.schemas import CustomerLeadStatusPatch
+
+    with pytest.raises(ValidationError):
+        CustomerLeadStatusPatch.model_validate(
+            {"status": "in_progress", protected: "FORM_PRIVATE_SENTINEL"}
+        )
+
+
+async def _verify_lead_management_protocol(
+    *,
+    factory,
+    message,
+    reply,
+    tool,
+    provider,
+    project_id,
+    customer_id,
+    session_id,
+    product_ids,
+    owner,
+    account_id,
+):
+    from sqlalchemy import delete, event, update
+
+    from ai_seller_core.api.auth import create_access_token
+    from ai_seller_core.persistence.access_policy import scopes_for_role
+    from ai_seller_core.persistence.application_models import AuditLog
+    from ai_seller_core.persistence.catalog_models import Product
+    from ai_seller_core.persistence.models import (
+        AccountMembership,
+        AgentRelease,
+        DialogOperatorAssignment,
+        DialogSession,
+        Lead,
+        Project,
+        ProjectOperator,
+        User,
+        UserIdentity,
+    )
+
+    async def confirm(need, *, product=False):
+        items = [{"product_id": product_ids[0], "quantity": 1}] if product else []
+        await message(
+            "I choose Samsung television 0" if product else f"Need {need}",
+            tool("prepare_lead", {"need": need, "items": items, "new_need": True}),
+            reply(business={"new_need": True, "need": need}),
+        )
+        await message("\u0414\u0430")
+        async with factory() as db:
+            lead = await db.scalar(
+                select(Lead)
+                .where(Lead.project_id == project_id, Lead.session_id == session_id)
+                .order_by(Lead.created_at.desc(), Lead.id.desc())
+                .limit(1)
+            )
+            assert lead is not None and lead.customer_confirmed
+            return lead.id
+
+    first_id = await confirm("Selected television for lead API", product=True)
+    async with factory() as db, db.begin():
+        first = await db.get(Lead, first_id)
+        frozen = deepcopy(first.request_data)
+        customer = await db.get(Customer, customer_id)
+        original_profile = deepcopy(customer.profile)
+        admin, operator, foreign_owner = User(), User(), User()
+        db.add_all([admin, operator, foreign_owner])
+        await db.flush()
+        db.add_all(
+            UserIdentity(user_id=u.id, identity_provider="bitrix", external_user_id=u.id)
+            for u in (admin, operator, foreign_owner)
+        )
+        foreign_project = await db.scalar(select(Project).where(Project.account_id != account_id))
+        foreign_customer = await resolve_customer_identity(
+            db, project_id=foreign_project.id, channel_type="max", external_user_id="foreign"
+        )
+        db.add_all(
+            [
+                AccountMembership(account_id=account_id, user_id=admin.id, role="admin"),
+                AccountMembership(
+                    account_id=foreign_project.account_id, user_id=foreign_owner.id, role="owner"
+                ),
+            ]
+        )
+        member = AccountMembership(account_id=account_id, user_id=operator.id, role="operator")
+        db.add(member)
+        await db.flush()
+        project_operator = ProjectOperator(
+            account_id=account_id, project_id=project_id, membership_id=member.id
+        )
+        db.add(project_operator)
+        db.add(
+            DialogOperatorAssignment(
+                session_id=session_id,
+                account_id=account_id,
+                project_id=project_id,
+                membership_id=member.id,
+            )
+        )
+        hidden_dialog = DialogSession(
+            id=new_id(),
+            project_id=project_id,
+            channel_id="max:business",
+            customer_id="max:101",
+            customer_record_id=customer_id,
+            external_chat_id="lead-api-unassigned",
+            release_id=(await db.get(DialogSession, session_id)).release_id,
+            state="closed",
+        )
+        release = await db.scalar(
+            select(AgentRelease).where(AgentRelease.project_id == foreign_project.id)
+        )
+        foreign_dialog = DialogSession(
+            id=new_id(),
+            project_id=foreign_project.id,
+            channel_id="max:business",
+            customer_id="max:foreign",
+            customer_record_id=foreign_customer.id,
+            external_chat_id="lead-api-foreign",
+            release_id=release.id,
+            state="active",
+        )
+        sibling = Project(
+            id=new_id(),
+            account_id=account_id,
+            locale="ru",
+            timezone="Europe/Samara",
+            settings={},
+            status="active",
+        )
+        db.add_all([hidden_dialog, foreign_dialog, sibling])
+        await db.flush()
+        hidden = Lead(
+            project_id=project_id,
+            session_id=hidden_dialog.id,
+            customer_id=customer_id,
+            idempotency_key="lead-api-hidden",
+            status="new",
+            request_data={},
+            customer_confirmed=False,
+            consent_given=False,
+        )
+        foreign = Lead(
+            project_id=foreign_project.id,
+            session_id=foreign_dialog.id,
+            customer_id=foreign_customer.id,
+            idempotency_key="lead-api-foreign",
+            status="new",
+            request_data={},
+            customer_confirmed=False,
+            consent_given=False,
+        )
+        db.add_all([hidden, foreign])
+        await db.flush()
+        hidden_id, foreign_id = hidden.id, foreign.id
+        foreign_project_id, foreign_account = foreign_project.id, foreign_project.account_id
+        sibling_id = sibling.id
+        member_id = member.id
+
+    app = FastAPI()
+    app.include_router(router)
+    register_exception_handlers(app)
+
+    async def session_override():
+        async with factory() as db:
+            yield db
+
+    app.dependency_overrides[get_session] = session_override
+
+    def auth(user, role, account=account_id, scopes=None):
+        token = create_access_token(
+            subject=user.id,
+            account_id=account,
+            scopes=scopes if scopes is not None else scopes_for_role(role),
+        )
+        return {"Authorization": f"Bearer {token}"}
+
+    owner_headers = auth(owner, AccountRole.OWNER)
+    admin_headers = auth(admin, AccountRole.ADMIN)
+    op_headers = auth(operator, AccountRole.OPERATOR)
+    reader_headers = auth(owner, AccountRole.OWNER, scopes=frozenset({"dialogs:read"}))
+    writer_headers = auth(owner, AccountRole.OWNER, scopes=frozenset({"dialogs:write"}))
+    foreign_headers = auth(foreign_owner, AccountRole.OWNER, foreign_account)
+    prefix = f"/api/v1/projects/{project_id}"
+    path = prefix + f"/leads/{first_id}"
+    calls = len(provider.requests)
+
+    async def audit_rows(lead_id=first_id):
+        async with factory() as db:
+            return (
+                await db.scalars(
+                    select(AuditLog)
+                    .where(
+                        AuditLog.project_id == project_id,
+                        AuditLog.entity_id == lead_id,
+                        AuditLog.action == "lead.status_changed",
+                    )
+                    .order_by(AuditLog.created_at, AuditLog.id)
+                )
+            ).all()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+
+        async def patch(status, revision, key, *, headers=owner_headers, url=path, extra=None):
+            return await client.patch(
+                url,
+                headers={**headers, "If-Match": f'"{revision}"', "Idempotency-Key": key},
+                json={"status": status, **(extra or {})},
+            )
+
+        initial_response = await client.get(path, headers=owner_headers)
+        assert initial_response.status_code == 200, initial_response.text
+        initial = initial_response.json()
+        assert initial_response.headers["etag"] == '"1"'
+        assert initial["status"] == "new" and initial["status_history"] == []
+        assert initial["confirmation_source"] == "text"
+        assert initial["proposal_id"] == initial["confirmation_proof"]["proposal_id"]
+        assert initial["need_id"] == initial["confirmation_proof"]["need_id"]
+        assert initial["channel_id"] == "max:business"
+        assert initial["customer_url"] == prefix + f"/customers/{customer_id}"
+        assert initial["messages_url"] == f"/api/v1/dialogs/{session_id}/messages"
+        assert initial["items"][0]["product_id"] == product_ids[0]
+        proof = deepcopy(initial["confirmation_proof"])
+        items_snapshot = deepcopy(initial["items"])
+        for value in original_profile.values():
+            assert str(value) not in initial_response.text
+        assert (await client.get(initial["messages_url"], headers=owner_headers)).status_code == 200
+        assert (await client.get(initial["customer_url"], headers=owner_headers)).status_code == 200
+        assert (await client.get(path, headers=op_headers)).status_code == 200
+        assert (await client.get(prefix, headers=op_headers)).status_code == 403
+        assert (
+            await patch("in_progress", 1, "reader-denied", headers=reader_headers)
+        ).status_code == 403
+
+        for url, headers in (
+            (prefix + f"/leads/{hidden_id}", op_headers),
+            (prefix + f"/leads/{foreign_id}", owner_headers),
+            (f"/api/v1/projects/{foreign_project_id}/leads/{foreign_id}", owner_headers),
+            (f"/api/v1/projects/{sibling_id}/leads/{first_id}", owner_headers),
+            (prefix + f"/leads/{new_id()}", owner_headers),
+        ):
+            response = await client.patch(url, headers=headers, json={"status": "in_progress"})
+            assert response.status_code == 404, response.text
+        assert (
+            await client.get(
+                f"/api/v1/projects/{foreign_project_id}/leads/{foreign_id}", headers=foreign_headers
+            )
+        ).status_code == 200
+
+        for headers, expected in (
+            (owner_headers, 428),
+            ({**owner_headers, "If-Match": '"1"'}, 428),
+            ({**owner_headers, "Idempotency-Key": "missing-revision"}, 428),
+            ({**owner_headers, "If-Match": "*", "Idempotency-Key": "wildcard"}, 422),
+            ({**owner_headers, "If-Match": 'W/"1"', "Idempotency-Key": "weak"}, 422),
+            ({**owner_headers, "If-Match": '"0"', "Idempotency-Key": "zero"}, 422),
+            ({**owner_headers, "If-Match": '"1"', "Idempotency-Key": " "}, 422),
+        ):
+            response = await client.patch(path, headers=headers, json={"status": "in_progress"})
+            assert response.status_code == expected, response.text
+        for n, body in enumerate(
+            (
+                {},
+                {"status": "shipped"},
+                {"status": "booked"},
+                {"status": None},
+                {"status": True},
+                {"status": "FORM_PRIVATE_INVALID_STATUS"},
+                *(
+                    {"status": "in_progress", key: "FORM_PRIVATE_SENTINEL"}
+                    for key in (
+                        "customer_confirmed",
+                        "consent_given",
+                        "request_data",
+                        "customer_id",
+                        "project_id",
+                        "session_id",
+                        "proposal_id",
+                        "need_id",
+                        "items",
+                        "product_id",
+                        "revision",
+                        "status_history",
+                        "actor_id",
+                        "confirmation_proof",
+                    )
+                ),
+            )
+        ):
+            response = await client.patch(
+                path,
+                headers={**owner_headers, "If-Match": '"1"', "Idempotency-Key": f"forged-{n}"},
+                json=body,
+            )
+            assert response.status_code == 422, response.text
+            assert "FORM_PRIVATE" not in response.text
+        assert (await patch("completed", 1, "skip-processing")).status_code == 409
+        assert await audit_rows() == []
+        changed = await patch("in_progress", 1, "operator-first", headers=op_headers)
+        assert changed.status_code == 200, changed.text
+        started = changed.json()
+        assert changed.headers["etag"] == '"2"'
+        assert started["confirmation_proof"] == proof and started["items"] == items_snapshot
+        assert started["customer_confirmed"] and started["consent_given"]
+        assert len(started["status_history"]) == 1
+        entry = started["status_history"][0]
+        assert (entry["from_status"], entry["to_status"], entry["revision"]) == (
+            "new",
+            "in_progress",
+            2,
+        )
+        assert (entry["actor_id"], entry["actor_role"], entry["origin"]) == (
+            operator.id,
+            "operator",
+            "staff",
+        )
+        again = await patch("in_progress", 1, "operator-first", headers=op_headers)
+        assert again.status_code == 200 and again.json() == started
+        assert (
+            await patch("cancelled", 1, "operator-first", headers=op_headers)
+        ).status_code == 409
+        assert (await patch("in_progress", 1, "stale")).status_code == 409
+        noop = await patch("in_progress", 2, "fresh-noop", headers=writer_headers)
+        assert noop.status_code == 200 and noop.json() == started
+        assert len(await audit_rows()) == 1
+
+        raced = await asyncio.gather(
+            patch("completed", 2, "owner-final"),
+            patch("cancelled", 2, "admin-final", headers=admin_headers),
+        )
+        assert sorted(r.status_code for r in raced) == [200, 409], [r.text for r in raced]
+        terminal = next(r for r in raced if r.status_code == 200).json()
+        assert terminal["revision"] == 3 and len(terminal["status_history"]) == 2
+        for target in (
+            "new",
+            "in_progress",
+            ("cancelled" if terminal["status"] == "completed" else "completed"),
+        ):
+            denied = await patch(target, 3, f"terminal-{target}")
+            assert denied.status_code == 409, denied.text
+        final_noop = await patch(terminal["status"], 3, "terminal-noop")
+        assert final_noop.status_code == 200 and final_noop.json() == terminal
+        lost_response = await patch("in_progress", 1, "operator-first", headers=op_headers)
+        assert lost_response.status_code == 200 and lost_response.json() == started
+        assert lost_response.headers["etag"] == '"2"'
+        current = await client.get(path, headers=owner_headers)
+        assert current.json() == terminal and current.headers["etag"] == '"3"'
+        assert len(await audit_rows()) == 2
+
+        # Authorization is evaluated again even when an idempotency record exists.
+        async with factory() as db, db.begin():
+            await db.execute(
+                delete(DialogOperatorAssignment).where(
+                    DialogOperatorAssignment.session_id == session_id,
+                    DialogOperatorAssignment.membership_id == member_id,
+                )
+            )
+        denied_replay = await patch("in_progress", 1, "operator-first", headers=op_headers)
+        assert denied_replay.status_code == 404
+        assert (await client.get(path, headers=op_headers)).status_code == 404
+        async with factory() as db, db.begin():
+            db.add(
+                DialogOperatorAssignment(
+                    session_id=session_id,
+                    account_id=account_id,
+                    project_id=project_id,
+                    membership_id=member_id,
+                )
+            )
+            await db.execute(
+                update(ProjectOperator)
+                .where(
+                    ProjectOperator.project_id == project_id,
+                    ProjectOperator.membership_id == member_id,
+                )
+                .values(status="disabled")
+            )
+        assert (
+            await patch("in_progress", 1, "operator-first", headers=op_headers)
+        ).status_code == 404
+        async with factory() as db, db.begin():
+            await db.execute(
+                update(ProjectOperator)
+                .where(
+                    ProjectOperator.project_id == project_id,
+                    ProjectOperator.membership_id == member_id,
+                )
+                .values(status="active")
+            )
+            await db.execute(
+                update(AccountMembership)
+                .where(AccountMembership.id == member_id)
+                .values(status="disabled")
+            )
+        assert (
+            await patch("in_progress", 1, "operator-first", headers=op_headers)
+        ).status_code in (401, 403)
+        async with factory() as db, db.begin():
+            await db.execute(
+                update(AccountMembership)
+                .where(AccountMembership.id == member_id)
+                .values(status="active")
+            )
+
+        # Local processing of an older record does not fabricate buyer consent.
+        hidden_path = prefix + f"/leads/{hidden_id}"
+        cancelled = await patch("cancelled", 1, "closed-legacy-cancel", url=hidden_path)
+        assert cancelled.status_code == 200, cancelled.text
+        assert not cancelled.json()["customer_confirmed"] and not cancelled.json()["consent_given"]
+        assert cancelled.json()["confirmation_proof"] is None
+        assert (
+            await patch("in_progress", 2, "closed-legacy-reopen", url=hidden_path)
+        ).status_code == 409
+        async with factory() as db, db.begin():
+            assert (await db.get(DialogSession, hidden_dialog.id)).state == "closed"
+            historical = Lead(
+                project_id=project_id,
+                session_id=hidden_dialog.id,
+                customer_id=customer_id,
+                idempotency_key="lead-api-legacy-processing",
+                status="in_progress",
+                request_data={},
+                customer_confirmed=False,
+                consent_given=False,
+            )
+            db.add(historical)
+            await db.flush()
+            historical_id = historical.id
+        assert (
+            await patch(
+                "cancelled",
+                1,
+                "admin-legacy-cancel",
+                headers=admin_headers,
+                url=prefix + f"/leads/{historical_id}",
+            )
+        ).status_code == 200
+
+        assert len(provider.requests) == calls
+        # Live interests/profile/catalog changes cannot rewrite the accepted result.
+        await message(
+            "A separate unconfirmed consultation",
+            reply(business={"new_need": True, "need": "LIVE_UNCONFIRMED_INTEREST"}),
+        )
+        async with factory() as db, db.begin():
+            card = await db.get(Customer, customer_id)
+            card.profile = {**card.profile, "name": "ChangedPrivateProfileName"}
+            card.revision += 1
+            (await db.get(Product, product_ids[0])).price = Decimal("9999")
+        after_profile = await client.get(path, headers=owner_headers)
+        assert after_profile.json()["confirmation_proof"] == proof
+        assert after_profile.json()["items"] == items_snapshot
+        assert after_profile.json()["status_history"] == terminal["status_history"]
+        assert "ChangedPrivateProfileName" not in after_profile.text
+        card = (await client.get(initial["customer_url"], headers=owner_headers)).json()
+        assert any(
+            n["description"] == "LIVE_UNCONFIRMED_INTEREST" for n in card["summary"]["needs"]
+        )
+        assert any(
+            r["id"] == first_id and r["parameters"]["lead_id"] == first_id
+            for r in card["summary"]["confirmed_results"]
+        )
+        async with factory() as db:
+            assert (await db.get(Lead, first_id)).request_data == frozen
+
+        # Audit failure rolls back the status, revision and idempotency claim.
+        second_id = await confirm("Rollback service for lead API")
+        second_calls = len(provider.requests)
+        second_path = prefix + f"/leads/{second_id}"
+
+        def reject_audit(_mapper, _connection, target):
+            if target.action == "lead.status_changed" and target.entity_id == second_id:
+                raise RuntimeError("lead status audit rollback probe")
+
+        event.listen(AuditLog, "before_insert", reject_audit)
+        try:
+            with pytest.raises(RuntimeError, match="audit rollback probe"):
+                await patch("in_progress", 1, "rollback-retry", url=second_path)
+        finally:
+            event.remove(AuditLog, "before_insert", reject_audit)
+        async with factory() as db:
+            restored = await db.get(Lead, second_id)
+            assert restored.status == "new" and restored.revision == 1
+        assert await audit_rows(second_id) == []
+        retry = await patch("in_progress", 1, "rollback-retry", url=second_path)
+        assert retry.status_code == 200 and retry.json()["revision"] == 2
+        double = await asyncio.gather(
+            patch("completed", 2, "same-command", url=second_path),
+            patch("completed", 2, "same-command", url=second_path),
+        )
+        assert all(r.status_code == 200 for r in double), [r.text for r in double]
+        assert double[0].json() == double[1].json()
+        assert double[0].json()["status"] == "completed"
+        assert len(await audit_rows(second_id)) == 2
+
+        # Existing list filters/pagination and the same dialog area apply to PATCH.
+        pages, cursor = [], None
+        for _ in range(10):
+            params = {"limit": 1}
+            if cursor:
+                params["cursor"] = cursor
+            page_response = await client.get(
+                prefix + "/leads", headers=owner_headers, params=params
+            )
+            assert page_response.status_code == 200, page_response.text
+            page = page_response.json()
+            pages.extend(page["items"])
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        assert {r["id"] for r in pages} == {first_id, second_id, hidden_id, historical_id}
+        assert len(pages) == 4
+        operator_list = await client.get(prefix + "/leads", headers=op_headers)
+        assert {r["id"] for r in operator_list.json()["items"]} == {first_id, second_id}
+        filtered = await client.get(
+            prefix + "/leads",
+            headers=owner_headers,
+            params={"status": "completed", "session_id": session_id, "customer_id": customer_id},
+        )
+        assert filtered.status_code == 200
+        assert all(r["status"] == "completed" for r in filtered.json()["items"])
+        assert second_id in {r["id"] for r in filtered.json()["items"]}
+        for params in (
+            {"customer_id": new_id()},
+            {"session_id": foreign_dialog.id},
+        ):
+            assert (
+                await client.get(prefix + "/leads", headers=owner_headers, params=params)
+            ).status_code == 404
+        for params in ({"limit": 101}, {"status": "paid"}, {"cursor": "not-a-cursor"}):
+            assert (
+                await client.get(prefix + "/leads", headers=owner_headers, params=params)
+            ).status_code == 422
+
+        audits = (await audit_rows()) + (await audit_rows(second_id))
+        assert len(audits) == 4
+        for entry in audits:
+            assert set(entry.diff) == {"from_status", "to_status", "revision", "actor_role"}
+            serialized = json.dumps(entry.diff)
+            assert all(str(v) not in serialized for v in original_profile.values())
+        async with factory() as db:
+            identity = await db.scalar(
+                select(CustomerIdentity).where(CustomerIdentity.customer_id == customer_id)
+            )
+            assert identity.verification_status == "unverified"
+        assert len(provider.requests) == second_calls
